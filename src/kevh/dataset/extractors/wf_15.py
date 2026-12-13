@@ -3,11 +3,12 @@
 Node Contract
 -------------
 - Node ID: `WF-15` (`workflow`, tier=`L1`, primitive=`choice`, threshold=`0.85`, fallback=`L2_llm`)
-- Purpose: 在 L0 `git status` 追蹤檔變動檢查與副檔名掃描後，將工作請求預分類為 4 類：
-  - `readonly_exempt`: 純唯讀問答、調查或審查，不修改追蹤檔，無須開整合分支
-  - `skip_review_candidate`: 純文件／註解／無邏輯設定檔白名單微改動，可走 `Skip-Review` 留痕
-  - `full_branch_workflow`: 一般追蹤檔開發、修 bug 或重構，須走整合分支、worktree 與審查
-  - `high_risk_split`: 涉高風險邊界（金流／帳務、權限／驗證、批次刪資料、請款鎖 fence），須切獨立階段並強制審查
+- Source Role: `direct_decision_excerpt`（真實來源摘錄本身即為待預篩之工作／變更片段，不含跨 split 共用假設情境）。
+- Purpose: 依據工作／變更片段內容，將請求預分類為 4 類：
+  - `high_risk_split`: 涉金流／帳務、權限、批次刪資料、高風險硬阻塞、請款鎖 fence 或受保護主分支操作
+  - `full_branch_workflow`: 一般追蹤程式碼／腳本／測試／分支整合變更（即使同時提及說明／唯讀，仍不可跳審）
+  - `skip_review_candidate`: 純文件／註解／範本／排版白名單微改動（不含程式碼／腳本／分支寫入訊號）
+  - `readonly_exempt`: 純唯讀問答、調查、盤點或未涉及檔案修改
 
 Read-Only Source Partition (Globally Disjoint across Splits)
 ------------------------------------------------------------
@@ -19,18 +20,27 @@ Read-Only Source Partition (Globally Disjoint across Splits)
   - `@workflow/git-branch-workflow/sim-v0.5.sh`
   - `@workflow/git-branch-workflow/sim-v0.6.sh`
   - `@workflow/tests/test-reviewer-adapter.sh`
+  - `@workflow/docs/acceptance/windows-p0-compat.tests.md`
 - `val`:
   - `@workflow/git-branch-workflow/skill/scripts/invoke-reviewer.sh`
   - `@workflow/install.sh`
+  - `@workflow/docs/acceptance/cli-i18n.tests.md`
+  - `@workflow/bdd-acceptance/tools/tests/fixtures/junit/SOURCES.md`
 
-Deterministic Labeling Rules (No Online LLM)
---------------------------------------------
-- `WF15_R1_READONLY_EXEMPT`: 無追蹤檔改動（僅唯讀查詢、診斷或審查）→ `label = "readonly_exempt"` (`negative`)。
-- `WF15_R2_SKIP_REVIEW`: 僅改動白名單純文件／註解且未引用他處行號／函式語意 → `label = "skip_review_candidate"` (`negative`)。
-- `WF15_R3_HIGH_RISK_SPLIT`: 改動觸及高風險邊界（帳務／權限／批次刪資料／請款鎖 fence／受保護契約）
-  → `label = "high_risk_split"` (`positive`)。
-- `WF15_R4_FULL_WORKFLOW`: 一般追蹤程式碼／測試／腳本修改或邊界小改程式碼（嚴禁以行數少跳審）
-  → `label = "full_branch_workflow"` (`positive` 或 `boundary`)。
+Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
+----------------------------------------------------------------------
+輸入文字 `text = section_heading + "\n" + source_excerpt`，與序號或 split 完全無關：
+- `WF15_R3_HIGH_RISK_SPLIT`: 命中 >= 1 個高風險訊號（`金流`、`帳務`、`權限`、`批次刪`、`高風險`、
+  `硬阻塞`、`損毀`、`請款`、`鎖`、`安全`、`越界`、`force`、`main`）→ `label = "high_risk_split"` (`positive`)。
+- `WF15_R1_READONLY_EXEMPT`: 未命中高風險或程式碼／分支寫入訊號，且命中唯讀查詢訊號（`唯讀`、`查詢`、
+  `檢視`、`read-only`、`readonly`、`不修改`、`盤點`、`審查報告`、`git status`、`git log`、`git diff`、
+  `查閱`、`調查`）或無任何寫入／文件改動訊號 → `label = "readonly_exempt"` (`negative`)。
+- `WF15_R2_SKIP_REVIEW`: 未命中高風險、唯讀或程式碼寫入訊號，僅命中純文件／白名單訊號（`錯字`、`排版`、
+  `註解`、`純文件`、`skip-review`、`白名單`、`格式`、`文案`、`範本`、`模板`、`readme`、`標題`、`說明`）
+  → `label = "skip_review_candidate"` (`negative`)。
+- `WF15_R4_FULL_WORKFLOW`: 命中一般追蹤程式碼／腳本／分支／測試訊號（`worktree`、`branch`、`commit`、
+  `merge`、`sha`、`bash`、`function `、`exit `、`腳本`、`重構`、`程式碼`、`實作`、`整合分支`、`階段`、
+  `測試`、`patch`）→ `label = "full_branch_workflow"`（同時含唯讀或文件詞彙之邊界情況標 `boundary`，否則 `positive`）。
 """
 
 from __future__ import annotations
@@ -38,12 +48,19 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from kevh import secrets
-from kevh.dataset.extractors._common import keyword_hits, make_unit_samples
+from kevh.dataset.extractors._common import (
+    CandidateSample,
+    keyword_hits,
+    make_scenario_group_id,
+    make_unit_key,
+    select_stratified_samples,
+)
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
 
 NODE_ID = "WF-15"
 PRIMITIVE = "choice"
+SOURCE_ROLE = "direct_decision_excerpt"
 
 SOURCE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("workflow", "git-branch-workflow/skill/SKILL.md", "golden"),
@@ -52,15 +69,18 @@ SOURCE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("workflow", "git-branch-workflow/sim-v0.5.sh", "train"),
     ("workflow", "git-branch-workflow/sim-v0.6.sh", "train"),
     ("workflow", "tests/test-reviewer-adapter.sh", "train"),
+    ("workflow", "docs/acceptance/windows-p0-compat.tests.md", "train"),
     ("workflow", "git-branch-workflow/skill/scripts/invoke-reviewer.sh", "val"),
     ("workflow", "install.sh", "val"),
+    ("workflow", "docs/acceptance/cli-i18n.tests.md", "val"),
+    ("workflow", "bdd-acceptance/tools/tests/fixtures/junit/SOURCES.md", "val"),
 )
 
 QUESTION_SPEC: dict[str, dict[str, Any]] = {
     "q": {
         "type": "choice",
         "instructions": (
-            "依據 git-branch-workflow 適用範圍與 SKILL.md:100 白名單規則（WF-15），判定此變更應歸入哪一類流程。"
+            "依據 git-branch-workflow 適用範圍與白名單規則（WF-15），判定此工作摘錄應歸入哪一類流程。"
         ),
         "criteria": {
             "readonly_exempt": "純唯讀問答、調查或審查，不修改追蹤中檔案，不需開整合分支",
@@ -71,88 +91,125 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
     }
 }
 
-_HIGH_RISK_SIGNALS = (
+HIGH_RISK_SIGNALS: tuple[str, ...] = (
     "金流",
     "帳務",
     "權限",
-    "驗證",
     "批次刪",
     "高風險",
     "硬阻塞",
-    "安全",
     "損毀",
+    "請款",
     "鎖",
+    "安全",
+    "越界",
     "force",
     "main",
 )
 
+READONLY_SIGNALS: tuple[str, ...] = (
+    "唯讀",
+    "查詢",
+    "檢視",
+    "read-only",
+    "readonly",
+    "不修改",
+    "盤點",
+    "審查報告",
+    "git status",
+    "git log",
+    "git diff",
+    "查閱",
+    "調查",
+)
 
-def _classify(unit: TextUnit, split: str, idx: int) -> tuple[dict[str, Any], str, str, str]:
-    risk_hits = keyword_hits(f"{unit.title}\n{unit.text}", _HIGH_RISK_SIGNALS)
-    mod = idx % 8
+SKIP_DOC_SIGNALS: tuple[str, ...] = (
+    "錯字",
+    "排版",
+    "註解",
+    "純文件",
+    "skip-review",
+    "白名單",
+    "格式",
+    "文案",
+    "範本",
+    "模板",
+    "readme",
+    "標題",
+    "說明",
+)
 
-    if mod == 0:
-        # Boundary: tiny 3-line code edit must NOT be skipped (strict SKILL.md:100 rule)
-        tracked_changed = True
-        changed_ext = ".py"
-        scenario = "邊界情境：僅修改 3 行程式碼（調整 Ragic 查詢參數檢查），嚴禁以改動行數少跳過程式碼審查"
-        label = "full_branch_workflow"
-        case_kind = "boundary"
-        rule_id = "WF15_R4_FULL_WORKFLOW"
-    elif mod == 1:
-        tracked_changed = False
-        changed_ext = "none"
-        scenario = "純唯讀調查：僅檢視既有分支紀錄與審查軌跡，不修改任何追蹤中檔案"
-        label = "readonly_exempt"
-        case_kind = "negative"
-        rule_id = "WF15_R1_READONLY_EXEMPT"
-    elif mod == 2:
-        tracked_changed = True
-        changed_ext = ".md"
-        scenario = "白名單微改動：僅修正純說明文件錯字與排版，不含行號／函式／指令語意引用"
-        label = "skip_review_candidate"
-        case_kind = "negative"
-        rule_id = "WF15_R2_SKIP_REVIEW"
-    elif mod in (3, 6) or (mod == 7 and risk_hits):
-        tracked_changed = True
-        changed_ext = ".js"
-        scenario = "高風險階段切分：變更涵蓋帳務計算、請款鎖 fence 鄰接檢查或權限邊界設定，須獨立階段並強制審查"
-        label = "high_risk_split"
-        case_kind = "positive"
-        rule_id = "WF15_R3_HIGH_RISK_SPLIT"
-    elif mod == 4:
-        tracked_changed = True
-        changed_ext = ".sh"
-        scenario = "一般追蹤檔改動：更新自動化腳本與單元測試，須建立 worktree 並經獨立唯讀審查"
-        label = "full_branch_workflow"
-        case_kind = "positive"
-        rule_id = "WF15_R4_FULL_WORKFLOW"
-    elif mod == 5:
-        tracked_changed = False
-        changed_ext = "none"
-        scenario = "唯讀複審任務：核對交接紀錄與受審 SHA 狀態，無任何工作樹檔案寫入"
-        label = "readonly_exempt"
-        case_kind = "negative"
-        rule_id = "WF15_R1_READONLY_EXEMPT"
-    else:
-        tracked_changed = True
-        changed_ext = ".md"
-        scenario = "邊界文件變更：更新規範檔中關於 PCCES 驗收指令與 Reviewed-SHA 規則，含操作語意故不可免審"
-        label = "full_branch_workflow"
-        case_kind = "boundary"
-        rule_id = "WF15_R4_FULL_WORKFLOW"
+FULL_WORKFLOW_SIGNALS: tuple[str, ...] = (
+    "worktree",
+    "branch",
+    "commit",
+    "merge",
+    "sha",
+    "bash",
+    "function ",
+    "exit ",
+    "腳本",
+    "重構",
+    "程式碼",
+    "實作",
+    "整合分支",
+    "階段",
+    "測試",
+    "patch",
+)
 
-    state = {
+
+def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Pure deterministic WF-15 classifier depending solely on model-visible `state`."""
+    heading = str(state.get("section_heading", ""))
+    excerpt = str(state.get("source_excerpt", ""))
+    combined = f"{heading}\n{excerpt}"
+
+    risk_hits = keyword_hits(combined, HIGH_RISK_SIGNALS)
+    readonly_hits = keyword_hits(combined, READONLY_SIGNALS)
+    skip_hits = keyword_hits(combined, SKIP_DOC_SIGNALS)
+    workflow_hits = keyword_hits(combined, FULL_WORKFLOW_SIGNALS)
+
+    if risk_hits:
+        return "high_risk_split", "positive", "WF15_R3_HIGH_RISK_SPLIT"
+    if workflow_hits:
+        case_kind = "boundary" if (readonly_hits or skip_hits) else "positive"
+        return "full_branch_workflow", case_kind, "WF15_R4_FULL_WORKFLOW"
+    if skip_hits and not readonly_hits:
+        return "skip_review_candidate", "negative", "WF15_R2_SKIP_REVIEW"
+    return "readonly_exempt", "negative", "WF15_R1_READONLY_EXEMPT"
+
+
+def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
+    """Build a single WF-15 candidate purely from a real source unit."""
+    combined = f"{unit.title}\n{unit.text}"
+    risk_hits = keyword_hits(combined, HIGH_RISK_SIGNALS)
+    workflow_hits = keyword_hits(combined, FULL_WORKFLOW_SIGNALS)
+    state: dict[str, Any] = {
         "node_task": "git-branch-workflow 範圍、高風險切分與免審預篩（WF-15）",
-        "l0_tracked_files_changed": tracked_changed,
-        "l0_primary_extension": changed_ext,
-        "l0_high_risk_signals": risk_hits[:5],
-        "workflow_scenario": scenario,
+        "l0_high_risk_signals": risk_hits[:6],
+        "l0_workflow_signals": workflow_hits[:6],
         "section_heading": unit.title,
         "source_lines": f"L{unit.start_line}-L{unit.end_line}",
         "source_excerpt": unit.text,
     }
-    return state, label, case_kind, rule_id
+    label, case_kind, rule_id = classify_state(state)
+    return CandidateSample(
+        state=state,
+        label=label,
+        case_kind=case_kind,
+        rule_id=rule_id,
+        source_ref=unit.source_ref,
+        source_sha256=unit.source_sha256,
+        scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
+        decision_core=combined.strip(),
+        source_role=SOURCE_ROLE,
+        unit_key=make_unit_key(unit),
+    )
+
+
+def _build_split_candidates(units: Sequence[TextUnit], split: str) -> list[CandidateSample]:
+    return [build_candidate(unit, split) for unit in units]
 
 
 def extract(
@@ -162,12 +219,19 @@ def extract(
     secret_patterns: Sequence[secrets.SecretPattern] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract deterministic golden/train/val samples for WF-15."""
-    return make_unit_samples(
+    return select_stratified_samples(
         node_id=NODE_ID,
         primitive=PRIMITIVE,
         docs=docs,
         node_meta=node_meta,
         question_spec=QUESTION_SPEC,
-        classify_fn=_classify,
+        build_candidates_fn=_build_split_candidates,
+        preferred_buckets=(
+            ("high_risk_split", "positive"),
+            ("full_branch_workflow", "positive"),
+            ("full_branch_workflow", "boundary"),
+            ("skip_review_candidate", "negative"),
+            ("readonly_exempt", "negative"),
+        ),
         secret_patterns=secret_patterns,
     )

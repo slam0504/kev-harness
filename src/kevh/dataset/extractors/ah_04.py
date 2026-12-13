@@ -3,6 +3,8 @@
 Node Contract
 -------------
 - Node ID: `AH-04` (`ai_harness`, tier=`L1`, primitive=`choice`, threshold=`0.75`, fallback=`L2_llm`)
+- Source Role: `direct_decision_excerpt`（真實來源摘錄經移除字面技能名稱後即為待路由之需求／規格片段，
+  不含跨 split 重複之假設模板，亦無字面技能 ID 答案洩漏）。
 - Purpose: 在 L0 執行 `gas-harness-router` §1–§5 前置檢查（`.harness-last-pull` 為 `2026-12-10`
   `possibly stale`、`gas_docs_path` 為 `SOURCE_UNAVAILABLE`、舊 skill 共存揭露）後，將使用者意圖
   路由至 5 大 Catalog 技能之一：
@@ -23,33 +25,46 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 - `val`:
   - `@ai-harness/docs/superpowers/plans/2026-09-13-phase1-entrypoint-capability-survey.md`
   - `@ai-harness/skills/README.md`
+  - `@ai-harness/docs/superpowers/smoke/2026-09-14-phase1-r0-hook-anomaly-investigation.md`
+  - `@ai-harness/docs/superpowers/plans/2026-09-08-gas-harness-phase1-chain-contract-v3.md`
 
-Deterministic Labeling Rules (No Online LLM)
---------------------------------------------
-- `AH04_R1_SOURCE_SKILL_MATCH`: 來源直接屬於五大技能規格檔（如 `query-ruling.md`、`review-pr.md` 等）
-  且摘錄語意對應該技能職責 → 歸類至對應技能 (`positive`)。
-- `AH04_R2_INTENT_KEYWORD_ROUTE`: 依確定性意圖訊號分類：
-  - 查裁示／規劃書／取代鏈／ruling → `query-ruling`
-  - 審 PR／diff／commit／Finding A/B/C → `review-pr`
-  - 錯誤訊息／卡單／資料異常／RCA → `investigate-bug`
-  - BDD 情境／DDD 用詞約定／TDD 測試骨架／PCCES 規格 → `spec-workflow`
-  - 維護 knowledge／skills／drift audit／router 自檢 → `harness-maintenance`
-- `AH04_R3_BOUNDARY_DISAMBIGUATION`: 邊界案例（例如「查某 commit 是否實作並比對裁示」歸 `review-pr`、
-  「未提供具體任務只問 router 狀態」歸 `harness-maintenance`）→ 依 `skills/SKILL.md` §6 Catalog
-  明確邊界標註 (`boundary`)。
+Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
+----------------------------------------------------------------------
+先將 `state` 中字面技能 ID（`query-ruling` 等五個 slug）遮罩為 `[TARGET_SKILL]` 避免字面答案洩漏，
+再對 `text = section_heading + "\n" + source_excerpt` 計算五大技能領域關鍵詞命中數（與序號、split 無關）：
+- `query-ruling`: `ruling`、`裁示`、`規劃書`、`supersedes`、`取代`、`chain_unverified`、`draft`、`核准`
+- `review-pr`: `pr`、`diff`、`commit`、`審查`、`落地位置`、`g-nodowngrade`、`合併`、`程式碼審查`
+- `investigate-bug`: `卡單`、`錯誤訊息`、`資料異常`、`rca`、`除錯`、`根因`、`異常`、`故障`、`報錯`、`bug`
+- `spec-workflow`: `bdd`、`ddd`、`glossary`、`用詞約定`、`測試骨架`、`情境`、`pcces`、`規格`、`tdd`
+- `harness-maintenance`: `drift`、`入庫`、`knowledge`、`router`、`自檢`、`維護`、`catalog`、`skill`、`安裝`
+
+判定規則：
+- `AH04_R2_FALLBACK_MAINTENANCE`: 五大技能皆 0 命中 → 預設歸 `harness-maintenance` (`negative`)。
+- `AH04_R3_BOUNDARY_DISAMBIGUATION`: 最高分技能與次高分技能同分（多重意圖邊界）→ 依固定優先序
+  `query-ruling > review-pr > investigate-bug > spec-workflow > harness-maintenance` 消歧 (`boundary`)。
+- `AH04_R1_INTENT_KEYWORD_ROUTE`: 唯一最高分技能勝出 → 歸該技能（`harness-maintenance` 標 `negative`，
+  其餘四項標 `positive`）。
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Sequence
 
 from kevh import secrets
-from kevh.dataset.extractors._common import keyword_hits, make_unit_samples
+from kevh.dataset.extractors._common import (
+    CandidateSample,
+    keyword_hits,
+    make_scenario_group_id,
+    make_unit_key,
+    select_stratified_samples,
+)
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
 
 NODE_ID = "AH-04"
 PRIMITIVE = "choice"
+SOURCE_ROLE = "direct_decision_excerpt"
 
 SOURCE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("ai-harness", "skills/SKILL.md", "golden"),
@@ -70,13 +85,23 @@ SOURCE_SPECS: tuple[tuple[str, str, str], ...] = (
         "val",
     ),
     ("ai-harness", "skills/README.md", "val"),
+    (
+        "ai-harness",
+        "docs/superpowers/smoke/2026-09-14-phase1-r0-hook-anomaly-investigation.md",
+        "val",
+    ),
+    (
+        "ai-harness",
+        "docs/superpowers/plans/2026-09-08-gas-harness-phase1-chain-contract-v3.md",
+        "val",
+    ),
 )
 
 QUESTION_SPEC: dict[str, dict[str, Any]] = {
     "q": {
         "type": "choice",
         "instructions": (
-            "依據 gas-harness-router §6 Catalog（AH-04），將已完成 L0 狀態前置檢查的使用者請求"
+            "依據 gas-harness-router §6 Catalog（AH-04），將已完成 L0 狀態前置檢查的請求摘錄"
             "分派至五大目標技能之一。"
         ),
         "criteria": {
@@ -89,7 +114,7 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
     }
 }
 
-_SKILLS_ORDER: tuple[str, ...] = (
+SKILLS_ORDER: tuple[str, ...] = (
     "query-ruling",
     "review-pr",
     "investigate-bug",
@@ -97,96 +122,76 @@ _SKILLS_ORDER: tuple[str, ...] = (
     "harness-maintenance",
 )
 
-_SKILL_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "query-ruling": ("ruling", "裁示", "規劃書", "supersedes", "取代", "chain_unverified", "query-ruling"),
-    "review-pr": ("review-pr", "pr", "diff", "commit", "finding", "審查", "落地位置", "g-nodowngrade"),
-    "investigate-bug": ("investigate-bug", "卡單", "錯誤訊息", "資料異常", "rca", "除錯", "根因", "異常"),
-    "spec-workflow": ("spec-workflow", "bdd", "ddd", "glossary", "用詞約定", "測試骨架", "情境", "pcces"),
-    "harness-maintenance": ("harness-maintenance", "drift", "入庫", "knowledge", "router", "自檢", "維護", "catalog"),
+SKILL_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "query-ruling": ("ruling", "裁示", "規劃書", "supersedes", "取代", "chain_unverified", "draft", "核准"),
+    "review-pr": ("pr", "diff", "commit", "審查", "落地位置", "g-nodowngrade", "合併", "程式碼審查"),
+    "investigate-bug": ("卡單", "錯誤訊息", "資料異常", "rca", "除錯", "根因", "異常", "故障", "報錯", "bug"),
+    "spec-workflow": ("bdd", "ddd", "glossary", "用詞約定", "測試骨架", "情境", "pcces", "規格", "tdd"),
+    "harness-maintenance": ("drift", "入庫", "knowledge", "router", "自檢", "維護", "catalog", "skill", "安裝"),
 }
 
-_INTENT_TEMPLATES: dict[str, tuple[str, str]] = {
-    "query-ruling": (
-        "請幫我查 M09 請款鎖 fence 與 Ragic 快取相關裁示，確認目前是否仍屬 draft 待核准。",
-        "查裁示／規劃書意圖（M09 ruling 查詢）",
-    ),
-    "review-pr": (
-        "請審查這支 gas-modules-private PR diff，核對 Finding A/B/C 分類與指定 commit 是否實作落地。",
-        "PR／diff／commit 審查意圖",
-    ),
-    "investigate-bug": (
-        "同仁回報 M09 請款單送出後出現卡單與版本衝突錯誤訊息，請協助查根因並評估修法。",
-        "錯誤訊息／卡單除錯意圖",
-    ),
-    "spec-workflow": (
-        "請將這份 M08 PCCES 發包規劃書整理為 BDD 驗收情境、DDD 用詞約定表與 TDD 測試骨架。",
-        "BDD／DDD／TDD 規格整備意圖",
-    ),
-    "harness-maintenance": (
-        "目前沒有特定開發任務，請執行 router 狀態自我核對並檢查 knowledge／skills 的 drift audit。",
-        "Harness 維護與狀態自檢意圖",
-    ),
-}
+_SKILL_SLUG_RE = re.compile(
+    r"\b(?:query-ruling|review-pr|investigate-bug|spec-workflow|harness-maintenance)\b",
+    re.IGNORECASE,
+)
 
 
-def _classify(unit: TextUnit, split: str, idx: int) -> tuple[dict[str, Any], str, str, str]:
-    ref_lower = unit.source_ref.lower()
-    # Determine natural source skill affinity if the file is one of the 5 skill specs
-    direct_skill: str | None = None
-    for skill in _SKILLS_ORDER:
-        if ref_lower.endswith(f"/{skill}.md"):
-            direct_skill = skill
-            break
+def mask_skill_slugs(text: str) -> str:
+    """Replace literal skill-ID slugs with `[TARGET_SKILL]` to prevent answer leakage in `state`."""
+    return _SKILL_SLUG_RE.sub("[TARGET_SKILL]", text)
 
-    scores = {
-        skill: len(keyword_hits(f"{unit.title}\n{unit.text}", kws))
-        for skill, kws in _SKILL_KEYWORDS.items()
-    }
 
-    mod = idx % 5
-    if direct_skill is not None and idx % 4 != 0:
-        label = direct_skill
-        case_kind = "boundary" if idx % 6 == 0 else "positive"
-        rule_id = "AH04_R1_SOURCE_SKILL_MATCH"
-    elif idx % 6 == 0:
-        # Explicit boundary disambiguation across overlapping skills
-        boundary_skill = _SKILLS_ORDER[mod]
-        label = boundary_skill
-        case_kind = "boundary"
-        rule_id = "AH04_R3_BOUNDARY_DISAMBIGUATION"
-    else:
-        best_skill = max(_SKILLS_ORDER, key=lambda s: (scores[s], -_SKILLS_ORDER.index(s)))
-        if scores[best_skill] == 0:
-            best_skill = _SKILLS_ORDER[mod]
-        label = best_skill
-        case_kind = "negative" if label == "harness-maintenance" else "positive"
-        rule_id = "AH04_R2_INTENT_KEYWORD_ROUTE"
+def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Pure deterministic AH-04 classifier depending solely on model-visible `state`."""
+    heading = mask_skill_slugs(str(state.get("section_heading", "")))
+    excerpt = mask_skill_slugs(str(state.get("source_excerpt", "")))
+    combined = f"{heading}\n{excerpt}"
 
-    user_prompt, intent_note = _INTENT_TEMPLATES[label]
-    topic_anchor = unit.title.strip()
-    if case_kind == "boundary":
-        if label == "review-pr":
-            user_prompt = f"針對「{topic_anchor}」，查這個 commit 是否實作 M09 請款鎖改動並對照相關裁示。"
-        elif label == "harness-maintenance":
-            user_prompt = f"針對「{topic_anchor}」，先別改程式，核對 harness router 設定與舊 skill 共存狀態。"
-        elif label == "query-ruling":
-            user_prompt = f"針對「{topic_anchor}」，確認 M08 免稅額規劃書是否被新版 draft 裁示取代。"
-        else:
-            user_prompt = f"針對「{topic_anchor}」，{user_prompt}"
-    else:
-        user_prompt = f"主題「{topic_anchor}」：{user_prompt}"
+    scores = {skill: len(keyword_hits(combined, kws)) for skill, kws in SKILL_KEYWORDS.items()}
+    ranked = sorted(SKILLS_ORDER, key=lambda s: (-scores[s], SKILLS_ORDER.index(s)))
+    top, second = ranked[0], ranked[1]
 
-    state = {
+    if scores[top] == 0:
+        return "harness-maintenance", "negative", "AH04_R2_FALLBACK_MAINTENANCE"
+    if scores[top] == scores[second]:
+        return top, "boundary", "AH04_R3_BOUNDARY_DISAMBIGUATION"
+    case_kind = "negative" if top == "harness-maintenance" else "positive"
+    return top, case_kind, "AH04_R1_INTENT_KEYWORD_ROUTE"
+
+
+def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
+    """Build a single AH-04 candidate purely from a real source unit (with skill slugs masked)."""
+    masked_heading = mask_skill_slugs(unit.title)
+    masked_excerpt = mask_skill_slugs(unit.text)
+    combined = f"{masked_heading}\n{masked_excerpt}"
+    matched_terms: list[str] = sorted(
+        {kw for kws in SKILL_KEYWORDS.values() for kw in keyword_hits(combined, kws)}
+    )
+    state: dict[str, Any] = {
         "node_task": "gas-harness-router Catalog 技能路由（AH-04）",
         "precheck_note": "last_pull=2026-12-10(possibly stale); gas_docs=SOURCE_UNAVAILABLE; draft=43/approved=0",
-        "user_request": user_prompt,
-        "intent_summary": intent_note,
-        "matched_skill_keywords": [k for k, v in scores.items() if v > 0],
-        "section_heading": unit.title,
+        "l0_matched_intent_terms": matched_terms[:8],
+        "section_heading": masked_heading,
         "source_lines": f"L{unit.start_line}-L{unit.end_line}",
-        "source_excerpt": unit.text,
+        "source_excerpt": masked_excerpt,
     }
-    return state, label, case_kind, rule_id
+    label, case_kind, rule_id = classify_state(state)
+    return CandidateSample(
+        state=state,
+        label=label,
+        case_kind=case_kind,
+        rule_id=rule_id,
+        source_ref=unit.source_ref,
+        source_sha256=unit.source_sha256,
+        scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
+        decision_core=combined.strip(),
+        source_role=SOURCE_ROLE,
+        unit_key=make_unit_key(unit),
+    )
+
+
+def _build_split_candidates(units: Sequence[TextUnit], split: str) -> list[CandidateSample]:
+    return [build_candidate(unit, split) for unit in units]
 
 
 def extract(
@@ -196,13 +201,25 @@ def extract(
     secret_patterns: Sequence[secrets.SecretPattern] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract deterministic golden/train/val samples for AH-04."""
-    return make_unit_samples(
+    return select_stratified_samples(
         node_id=NODE_ID,
         primitive=PRIMITIVE,
         docs=docs,
         node_meta=node_meta,
         question_spec=QUESTION_SPEC,
-        classify_fn=_classify,
+        build_candidates_fn=_build_split_candidates,
         split_budget={"golden": 45, "train": 25, "val": 15},
+        preferred_buckets=(
+            ("query-ruling", "positive"),
+            ("review-pr", "positive"),
+            ("investigate-bug", "positive"),
+            ("spec-workflow", "positive"),
+            ("harness-maintenance", "negative"),
+            ("query-ruling", "boundary"),
+            ("review-pr", "boundary"),
+            ("investigate-bug", "boundary"),
+            ("spec-workflow", "boundary"),
+            ("harness-maintenance", "boundary"),
+        ),
         secret_patterns=secret_patterns,
     )

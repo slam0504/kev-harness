@@ -74,7 +74,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"11 L1 nodes, total={totals['all']} "
                     f"(golden={totals['golden']}, train={totals['train']}, val={totals['val']}), "
                     f"hash_overlaps={leak['source_sha256']['global_overlap_count']}, "
-                    f"near_dups={leak['near_duplicate']['near_duplicate_count']}."
+                    f"group_overlaps={leak['scenario_group_id']['global_overlap_count']}, "
+                    f"near_dups={leak['near_duplicate']['near_duplicate_count']}, "
+                    f"core_dups={leak['decision_core']['near_duplicate_count']}."
                 )
             else:
                 for err in result.get("errors", []):
@@ -123,7 +125,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(golden={totals['golden']}, train={totals['train']}, val={totals['val']}), "
             f"recomputed={recomputed_n}, cached={cached_n}, "
             f"hash_overlaps={report['leakage']['source_sha256']['global_overlap_count']}, "
-            f"near_dups={report['leakage']['near_duplicate']['near_duplicate_count']}."
+            f"group_overlaps={report['leakage']['scenario_group_id']['global_overlap_count']}, "
+            f"near_dups={report['leakage']['near_duplicate']['near_duplicate_count']}, "
+            f"core_dups={report['leakage']['decision_core']['near_duplicate_count']}."
         )
     return 0
 

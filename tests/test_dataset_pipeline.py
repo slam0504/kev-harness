@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 import re
@@ -12,8 +13,29 @@ import sys
 import pytest
 
 from kevh import redline, registry, secrets
-from kevh.dataset.extractors import EXTRACTORS_BY_NODE_ID, L1_EXTRACTOR_MODULES
-from kevh.dataset.leakage import check_near_duplicate_leakage, check_source_hash_leakage
+from kevh.dataset.extractors import (
+    EXTRACTORS_BY_NODE_ID,
+    L1_EXTRACTOR_MODULES,
+    ah_04,
+    ah_05,
+    ah_06,
+    ah_07,
+    gas_08,
+    gas_09,
+    wf_01,
+    wf_03,
+    wf_08,
+    wf_12,
+    wf_15,
+)
+from kevh.dataset.leakage import (
+    check_all_leakage,
+    check_decision_core_leakage,
+    check_near_duplicate_leakage,
+    check_scenario_group_leakage,
+    check_source_hash_leakage,
+    normalize_for_similarity,
+)
 from kevh.dataset.pipeline import (
     MIN_GOLDEN_PER_NODE,
     build_dataset,
@@ -23,10 +45,13 @@ from kevh.dataset.schema import (
     DRAFT_CONFLICT_NOTE,
     DRAFT_STATUS,
     REQUIRED_SAMPLE_FIELDS,
+    VALID_SOURCE_ROLES,
     build_sample,
+    check_answer_leakage,
     sanitize_text,
     validate_sample,
 )
+from kevh.dataset.sources import TextUnit
 
 EXPECTED_L1_NODES = {
     "WF-01",
@@ -69,6 +94,7 @@ def test_eleven_independent_l1_extractors_documented(repo_root: Path) -> None:
         doc = (module.__doc__ or "").strip()
         assert len(doc) >= 120, f"{module.NODE_ID} missing detailed extractor docstring"
         assert "Deterministic" in doc or "確定性" in doc
+        assert hasattr(module, "classify_state"), f"{module.NODE_ID} must expose pure classify_state()"
         specs = module.SOURCE_SPECS
         assert len(specs) >= 3, f"{module.NODE_ID} must use >= 3 real source files"
         splits = {split for _, _, split in specs}
@@ -119,6 +145,9 @@ def test_100_percent_source_sha256_draft_status_and_schema(repo_root: Path) -> N
         assert sample["conflict_note"] == DRAFT_CONFLICT_NOTE
         assert sample["source_ref"].startswith("@")
         assert ("/" + "Users/") not in sample["source_ref"]
+        assert sample.get("source_role") in VALID_SOURCE_ROLES
+        assert isinstance(sample.get("scenario_group_id"), str) and sample["scenario_group_id"].strip()
+        assert isinstance(sample.get("decision_core"), str) and sample["decision_core"].strip()
         assert validate_sample(sample, l1_nodes_by_id=l1_by_id, secret_patterns=patterns) == []
         full_corpus_text_parts.append(json.dumps(sample, ensure_ascii=False))
 
@@ -141,7 +170,7 @@ def test_ah06_zero_finding_c_and_redline_guards(repo_root: Path) -> None:
             sample_id="NEG-AH06-C",
             node_id="AH-06",
             primitive="choice",
-            state={"text": "test"},
+            state={"section_heading": "測試", "source_excerpt": "請款欄位檢查"},
             questions={
                 "q": {
                     "type": "choice",
@@ -181,6 +210,51 @@ def test_ah06_zero_finding_c_and_redline_guards(repo_root: Path) -> None:
             )
 
 
+def test_ah06_and_ah04_zero_answer_label_leakage_in_state(repo_root: Path) -> None:
+    """AH-06 state never contains Finding A/B/C or A/B/C 類; AH-04 state never contains literal skill slugs."""
+    all_samples = _load_all_committed_samples(repo_root)
+
+    ah06_samples = [s for s in all_samples if s["node_id"] == "AH-06"]
+    assert len(ah06_samples) >= MIN_GOLDEN_PER_NODE
+    forbidden_ah06_re = re.compile(
+        r"Finding\s*[ABC]\b|(?:^|[\s（(「『【/／,，、：:])[ABC]\s*類|分類\s*[ABC]|review_impact\s*[:：]\s*[ABC]|\bdraft_conflict\b|此修法會改變同仁操作方式[:：]",
+        re.IGNORECASE,
+    )
+    for sample in ah06_samples:
+        state_json = json.dumps(sample["state"], ensure_ascii=False)
+        assert not forbidden_ah06_re.search(state_json), (
+            f"{sample['sample_id']} leaked answer label in state: {state_json}"
+        )
+        assert check_answer_leakage("AH-06", sample["state"]) == []
+
+    # Verify build_sample and validate_sample actively block AH-06 answer leakage in state
+    for leaky_text in (
+        "純技術缺陷（Finding A）：缺少空值保護。",
+        "屬 Finding B 行為變動提案。",
+        "嚴禁輸出 Finding C。",
+        "不得作 C 類依據。",
+    ):
+        with pytest.raises(ValueError, match="Answer-leakage guard"):
+            build_sample(
+                sample_id="NEG-AH06-LEAK",
+                node_id="AH-06",
+                primitive="choice",
+                state={"section_heading": "測試", "source_excerpt": leaky_text},
+                questions=ah_06.QUESTION_SPEC,
+                label="A",
+                split="golden",
+                source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
+                source_sha256="3" * 64,
+                case_kind="negative",
+                rule_id="TEST",
+            )
+
+    ah04_samples = [s for s in all_samples if s["node_id"] == "AH-04"]
+    assert len(ah04_samples) >= MIN_GOLDEN_PER_NODE
+    for sample in ah04_samples:
+        assert check_answer_leakage("AH-04", sample["state"]) == []
+
+
 def test_score_nodes_separate_score_and_answer_confidence(repo_root: Path) -> None:
     """Score nodes (AH-05, GAS-09) explicitly distinguish score target from answer_confidence."""
     all_samples = _load_all_committed_samples(repo_root)
@@ -197,18 +271,148 @@ def test_score_nodes_separate_score_and_answer_confidence(repo_root: Path) -> No
             assert sem["target_level"] == int(sample["label"])
 
 
+def test_b1_score_classifiers_pure_deterministic_and_zero_rule_violations(repo_root: Path) -> None:
+    """Regression test for B1: AH-05 and GAS-09 labels depend strictly on content, never on index."""
+    # 1. Verify classifier signatures contain zero index/bucket parameters
+    for fn in (ah_05.classify_state, ah_05.classify_pair, gas_09.classify_state, gas_09.classify_pair):
+        params = set(inspect.signature(fn).parameters.keys())
+        assert params.isdisjoint({"idx", "index", "bucket", "target_bucket", "split"}), (
+            f"{fn.__qualname__} must not accept index/bucket/split parameters: {params}"
+        )
+
+    # 2. Permuting unit position (idx=0..5) in candidate generation produces identical label for same input
+    ah05_unit = TextUnit(
+        title="請款單寫入鎖定與快取更新",
+        start_line=10,
+        end_line=20,
+        text="送出請款單前檢查鎖狀態並更新 Ragic 快取投影。",
+        source_ref="@ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md",
+        source_sha256="a" * 64,
+        split="golden",
+    )
+    gas09_unit = TextUnit(
+        title="handleGenerateClaimPrint",
+        start_line=100,
+        end_line=115,
+        text="function handleGenerateClaimPrint(claimId) { var snap = buildSnapshot(claimId); return printReceipt(snap); }",
+        source_ref="@gas-modules-private/m09/程式碼.js",
+        source_sha256="b" * 64,
+        split="golden",
+    )
+    dummy_ah05 = TextUnit(
+        title="背景附錄",
+        start_line=1,
+        end_line=2,
+        text="一般系統說明段落不含特定關鍵字。",
+        source_ref="@ai-harness/knowledge/modules/m08/specs/glossary.md",
+        source_sha256="c" * 64,
+        split="golden",
+    )
+    dummy_gas09 = TextUnit(
+        title="noopHelper",
+        start_line=1,
+        end_line=2,
+        text="function noopHelper(x) { return x + 1; }",
+        source_ref="@gas-modules-private/m08/Code.js",
+        source_sha256="d" * 64,
+        split="golden",
+    )
+
+    ah05_results_by_pos: list[dict[str, tuple[str, str, str]]] = []
+    gas09_results_by_pos: list[dict[str, tuple[str, str, str]]] = []
+    for pos in range(6):
+        seq_ah05 = [dummy_ah05] * pos + [ah05_unit]
+        cands_ah05 = [
+            c for c in ah_05._build_split_candidates(seq_ah05, "golden") if c.source_sha256 == "a" * 64
+        ]
+        ah05_results_by_pos.append(
+            {c.state["rag_query"]: (c.label, c.case_kind, c.rule_id) for c in cands_ah05}
+        )
+
+        seq_gas09 = [dummy_gas09] * pos + [gas09_unit]
+        cands_gas09 = [
+            c for c in gas_09._build_split_candidates(seq_gas09, "golden") if c.source_sha256 == "b" * 64
+        ]
+        gas09_results_by_pos.append(
+            {c.state["target_bdd_scenario"]: (c.label, c.case_kind, c.rule_id) for c in cands_gas09}
+        )
+
+    for pos in range(1, 6):
+        assert ah05_results_by_pos[pos] == ah05_results_by_pos[0]
+        assert gas09_results_by_pos[pos] == gas09_results_by_pos[0]
+
+    # 3. Exhaustive row-by-row independent rule verification across ALL committed samples (0 violations)
+    all_samples = _load_all_committed_samples(repo_root)
+    for sample in all_samples:
+        mod = EXTRACTORS_BY_NODE_ID[sample["node_id"]]
+        got_label, got_kind, got_rule = mod.classify_state(sample["state"])
+        assert (got_label, got_kind, got_rule) == (
+            sample["label"],
+            sample["case_kind"],
+            sample["rule_id"],
+        ), f"Rule mismatch on {sample['sample_id']}"
+
+    # Independent verification of documented AH-05 and GAS-09 scoring rules (not calling classify_state)
+    def _independent_score(
+        query_mod: str, doc_mod: str, text: str, terms: tuple[str, ...]
+    ) -> str:
+        lower = text.lower()
+        hits = {kw for kw in terms if kw.lower() in lower}
+        same = query_mod == doc_mod
+        if query_mod == "unrelated" or (not same and len(hits) == 0):
+            return "0"
+        if not same:
+            return "1"
+        if len(hits) >= 2:
+            return "3"
+        if len(hits) == 1:
+            return "2"
+        return "1"
+
+    for sample in [s for s in all_samples if s["node_id"] == "AH-05"]:
+        st = sample["state"]
+        expected = _independent_score(
+            st["query_module"],
+            st["chunk_module"],
+            f"{st['section_heading']}\n{st['source_excerpt']}",
+            ah_05.MODULE_RULE_TERMS[st["query_module"]],
+        )
+        assert sample["label"] == expected, f"AH-05 rule violation on {sample['sample_id']}"
+
+    for sample in [s for s in all_samples if s["node_id"] == "GAS-09"]:
+        st = sample["state"]
+        expected = _independent_score(
+            st["target_module"],
+            st["code_module"],
+            f"{st['function_or_block']}\n{st['source_excerpt']}",
+            gas_09.MODULE_RULE_TERMS[st["target_module"]],
+        )
+        assert sample["label"] == expected, f"GAS-09 rule violation on {sample['sample_id']}"
+
+
 def test_zero_cross_split_leakage_and_negative_fixtures(repo_root: Path) -> None:
-    """Real dataset has zero hash/near-duplicate leakage, and negative fixtures are caught."""
+    """Real dataset has zero hash/group/state/decision-core leakage, and all negative fixtures fail."""
     all_samples = _load_all_committed_samples(repo_root)
 
-    real_hash_check = check_source_hash_leakage(all_samples)
-    assert real_hash_check["ok"] is True
-    assert real_hash_check["global_overlap_count"] == 0
-    assert real_hash_check["per_node_overlap_count"] == 0
+    full_check = check_all_leakage(all_samples)
+    assert full_check["ok"] is True
+    assert full_check["source_sha256"]["global_overlap_count"] == 0
+    assert full_check["source_sha256"]["per_node_overlap_count"] == 0
+    assert full_check["scenario_group_id"]["global_overlap_count"] == 0
+    assert full_check["scenario_group_id"]["per_node_overlap_count"] == 0
+    assert full_check["near_duplicate"]["near_duplicate_count"] == 0
+    assert full_check["decision_core"]["near_duplicate_count"] == 0
+    assert full_check["decision_core"]["exact_match_count"] == 0
 
-    real_ndup_check = check_near_duplicate_leakage(all_samples)
-    assert real_ndup_check["ok"] is True
-    assert real_ndup_check["near_duplicate_count"] == 0
+    # Verify zero train/val -> golden exact lookup overlap on decision_core and key text fields per node
+    for node_id in sorted(EXPECTED_L1_NODES):
+        node_rows = [s for s in all_samples if s["node_id"] == node_id]
+        train_cores = {normalize_for_similarity(r["decision_core"]) for r in node_rows if r["split"] == "train"}
+        val_cores = {normalize_for_similarity(r["decision_core"]) for r in node_rows if r["split"] == "val"}
+        gold_cores = {normalize_for_similarity(r["decision_core"]) for r in node_rows if r["split"] == "golden"}
+        assert train_cores.isdisjoint(gold_cores), f"{node_id} train/golden decision_core overlap"
+        assert val_cores.isdisjoint(gold_cores), f"{node_id} val/golden decision_core overlap"
+        assert train_cores.isdisjoint(val_cores), f"{node_id} train/val decision_core overlap"
 
     # Negative fixture 1: same source_sha256 across train and val MUST be blocked
     hash_fixture = _read_jsonl(repo_root / "tests" / "fixtures" / "dataset" / "leak_source_hash.jsonl")
@@ -216,7 +420,7 @@ def test_zero_cross_split_leakage_and_negative_fixtures(repo_root: Path) -> None
     assert hash_leak_res["ok"] is False
     assert hash_leak_res["global_overlap_count"] == 1
 
-    # Negative fixture 2: different source_sha256 but near-duplicate state across train and golden MUST be blocked
+    # Negative fixture 2: different source_sha256 but near-duplicate full state MUST be blocked
     ndup_fixture = _read_jsonl(
         repo_root / "tests" / "fixtures" / "dataset" / "leak_near_duplicate.jsonl"
     )
@@ -224,6 +428,95 @@ def test_zero_cross_split_leakage_and_negative_fixtures(repo_root: Path) -> None
     ndup_leak_res = check_near_duplicate_leakage(ndup_fixture)
     assert ndup_leak_res["ok"] is False
     assert ndup_leak_res["near_duplicate_count"] >= 1
+
+    # Negative fixture 3 (B2 regression): SAME decision scenario + DIFFERENT long background excerpts
+    # Passes source_sha256 AND full-state near-dup check, but MUST be caught by check_decision_core_leakage!
+    core_fixture = _read_jsonl(
+        repo_root / "tests" / "fixtures" / "dataset" / "leak_decision_core.jsonl"
+    )
+    assert check_source_hash_leakage(core_fixture)["ok"] is True
+    assert check_near_duplicate_leakage(core_fixture)["ok"] is True
+    core_leak_res = check_decision_core_leakage(core_fixture)
+    assert core_leak_res["ok"] is False
+    assert core_leak_res["near_duplicate_count"] >= 1
+    assert check_all_leakage(core_fixture)["ok"] is False
+
+    # Negative fixture 4: SAME scenario_group_id across train and golden MUST be blocked
+    group_fixture = _read_jsonl(
+        repo_root / "tests" / "fixtures" / "dataset" / "leak_scenario_group.jsonl"
+    )
+    assert check_source_hash_leakage(group_fixture)["ok"] is True
+    group_leak_res = check_scenario_group_leakage(group_fixture)
+    assert group_leak_res["ok"] is False
+    assert group_leak_res["global_overlap_count"] == 1
+    assert check_all_leakage(group_fixture)["ok"] is False
+
+
+def test_independent_handcrafted_rules_all_11_nodes() -> None:
+    """Independent hand-crafted unit tests verifying expected answers across all 11 classifiers."""
+    # WF-01
+    assert wf_01.classify_state({"section_heading": "跨模組契約", "source_excerpt": "新增 worktree 隔離與高風險紅線檢查"})[0] == "complex"
+    assert wf_01.classify_state({"section_heading": "邊界任務", "source_excerpt": "調整一份契約檔案的欄位說明"}) == ("complex", "boundary", "WF01_R4_BOUNDARY_CONSERVATIVE")
+    assert wf_01.classify_state({"section_heading": "語系補齊", "source_excerpt": "更新 i18n 測試與 CLI 參數輸出"})[0] == "medium"
+    assert wf_01.classify_state({"section_heading": "標題修訂", "source_excerpt": "修正段落錯別字與標點符號"})[0] == "simple"
+
+    # WF-03
+    assert wf_03.classify_state({"section_heading": "帳務檢查", "source_excerpt": "修改請款權限與刪除保護"}) == ("true", "positive", "WF03_R1_EXPLICIT_HIGH_RISK")
+    assert wf_03.classify_state({"section_heading": "快取同步", "source_excerpt": "批次遷移並覆寫本地狀態"}) == ("true", "boundary", "WF03_R3_BOUNDARY_IMPLICIT_RISK")
+    assert wf_03.classify_state({"section_heading": "名詞表", "source_excerpt": "整理介面術語與對照清單"}) == ("false", "negative", "WF03_R2_SAFE_GENERAL_SLICE")
+
+    # WF-08
+    assert wf_08.classify_state({"section_heading": "檢查規範", "source_excerpt": "請執行 `verify.py --check` 並驗證 exit 0"}) == ("true", "positive", "WF08_R1_SEMANTIC_FORBID_SKIP")
+    assert wf_08.classify_state({"section_heading": "審查規定", "source_excerpt": "本步驟必須經過獨立審查，禁止略過"}) == ("true", "boundary", "WF08_R3_BOUNDARY_NORMATIVE_WORDING")
+    assert wf_08.classify_state({"section_heading": "致謝", "source_excerpt": "補充章節說明與背景簡介文字"}) == ("false", "negative", "WF08_R2_PURE_PROSE_ALLOW_SKIP")
+
+    # WF-12
+    assert wf_12.classify_state({"section_heading": "路由修正", "source_excerpt": "修正 CLI 結束碼與指紋驗證邏輯"}) == ("true", "positive", "WF12_R1_BEHAVIOR_IMPACT")
+    assert wf_12.classify_state({"section_heading": "預設值調整", "source_excerpt": "微調設定檔門檻參數"}) == ("true", "boundary", "WF12_R3_BOUNDARY_UNCERTAIN_CONSERVATIVE")
+    assert wf_12.classify_state({"section_heading": "文件附錄", "source_excerpt": "調整段落空行與標題字體"}) == ("false", "negative", "WF12_R2_NO_BEHAVIOR_IMPACT")
+
+    # WF-15
+    assert wf_15.classify_state({"section_heading": "帳務修改", "source_excerpt": "更新請款鎖與高風險權限檢查"})[0] == "high_risk_split"
+    assert wf_15.classify_state({"section_heading": "腳本實作", "source_excerpt": "在 worktree 開發並提交 commit 與測試"})[0] == "full_branch_workflow"
+    assert wf_15.classify_state({"section_heading": "文件排版", "source_excerpt": "修正說明文字錯字與純文件格式"})[0] == "skip_review_candidate"
+    assert wf_15.classify_state({"section_heading": "現況盤點", "source_excerpt": "僅做唯讀檢視與 git status 調查，不修改檔案"})[0] == "readonly_exempt"
+
+    # AH-04
+    assert ah_04.classify_state({"section_heading": "裁示追蹤", "source_excerpt": "查詢這份規劃書的裁示與取代鏈狀態"})[0] == "query-ruling"
+    assert ah_04.classify_state({"section_heading": "程式碼檢核", "source_excerpt": "審查這筆 PR diff 與 commit 落地位置"})[0] == "review-pr"
+    assert ah_04.classify_state({"section_heading": "異常追查", "source_excerpt": "送單出現卡單與錯誤訊息，需要查根因與除錯"})[0] == "investigate-bug"
+    assert ah_04.classify_state({"section_heading": "規格整備", "source_excerpt": "將 PCCES 規格轉為 BDD 情境與 TDD 測試骨架"})[0] == "spec-workflow"
+    assert ah_04.classify_state({"section_heading": "雜項", "source_excerpt": "一般說明文字無任何特定領域訊號"}) == ("harness-maintenance", "negative", "AH04_R2_FALLBACK_MAINTENANCE")
+
+    # AH-05 (Score 0/1/2/3 pure rule checks)
+    assert ah_05.classify_state({"query_module": "m09", "chunk_module": "m09", "section_heading": "請款快照", "source_excerpt": "寫入前檢查鎖與快取同步"}) == ("3", "positive", "AH05_R1_SCORE_3_HIGH")
+    assert ah_05.classify_state({"query_module": "m09", "chunk_module": "m09", "section_heading": "欄位附註", "source_excerpt": "此處僅列出一般文字與請款日期格式"}) == ("2", "positive", "AH05_R2_SCORE_2_MEDIUM")
+    assert ah_05.classify_state({"query_module": "m09", "chunk_module": "m08", "section_heading": "共用表單", "source_excerpt": "透過 Ragic API 讀取基本主檔資料"}) == ("1", "boundary", "AH05_R3_SCORE_1_WEAK")
+    assert ah_05.classify_state({"query_module": "m09", "chunk_module": "m09", "section_heading": "簡介", "source_excerpt": "本章節概述系統背景與團隊分工"}) == ("1", "boundary", "AH05_R3_SCORE_1_WEAK")
+    assert ah_05.classify_state({"query_module": "unrelated", "chunk_module": "m09", "section_heading": "請款鎖", "source_excerpt": "請款鎖與快取同步規則"}) == ("0", "negative", "AH05_R4_SCORE_0_IRRELEVANT")
+    assert ah_05.classify_state({"query_module": "m08", "chunk_module": "m09", "section_heading": "簡介", "source_excerpt": "一般文字無任何相符關鍵字"}) == ("0", "negative", "AH05_R4_SCORE_0_IRRELEVANT")
+
+    # AH-06 (Zero Finding C)
+    assert ah_06.classify_state({"section_heading": "鎖定爭議", "source_excerpt": "改動觸及 m09-R001 draft 裁示與請款鎖衝突"}) == ("draft_conflict", "positive", "AH06_R1_DRAFT_CONFLICT_NO_C")
+    assert ah_06.classify_state({"section_heading": "介面調整", "source_excerpt": "儲存失敗時跳出確認視窗並要求同仁重新操作"}) == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE")
+    assert ah_06.classify_state({"section_heading": "型別保護", "source_excerpt": "數值解析前補上空字串檢查避免 NaN"}) == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
+
+    # AH-07
+    assert ah_07.classify_state({"section_heading": "跨模組取捨", "source_excerpt": "雙版本待裁示且直接阻塞本次驗收"}) == ("true", "positive", "AH07_R1_ESCALATE_RULING")
+    assert ah_07.classify_state({"section_heading": "缺口紀錄", "source_excerpt": "有一筆未同步口頭說明尚待確認"}) == ("true", "boundary", "AH07_R2_ESCALATE_INFO")
+    assert ah_07.classify_state({"section_heading": "系統總覽", "source_excerpt": "表單結構與欄位清單已於規格書記載"}) == ("false", "negative", "AH07_R3_NO_ESCALATE_KNOWN")
+
+    # GAS-08
+    assert gas_08.classify_state({"function_or_block": "saveClaim", "source_excerpt": "google.script.run.withFailureHandler(function(){ setTimeout(saveClaim, 500); }).saveClaim(data);"}) == ("true", "positive", "GAS08_R1_REPLAY_OR_MASKING_RISK")
+    assert gas_08.classify_state({"function_or_block": "retryWithGuard", "source_excerpt": "if (busy && lockKey) { reconcile(); }"}) == ("true", "boundary", "GAS08_R3_BOUNDARY_SMART_RETRY_TENSION")
+    assert gas_08.classify_state({"function_or_block": "formatCurrency", "source_excerpt": "function formatCurrency(v) { return Number(v).toLocaleString(); }"}) == ("false", "negative", "GAS08_R2_SAFE_PRE_POST_OR_READONLY")
+
+    # GAS-09 (Score 0/1/2/3 pure rule checks)
+    assert gas_09.classify_state({"target_module": "m09", "code_module": "m09", "function_or_block": "printClaim", "source_excerpt": "var snap = loadSnapshot(id); return printReceipt(snap);"}) == ("3", "positive", "GAS09_R1_SCORE_3_DIRECT_PRINT_OR_BDD")
+    assert gas_09.classify_state({"target_module": "m09", "code_module": "m09", "function_or_block": "formatRow", "source_excerpt": "return row.vendorName;"}) == ("2", "positive", "GAS09_R2_SCORE_2_SUPPORTING_DATA")
+    assert gas_09.classify_state({"target_module": "m09", "code_module": "m08", "function_or_block": "fetchRagic", "source_excerpt": "return ragicGet(path);"}) == ("1", "boundary", "GAS09_R3_SCORE_1_WEAK_CONTEXT")
+    assert gas_09.classify_state({"target_module": "m09", "code_module": "m09", "function_or_block": "padZero", "source_excerpt": "return String(n).padStart(2, '0');"}) == ("1", "boundary", "GAS09_R3_SCORE_1_WEAK_CONTEXT")
+    assert gas_09.classify_state({"target_module": "unrelated", "code_module": "m09", "function_or_block": "printClaim", "source_excerpt": "return printSnapshot(id);"}) == ("0", "negative", "GAS09_R4_SCORE_0_UNRELATED")
 
 
 def test_no_secrets_or_local_paths_in_outputs_and_sanitizer(repo_root: Path) -> None:
@@ -254,7 +547,7 @@ def test_no_secrets_or_local_paths_in_outputs_and_sanitizer(repo_root: Path) -> 
 
 
 def test_validation_report_discloses_assumption_a3(repo_root: Path) -> None:
-    """reports/dataset-validation.json passes all gates and explicitly discloses Assumption A3."""
+    """reports/dataset-validation.json passes all gates and explicitly discloses Assumption A3 and source roles."""
     report = json.loads(
         (repo_root / "reports" / "dataset-validation.json").read_text(encoding="utf-8")
     )
@@ -264,13 +557,19 @@ def test_validation_report_discloses_assumption_a3(repo_root: Path) -> None:
     assert "確定性規則" in a3
     assert "不等同人工標註" in a3
     assert "ECE" in a3
+    assert "direct_decision_excerpt" in report["source_role_disclosure"]
+    assert "paired_target_and_excerpt" in report["source_role_disclosure"]
+    assert sum(report["source_role_distribution"].values()) == report["totals"]["all"]
     assert report["coverage"]["source_sha256_coverage"] == 1.0
     assert report["coverage"]["draft_status_coverage"] == 1.0
     assert report["coverage"]["finding_c_count"] == 0
+    assert report["coverage"]["answer_leak_count"] == 0
     assert report["coverage"]["secret_scan_findings"] == 0
     assert report["ruling_corpus_disclosure"]["approved_rulings"] == 0
     assert report["ruling_corpus_disclosure"]["draft_rulings"] == 43
     assert report["leakage"]["ok"] is True
+    assert report["leakage"]["decision_core"]["ok"] is True
+    assert report["leakage"]["scenario_group_id"]["ok"] is True
 
 
 def test_incremental_idempotency_selective_recompute_and_check_cli(

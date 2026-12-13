@@ -1,6 +1,7 @@
 {
   "assumption_a3": "假設 A3：本資料集標籤由確定性規則推導，不等同人工標註，ECE 外部效度須後續人工抽樣複核。",
   "coverage": {
+    "answer_leak_count": 0,
     "conflict_note_coverage": 1.0,
     "draft_status_coverage": 1.0,
     "finding_c_count": 0,
@@ -9,8 +10,18 @@
     "validation_error_count": 0
   },
   "leakage": {
+    "decision_core": {
+      "exact_match_count": 0,
+      "max_cross_split_similarity": 0.5625,
+      "near_duplicate_count": 0,
+      "ok": true,
+      "pairs": [],
+      "shingle_k": 5,
+      "threshold": 0.8
+    },
     "near_duplicate": {
-      "max_cross_split_similarity": 0.7,
+      "exact_match_count": 0,
+      "max_cross_split_similarity": 0.6207,
       "near_duplicate_count": 0,
       "ok": true,
       "pairs": [],
@@ -18,6 +29,13 @@
       "threshold": 0.8
     },
     "ok": true,
+    "scenario_group_id": {
+      "global_overlap_count": 0,
+      "global_overlaps": [],
+      "ok": true,
+      "per_node_overlap_count": 0,
+      "per_node_overlaps": {}
+    },
     "source_sha256": {
       "global_overlap_count": 0,
       "global_overlaps": [],
@@ -63,26 +81,28 @@
   "per_node": {
     "AH-04": {
       "case_kind_distribution": {
-        "boundary": 13,
+        "boundary": 34,
         "negative": 11,
-        "positive": 61
+        "positive": 40
       },
-      "distinct_source_files": 10,
-      "distinct_source_sha256": 10,
+      "distinct_scenario_groups": 85,
+      "distinct_source_files": 11,
+      "distinct_source_sha256": 11,
       "golden_min_met": true,
       "label_distribution": {
-        "harness-maintenance": 18,
-        "investigate-bug": 15,
-        "query-ruling": 15,
-        "review-pr": 24,
-        "spec-workflow": 13
+        "harness-maintenance": 11,
+        "investigate-bug": 17,
+        "query-ruling": 22,
+        "review-pr": 21,
+        "spec-workflow": 14
       },
       "primitive": "choice",
       "source_refs": [
         "@ai-harness/docs/superpowers/plans/2026-09-06-gas-harness-phase0b3-runtime-routing-governance.md",
+        "@ai-harness/docs/superpowers/plans/2026-09-08-gas-harness-phase1-chain-contract-v3.md",
         "@ai-harness/docs/superpowers/plans/2026-09-13-phase1-entrypoint-capability-survey.md",
+        "@ai-harness/docs/superpowers/smoke/2026-09-14-phase1-r0-hook-anomaly-investigation.md",
         "@ai-harness/docs/superpowers/smoke/2026-09-21-phase1-full-matrix.md",
-        "@ai-harness/skills/README.md",
         "@ai-harness/skills/SKILL.md",
         "@ai-harness/skills/harness-maintenance.md",
         "@ai-harness/skills/investigate-bug.md",
@@ -90,6 +110,9 @@
         "@ai-harness/skills/review-pr.md",
         "@ai-harness/skills/spec-workflow.md"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 85
+      },
       "splits": {
         "golden": 45,
         "train": 25,
@@ -100,17 +123,18 @@
     },
     "AH-05": {
       "case_kind_distribution": {
-        "boundary": 23,
-        "negative": 24,
-        "positive": 37
+        "boundary": 21,
+        "negative": 21,
+        "positive": 42
       },
-      "distinct_source_files": 8,
-      "distinct_source_sha256": 8,
+      "distinct_scenario_groups": 84,
+      "distinct_source_files": 7,
+      "distinct_source_sha256": 7,
       "golden_min_met": true,
       "label_distribution": {
-        "0": 24,
-        "1": 23,
-        "2": 16,
+        "0": 21,
+        "1": 21,
+        "2": 21,
         "3": 21
       },
       "primitive": "score",
@@ -120,10 +144,12 @@
         "@ai-harness/knowledge/modules/m08/specs/glossary.md",
         "@ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md",
         "@ai-harness/knowledge/modules/m09/specs/ddd-context-map.md",
-        "@ai-harness/knowledge/modules/m09/specs/glossary.md",
         "@ai-harness/knowledge/modules/m10/specs/bdd-scenarios.md",
         "@ai-harness/knowledge/modules/m10/specs/glossary.md"
       ],
+      "source_role_distribution": {
+        "paired_target_and_excerpt": 84
+      },
       "splits": {
         "golden": 48,
         "train": 24,
@@ -134,20 +160,23 @@
     },
     "AH-06": {
       "case_kind_distribution": {
-        "boundary": 14,
-        "negative": 23,
-        "positive": 47
+        "boundary": 21,
+        "negative": 21,
+        "positive": 42
       },
-      "distinct_source_files": 8,
-      "distinct_source_sha256": 8,
+      "distinct_scenario_groups": 84,
+      "distinct_source_files": 10,
+      "distinct_source_sha256": 10,
       "golden_min_met": true,
       "label_distribution": {
-        "A": 23,
-        "B": 28,
-        "draft_conflict": 33
+        "A": 21,
+        "B": 21,
+        "draft_conflict": 42
       },
       "primitive": "choice",
       "source_refs": [
+        "@ai-harness/docs/superpowers/plans/2026-10-06-pr17-bdd-tdd-gap-handoff.md",
+        "@ai-harness/docs/superpowers/plans/2026-10-06-pr17-review-skill-improvement-proposal-v2.md",
         "@ai-harness/docs/superpowers/plans/2026-12-01-review-pr-closure-assertions.md",
         "@ai-harness/knowledge/collaboration/review-discipline.md",
         "@ai-harness/knowledge/governance/authority-order.md",
@@ -157,6 +186,9 @@
         "@ai-harness/skills/review-pr/templates.md",
         "@ai-harness/skills/shared/ai-operations.md"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 84
+      },
       "splits": {
         "golden": 48,
         "train": 24,
@@ -167,29 +199,34 @@
     },
     "AH-07": {
       "case_kind_distribution": {
-        "boundary": 30,
-        "negative": 33,
-        "positive": 17
+        "boundary": 40,
+        "negative": 20,
+        "positive": 20
       },
-      "distinct_source_files": 9,
-      "distinct_source_sha256": 9,
+      "distinct_scenario_groups": 80,
+      "distinct_source_files": 10,
+      "distinct_source_sha256": 10,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 49,
-        "true": 31
+        "false": 40,
+        "true": 40
       },
       "primitive": "noul",
       "source_refs": [
+        "@ai-harness/docs/superpowers/backlog.md",
+        "@ai-harness/docs/superpowers/specs/2026-09-04-gas-harness-design.md",
         "@ai-harness/docs/superpowers/specs/2026-09-05-uria-confirmations.md",
         "@ai-harness/knowledge/README.md",
         "@ai-harness/knowledge/collaboration/uria-qa-format.md",
         "@ai-harness/knowledge/governance/acceptance.md",
-        "@ai-harness/knowledge/governance/repo-governance.md",
         "@ai-harness/knowledge/modules/m08/overview.md",
         "@ai-harness/knowledge/modules/m08/plans-index.md",
         "@ai-harness/knowledge/modules/m09/overview.md",
         "@ai-harness/knowledge/modules/m09/plans-index.md"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 80
+      },
       "splits": {
         "golden": 44,
         "train": 24,
@@ -200,16 +237,17 @@
     },
     "GAS-08": {
       "case_kind_distribution": {
-        "boundary": 30,
-        "negative": 33,
-        "positive": 17
+        "boundary": 38,
+        "negative": 21,
+        "positive": 21
       },
+      "distinct_scenario_groups": 80,
       "distinct_source_files": 8,
       "distinct_source_sha256": 8,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 49,
-        "true": 31
+        "false": 42,
+        "true": 38
       },
       "primitive": "noul",
       "source_refs": [
@@ -217,11 +255,14 @@
         "@gas-modules-private/m09/CreditNote_JS.html",
         "@gas-modules-private/m09/PreReview_JS.html",
         "@gas-modules-private/m09/Sign_JS.html",
-        "@gas-modules-private/m09/VendorAdvance_JS.html",
         "@gas-modules-private/m09/VendorClaim_JS.html",
+        "@gas-modules-private/m09/WFStamp_JS.html",
         "@gas-modules-private/m09/admin_JS.html",
         "@gas-modules-private/m09/index.html"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 80
+      },
       "splits": {
         "golden": 44,
         "train": 24,
@@ -232,18 +273,19 @@
     },
     "GAS-09": {
       "case_kind_distribution": {
-        "boundary": 25,
-        "negative": 31,
-        "positive": 28
+        "boundary": 21,
+        "negative": 21,
+        "positive": 42
       },
+      "distinct_scenario_groups": 84,
       "distinct_source_files": 8,
       "distinct_source_sha256": 8,
       "golden_min_met": true,
       "label_distribution": {
-        "0": 31,
-        "1": 25,
-        "2": 15,
-        "3": 13
+        "0": 21,
+        "1": 21,
+        "2": 21,
+        "3": 21
       },
       "primitive": "score",
       "source_refs": [
@@ -256,6 +298,9 @@
         "@gas-modules-private/m10/Code.js",
         "@gas-modules-private/m13/Code.js"
       ],
+      "source_role_distribution": {
+        "paired_target_and_excerpt": 84
+      },
       "splits": {
         "golden": 48,
         "train": 24,
@@ -266,28 +311,34 @@
     },
     "WF-01": {
       "case_kind_distribution": {
-        "boundary": 20,
-        "negative": 13,
-        "positive": 47
+        "boundary": 26,
+        "negative": 14,
+        "positive": 40
       },
-      "distinct_source_files": 7,
-      "distinct_source_sha256": 7,
+      "distinct_scenario_groups": 80,
+      "distinct_source_files": 9,
+      "distinct_source_sha256": 9,
       "golden_min_met": true,
       "label_distribution": {
-        "complex": 42,
-        "medium": 25,
-        "simple": 13
+        "complex": 40,
+        "medium": 26,
+        "simple": 14
       },
       "primitive": "choice",
       "source_refs": [
+        "@workflow/bdd-acceptance/templates/approval.md",
         "@workflow/docs/acceptance/cli-i18n.md",
         "@workflow/docs/acceptance/swarm-research.md",
         "@workflow/docs/acceptance/tw-ctx-opt-s1.md",
         "@workflow/docs/acceptance/tw-ctx-opt-s2.md",
         "@workflow/docs/acceptance/tw-ctx-opt-s3.md",
         "@workflow/teamwork-workflow/skill/SKILL.md",
-        "@workflow/teamwork-workflow/teamwork-spec.md"
+        "@workflow/teamwork-workflow/teamwork-spec.md",
+        "@workflow/workflow-qa/README.md"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 80
+      },
       "splits": {
         "golden": 44,
         "train": 24,
@@ -298,16 +349,17 @@
     },
     "WF-03": {
       "case_kind_distribution": {
-        "boundary": 17,
-        "negative": 39,
-        "positive": 24
+        "boundary": 28,
+        "negative": 27,
+        "positive": 25
       },
+      "distinct_scenario_groups": 80,
       "distinct_source_files": 7,
       "distinct_source_sha256": 7,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 42,
-        "true": 38
+        "false": 27,
+        "true": 53
       },
       "primitive": "noul",
       "source_refs": [
@@ -319,6 +371,9 @@
         "@workflow/teamwork-workflow/skill/references/runtime-adapters.md",
         "@workflow/teamwork-workflow/skill/scripts/slice-milestone.sh"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 80
+      },
       "splits": {
         "golden": 44,
         "train": 24,
@@ -330,26 +385,31 @@
     "WF-08": {
       "case_kind_distribution": {
         "boundary": 16,
-        "negative": 33,
-        "positive": 31
+        "negative": 31,
+        "positive": 33
       },
-      "distinct_source_files": 7,
-      "distinct_source_sha256": 7,
+      "distinct_scenario_groups": 80,
+      "distinct_source_files": 8,
+      "distinct_source_sha256": 8,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 35,
-        "true": 45
+        "false": 31,
+        "true": 49
       },
       "primitive": "noul",
       "source_refs": [
         "@workflow/README.md",
         "@workflow/bdd-acceptance/bdd-acceptance-design.md",
+        "@workflow/docs/acceptance/swarm-research.tests.md",
+        "@workflow/docs/acceptance/tw-ctx-opt-s1.tests.md",
         "@workflow/teamwork-workflow/skill/references/audit-checklist.md",
         "@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh",
         "@workflow/teamwork-workflow/skill/scripts/check-stale.sh",
-        "@workflow/teamwork-workflow/skill/scripts/pre-audit.sh",
-        "@workflow/teamwork-workflow/skill/scripts/scaffold-artifact.sh"
+        "@workflow/teamwork-workflow/skill/scripts/pre-audit.sh"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 80
+      },
       "splits": {
         "golden": 44,
         "train": 24,
@@ -360,16 +420,17 @@
     },
     "WF-12": {
       "case_kind_distribution": {
-        "boundary": 19,
-        "negative": 33,
+        "boundary": 25,
+        "negative": 27,
         "positive": 28
       },
+      "distinct_scenario_groups": 80,
       "distinct_source_files": 8,
       "distinct_source_sha256": 8,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 38,
-        "true": 42
+        "false": 27,
+        "true": 53
       },
       "primitive": "noul",
       "source_refs": [
@@ -382,6 +443,9 @@
         "@workflow/lib/wf-dispatch.sh",
         "@workflow/lib/workflow-common.sh"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 80
+      },
       "splits": {
         "golden": 44,
         "train": 24,
@@ -392,21 +456,25 @@
     },
     "WF-15": {
       "case_kind_distribution": {
-        "boundary": 16,
-        "negative": 31,
-        "positive": 33
+        "boundary": 20,
+        "negative": 22,
+        "positive": 38
       },
-      "distinct_source_files": 8,
-      "distinct_source_sha256": 8,
+      "distinct_scenario_groups": 80,
+      "distinct_source_files": 11,
+      "distinct_source_sha256": 11,
       "golden_min_met": true,
       "label_distribution": {
-        "full_branch_workflow": 27,
-        "high_risk_split": 22,
-        "readonly_exempt": 20,
-        "skip_review_candidate": 11
+        "full_branch_workflow": 40,
+        "high_risk_split": 18,
+        "readonly_exempt": 19,
+        "skip_review_candidate": 3
       },
       "primitive": "choice",
       "source_refs": [
+        "@workflow/bdd-acceptance/tools/tests/fixtures/junit/SOURCES.md",
+        "@workflow/docs/acceptance/cli-i18n.tests.md",
+        "@workflow/docs/acceptance/windows-p0-compat.tests.md",
         "@workflow/git-branch-workflow/git-branch-workflow-draft.md",
         "@workflow/git-branch-workflow/sim-v0.5.sh",
         "@workflow/git-branch-workflow/sim-v0.6.sh",
@@ -416,6 +484,9 @@
         "@workflow/install.sh",
         "@workflow/tests/test-reviewer-adapter.sh"
       ],
+      "source_role_distribution": {
+        "direct_decision_excerpt": 80
+      },
       "splits": {
         "golden": 44,
         "train": 24,
@@ -435,7 +506,15 @@
     "m08_draft_rulings": 29,
     "m09_draft_rulings": 14
   },
-  "schema_version": 1,
+  "schema_version": 2,
+  "source_role_disclosure": {
+    "direct_decision_excerpt": "真實唯讀來源摘錄本身即為核心待判斷內容（decision_core），不含跨 split 重複之假設模板。",
+    "paired_target_and_excerpt": "真實唯讀來源摘錄與各 split 互斥之查詢／BDD 目標情境配對，相關度分數由純確定性規則計算，零序號依賴。"
+  },
+  "source_role_distribution": {
+    "direct_decision_excerpt": 729,
+    "paired_target_and_excerpt": 168
+  },
   "totals": {
     "all": 897,
     "golden": 497,

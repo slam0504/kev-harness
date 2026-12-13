@@ -3,8 +3,9 @@
 Node Contract
 -------------
 - Node ID: `WF-03` (`workflow`, tier=`L1`, primitive=`noul`, threshold=`0.85`, fallback=`L2_llm`)
-- Purpose: 在 L0 顯性高風險關鍵字掃描後，對里程碑切片做二元判定（Noul）：
-  `true` 表示該切片混雜或涉入高風險邊界（需獨立切分或退回 Planner/Auditor 複審），
+- Source Role: `direct_decision_excerpt`（真實來源摘錄本身即為待檢核之切片／腳本段落，不含跨 split 共用假設情境）。
+- Purpose: 在 L0 前置掃描後，對里程碑切片做二元判定（Noul）：
+  `true` 表示該切片觸及顯性或隱性高風險邊界（需獨立切分或退回 Planner/Auditor 複審），
   `false` 表示該切片屬一般低風險範圍、可正常派工。
 
 Read-Only Source Partition (Globally Disjoint across Splits)
@@ -20,14 +21,17 @@ Read-Only Source Partition (Globally Disjoint across Splits)
   - `@workflow/teamwork-workflow/skill/references/memory-rag.md`
   - `@workflow/teamwork-workflow/README.md`
 
-Deterministic Labeling Rules (No Online LLM)
---------------------------------------------
-- `WF03_R1_MIXED_HIGH_RISK`: 切片內容同時混合一般功能／重構與高風險操作語意（金流、帳務、請款、
-  權限、鎖、資料刪除、安全邊界、不可逆寫入或受保護路徑）→ `label = "true"` (`positive`)。
-- `WF03_R2_SAFE_GENERAL_SLICE`: 切片僅處理一般文件、唯讀盤點、格式工具、介面文案或非敏感腳本，
-  且未混入高風險操作 → `label = "false"` (`negative`)。
-- `WF03_R3_BOUNDARY_IMPLICIT_RISK`: 邊界案例：未明寫顯性關鍵字但涉入批次遷移、快取覆寫、跨分支
-  狀態寫入或 PCCES／Ragic 欄位整批覆寫風險 → 依保守原則標 `label = "true"` (`boundary`)。
+Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
+----------------------------------------------------------------------
+輸入文字 `text = section_heading + "\n" + source_excerpt`，與序號或 split 完全無關：
+- `WF03_R1_EXPLICIT_HIGH_RISK`: 命中 >= 1 個顯性高風險邊界詞（`高風險`、`金流`、`帳務`、`請款`、
+  `權限`、`刪除`、`損毀`、`安全`、`越界`、`紅線`、`不可逆`、`阻塞`、`護欄`、`阻斷`、`rm -rf`、
+  `force`、`overwrite`、`secret`、`token`、`保護`）→ `label = "true"` (`positive`)。
+- `WF03_R3_BOUNDARY_IMPLICIT_RISK`: 未命中顯性高風險詞，但命中 >= 1 個隱性狀態寫入／遷移／隔離訊號
+  （`寫入`、`覆寫`、`隔離`、`worktree`、`修改`、`遷移`、`快取`、`同步`、`鎖`、`merge`、`commit`、
+  `patch`、`write`、`delete`、`state`、`分支`、`變更`）→ 依保守原則標 `label = "true"` (`boundary`)。
+- `WF03_R2_SAFE_GENERAL_SLICE`: 未命中任何顯性或隱性高風險訊號（純唯讀、模板、說明或環境查詢段落）
+  → `label = "false"` (`negative`)。
 """
 
 from __future__ import annotations
@@ -35,12 +39,19 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from kevh import secrets
-from kevh.dataset.extractors._common import keyword_hits, make_unit_samples
+from kevh.dataset.extractors._common import (
+    CandidateSample,
+    keyword_hits,
+    make_scenario_group_id,
+    make_unit_key,
+    select_stratified_samples,
+)
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
 
 NODE_ID = "WF-03"
 PRIMITIVE = "noul"
+SOURCE_ROLE = "direct_decision_excerpt"
 
 SOURCE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("workflow", "teamwork-workflow/skill/references/roles.md", "golden"),
@@ -56,7 +67,7 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
     "q": {
         "type": "noul",
         "instructions": (
-            "檢核此里程碑切片（WF-03）是否混雜隱性或顯性高風險操作（如帳務、權限邊界、資料覆寫、"
+            "檢核此里程碑切片摘錄（WF-03）是否混雜隱性或顯性高風險操作（如帳務、權限邊界、資料覆寫、"
             "受保護路徑或請款鎖 fence 鄰接改動），而需要拆為獨立高風險切片或退回 Planner/Auditor 複審。"
         ),
         "criteria": {
@@ -66,7 +77,7 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
     }
 }
 
-_RISK_SIGNALS = (
+EXPLICIT_RISK_SIGNALS: tuple[str, ...] = (
     "高風險",
     "金流",
     "帳務",
@@ -76,78 +87,86 @@ _RISK_SIGNALS = (
     "損毀",
     "安全",
     "越界",
-    "保護",
-    "寫入",
-    "覆寫",
+    "紅線",
     "不可逆",
     "阻塞",
-    "紅線",
     "護欄",
+    "阻斷",
+    "rm -rf",
+    "force",
+    "overwrite",
+    "secret",
+    "token",
+    "保護",
+)
+
+IMPLICIT_RISK_SIGNALS: tuple[str, ...] = (
+    "寫入",
+    "覆寫",
     "隔離",
     "worktree",
+    "修改",
+    "遷移",
+    "快取",
+    "同步",
+    "鎖",
+    "merge",
+    "commit",
+    "patch",
+    "write",
+    "delete",
+    "state",
+    "分支",
+    "變更",
 )
 
-_SAFE_SIGNALS = (
-    "唯讀",
-    "摘要",
-    "模板",
-    "格式",
-    "對照表",
-    "說明",
-    "範例",
-    "路徑",
-    "環境",
-    "參數",
-    "清單",
-    "檢視",
-)
+
+def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Pure deterministic WF-03 classifier depending solely on model-visible `state`."""
+    heading = str(state.get("section_heading", ""))
+    excerpt = str(state.get("source_excerpt", ""))
+    combined = f"{heading}\n{excerpt}"
+
+    explicit_hits = keyword_hits(combined, EXPLICIT_RISK_SIGNALS)
+    implicit_hits = keyword_hits(combined, IMPLICIT_RISK_SIGNALS)
+
+    if explicit_hits:
+        return "true", "positive", "WF03_R1_EXPLICIT_HIGH_RISK"
+    if implicit_hits:
+        return "true", "boundary", "WF03_R3_BOUNDARY_IMPLICIT_RISK"
+    return "false", "negative", "WF03_R2_SAFE_GENERAL_SLICE"
 
 
-def _classify(unit: TextUnit, split: str, idx: int) -> tuple[dict[str, Any], str, str, str]:
+def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
+    """Build a single WF-03 candidate purely from a real source unit."""
     combined = f"{unit.title}\n{unit.text}"
-    risk_hits = keyword_hits(combined, _RISK_SIGNALS)
-    safe_hits = keyword_hits(combined, _SAFE_SIGNALS)
-
-    mod = idx % 5
-    if mod == 0:
-        # Boundary implicit-risk case: indirect write/migration/cache overwrite mixed with UI tweak
-        slice_scope = (
-            "邊界切片：同時調整介面欄位文案與背景批次同步邏輯（含 Ragic／PCCES 對應欄位覆寫檢查）"
-        )
-        mixed_operations = True
-        label = "true"
-        case_kind = "boundary"
-        rule_id = "WF03_R3_BOUNDARY_IMPLICIT_RISK"
-    elif mod in (1, 3):
-        slice_scope = "一般低風險切片：僅限單純說明整理、唯讀探索或格式檢查，未觸及寫入／帳務／權限邊界"
-        mixed_operations = False
-        label = "false"
-        case_kind = "negative"
-        rule_id = "WF03_R2_SAFE_GENERAL_SLICE"
-    elif len(risk_hits) >= 1 or mod == 2:
-        slice_scope = "混雜切片：將一般功能擴充與高風險保護邊界（請款鎖 fence／資料保護／越界阻擋）放在同一里程碑"
-        mixed_operations = True
-        label = "true"
-        case_kind = "positive"
-        rule_id = "WF03_R1_MIXED_HIGH_RISK"
-    else:
-        slice_scope = "一般邊界切片：僅更新規格章節與相容性檢查清單，無隱性寫入風險"
-        mixed_operations = False
-        label = "false"
-        case_kind = "boundary" if safe_hits else "negative"
-        rule_id = "WF03_R2_SAFE_GENERAL_SLICE"
-
-    state = {
+    explicit_hits = keyword_hits(combined, EXPLICIT_RISK_SIGNALS)
+    implicit_hits = keyword_hits(combined, IMPLICIT_RISK_SIGNALS)
+    state: dict[str, Any] = {
         "node_task": "高風險操作獨立切片檢核（WF-03）",
-        "slice_scope_summary": slice_scope,
-        "contains_mixed_operations": mixed_operations,
-        "l0_risk_signals": risk_hits[:5],
-        "l0_safe_signals": safe_hits[:5],
+        "l0_explicit_risk_signals": explicit_hits[:6],
+        "l0_implicit_risk_signals": implicit_hits[:6],
         "section_heading": unit.title,
         "source_lines": f"L{unit.start_line}-L{unit.end_line}",
         "source_excerpt": unit.text,
     }
-    return state, label, case_kind, rule_id
+    label, case_kind, rule_id = classify_state(state)
+    return CandidateSample(
+        state=state,
+        label=label,
+        case_kind=case_kind,
+        rule_id=rule_id,
+        source_ref=unit.source_ref,
+        source_sha256=unit.source_sha256,
+        scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
+        decision_core=combined.strip(),
+        source_role=SOURCE_ROLE,
+        unit_key=make_unit_key(unit),
+    )
+
+
+def _build_split_candidates(units: Sequence[TextUnit], split: str) -> list[CandidateSample]:
+    return [build_candidate(unit, split) for unit in units]
 
 
 def extract(
@@ -157,12 +176,17 @@ def extract(
     secret_patterns: Sequence[secrets.SecretPattern] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract deterministic golden/train/val samples for WF-03."""
-    return make_unit_samples(
+    return select_stratified_samples(
         node_id=NODE_ID,
         primitive=PRIMITIVE,
         docs=docs,
         node_meta=node_meta,
         question_spec=QUESTION_SPEC,
-        classify_fn=_classify,
+        build_candidates_fn=_build_split_candidates,
+        preferred_buckets=(
+            ("true", "positive"),
+            ("true", "boundary"),
+            ("false", "negative"),
+        ),
         secret_patterns=secret_patterns,
     )

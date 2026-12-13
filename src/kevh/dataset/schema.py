@@ -15,6 +15,10 @@ from kevh import redline, registry, secrets
 VALID_SPLITS: tuple[str, ...] = ("train", "val", "golden")
 VALID_PRIMITIVES: tuple[str, ...] = ("choice", "noul", "score")
 VALID_CASE_KINDS: tuple[str, ...] = ("positive", "negative", "boundary")
+VALID_SOURCE_ROLES: tuple[str, ...] = (
+    "direct_decision_excerpt",
+    "paired_target_and_excerpt",
+)
 
 DRAFT_STATUS = "draft"
 DRAFT_CONFLICT_NOTE = "可能衝突，待核准"
@@ -40,6 +44,21 @@ REQUIRED_SAMPLE_FIELDS: tuple[str, ...] = (
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SOURCE_REF_RE = re.compile(r"^@[A-Za-z0-9_-]+/[A-Za-z0-9_./\u4e00-\u9fff-]+$")
+
+# Answer-label literal leakage guards inside sample `state`
+_AH06_STATE_ANSWER_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Finding A/B/C", re.compile(r"Finding\s*[ABC]\b", re.IGNORECASE)),
+    ("A/B/C 類", re.compile(r"(?:^|[\s（(「『【/／,，、：:])[ABC]\s*類")),
+    ("分類 A/B/C", re.compile(r"分類\s*[ABC]")),
+    ("review_impact A/B/C", re.compile(r"review_impact\s*[:：]\s*[ABC]", re.IGNORECASE)),
+    ("draft_conflict literal", re.compile(r"\bdraft_conflict\b")),
+    ("Finding B fixed prefix", re.compile(r"此修法會改變同仁操作方式[:：]")),
+)
+
+_AH04_STATE_ANSWER_LEAK_RE = re.compile(
+    r"\b(?:query-ruling|review-pr|investigate-bug|spec-workflow|harness-maintenance)\b",
+    re.IGNORECASE,
+)
 
 # Extended span-cleanup regexes (constructed dynamically so config/secret_patterns.txt
 # remains the single source of truth and source code itself carries zero SEC* literals).
@@ -145,6 +164,21 @@ def build_score_semantics(
     }
 
 
+def check_answer_leakage(node_id: str, state: Any) -> list[str]:
+    """Detect direct answer-label literal leakage inside a sample's `state` payload."""
+    serialized_state = json.dumps(state, ensure_ascii=False, sort_keys=True)
+    leaks: list[str] = []
+    if node_id == "AH-06":
+        for label_name, pat in _AH06_STATE_ANSWER_LEAK_PATTERNS:
+            if pat.search(serialized_state):
+                leaks.append(f"AH-06 state contains forbidden answer-leak pattern: {label_name}")
+    elif node_id == "AH-04":
+        match = _AH04_STATE_ANSWER_LEAK_RE.search(serialized_state)
+        if match:
+            leaks.append(f"AH-04 state contains literal skill-id answer leak: {match.group(0)!r}")
+    return leaks
+
+
 def build_sample(
     *,
     sample_id: str,
@@ -158,6 +192,9 @@ def build_sample(
     source_sha256: str,
     case_kind: str,
     rule_id: str,
+    scenario_group_id: str | None = None,
+    decision_core: str | None = None,
+    source_role: str = "direct_decision_excerpt",
     node_meta: Mapping[str, Any] | None = None,
     secret_patterns: Sequence[secrets.SecretPattern] | None = None,
 ) -> dict[str, Any]:
@@ -173,6 +210,8 @@ def build_sample(
         raise ValueError(f"Invalid split {split!r}: expected one of {VALID_SPLITS}")
     if case_kind not in VALID_CASE_KINDS:
         raise ValueError(f"Invalid case_kind {case_kind!r}: expected one of {VALID_CASE_KINDS}")
+    if source_role not in VALID_SOURCE_ROLES:
+        raise ValueError(f"Invalid source_role {source_role!r}: expected one of {VALID_SOURCE_ROLES}")
     if not _SHA256_HEX_RE.match(source_sha256):
         raise ValueError(f"Invalid source_sha256 for {sample_id}: {source_sha256!r}")
     if not isinstance(source_ref, str) or not source_ref.startswith("@") or ("/" + "Users/") in source_ref:
@@ -183,6 +222,10 @@ def build_sample(
         )
 
     clean_state = sanitize_value(state)
+    answer_leaks = check_answer_leakage(node_id, clean_state)
+    if answer_leaks:
+        raise ValueError(f"Answer-leakage guard rejected {sample_id}: {'; '.join(answer_leaks)}")
+
     clean_questions = sanitize_value(dict(questions))
     if not clean_questions or "q" not in clean_questions:
         raise ValueError(f"questions for {sample_id} must contain primary question key 'q'.")
@@ -198,6 +241,17 @@ def build_sample(
             f"Label {label_str!r} not in valid keys {valid_labels!r} for {sample_id}"
         )
 
+    resolved_group_id = (
+        str(scenario_group_id).strip()
+        if scenario_group_id is not None and str(scenario_group_id).strip()
+        else f"{node_id}:{source_sha256[:12]}"
+    )
+    resolved_core = (
+        sanitize_text(str(decision_core)).strip()
+        if decision_core is not None and str(decision_core).strip()
+        else sanitize_text(json.dumps(clean_state, ensure_ascii=False, sort_keys=True))
+    )
+
     sample: dict[str, Any] = {
         "sample_id": str(sample_id),
         "node_id": node_id,
@@ -212,6 +266,9 @@ def build_sample(
         "source_sha256": source_sha256,
         "case_kind": case_kind,
         "rule_id": str(rule_id),
+        "scenario_group_id": resolved_group_id,
+        "decision_core": resolved_core,
+        "source_role": source_role,
     }
 
     if primitive == "score":
@@ -305,6 +362,16 @@ def validate_sample(
 
     if node_id == "AH-06" and str(sample["label"]).strip().upper() == "C":
         errors.append(f"{sample_id}: AH-06 must never output Finding C")
+
+    for leak_msg in check_answer_leakage(str(node_id), sample.get("state")):
+        errors.append(f"{sample_id}: {leak_msg}")
+
+    if "source_role" in sample and sample["source_role"] not in VALID_SOURCE_ROLES:
+        errors.append(f"{sample_id}: invalid source_role {sample['source_role']!r}")
+    if "scenario_group_id" in sample and not str(sample["scenario_group_id"]).strip():
+        errors.append(f"{sample_id}: scenario_group_id must be non-empty")
+    if "decision_core" in sample and not str(sample["decision_core"]).strip():
+        errors.append(f"{sample_id}: decision_core must be non-empty")
 
     if sample["primitive"] == "score":
         sem = sample.get("score_semantics")

@@ -16,6 +16,7 @@ from kevh.dataset.schema import (
     DRAFT_CONFLICT_NOTE,
     DRAFT_STATUS,
     SourceDoc,
+    check_answer_leakage,
     load_l1_nodes_by_id,
     sha256_file,
     validate_sample,
@@ -35,6 +36,15 @@ RULING_CORPUS_DISCLOSURE: dict[str, Any] = {
     "harness_freshness": "possibly stale",
     "gas_docs_path": "SOURCE_UNAVAILABLE",
     "finding_c_permitted": False,
+}
+
+SOURCE_ROLE_DISCLOSURE: dict[str, str] = {
+    "direct_decision_excerpt": (
+        "真實唯讀來源摘錄本身即為核心待判斷內容（decision_core），不含跨 split 重複之假設模板。"
+    ),
+    "paired_target_and_excerpt": (
+        "真實唯讀來源摘錄與各 split 互斥之查詢／BDD 目標情境配對，相關度分數由純確定性規則計算，零序號依賴。"
+    ),
 }
 
 
@@ -117,10 +127,12 @@ def build_validation_report(
     validation_errors: list[str] = []
     per_node_samples: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     split_totals: Counter[str] = Counter()
+    source_role_totals: Counter[str] = Counter()
     valid_sha_count = 0
     draft_status_count = 0
     conflict_note_count = 0
     finding_c_count = 0
+    answer_leak_count = 0
     secret_findings_count = 0
 
     serialized_lines: list[str] = []
@@ -136,6 +148,7 @@ def build_validation_report(
         split = str(sample.get("split", ""))
         per_node_samples[node_id].append(sample)
         split_totals[split] += 1
+        source_role_totals[str(sample.get("source_role", "unspecified"))] += 1
 
         sha_val = str(sample.get("source_sha256", ""))
         if len(sha_val) == 64 and all(c in "0123456789abcdef" for c in sha_val):
@@ -146,6 +159,7 @@ def build_validation_report(
             conflict_note_count += 1
         if node_id == "AH-06" and str(sample.get("label", "")).strip().upper() == "C":
             finding_c_count += 1
+        answer_leak_count += len(check_answer_leakage(node_id, sample.get("state")))
 
         serialized_lines.append(json.dumps(sample, ensure_ascii=False, sort_keys=True))
 
@@ -176,8 +190,10 @@ def build_validation_report(
         node_splits = Counter(str(s["split"]) for s in node_samples)
         node_labels = Counter(str(s["label"]) for s in node_samples)
         node_kinds = Counter(str(s.get("case_kind", "unknown")) for s in node_samples)
+        node_roles = Counter(str(s.get("source_role", "unspecified")) for s in node_samples)
         unique_hashes = sorted({str(s["source_sha256"]) for s in node_samples})
         unique_refs = sorted({str(s["source_ref"]) for s in node_samples})
+        unique_groups = len({str(s.get("scenario_group_id", "")) for s in node_samples if s.get("scenario_group_id")})
         golden_n = node_splits.get("golden", 0)
         if golden_n < MIN_GOLDEN_PER_NODE:
             golden_threshold_ok = False
@@ -193,6 +209,8 @@ def build_validation_report(
             "golden_min_met": golden_n >= MIN_GOLDEN_PER_NODE,
             "label_distribution": dict(sorted(node_labels.items())),
             "case_kind_distribution": dict(sorted(node_kinds.items())),
+            "source_role_distribution": dict(sorted(node_roles.items())),
+            "distinct_scenario_groups": unique_groups,
             "distinct_source_files": len(unique_refs),
             "distinct_source_sha256": len(unique_hashes),
             "source_refs": unique_refs,
@@ -214,15 +232,18 @@ def build_validation_report(
         and draft_coverage == 1.0
         and conflict_note_coverage == 1.0
         and finding_c_count == 0
+        and answer_leak_count == 0
         and secret_findings_count == 0
         and bool(leakage["ok"])
     )
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "ok": overall_ok,
         "assumption_a3": ASSUMPTION_A3_DISCLOSURE,
         "ruling_corpus_disclosure": dict(RULING_CORPUS_DISCLOSURE),
+        "source_role_disclosure": dict(SOURCE_ROLE_DISCLOSURE),
+        "source_role_distribution": dict(sorted(source_role_totals.items())),
         "node_guard": {
             "expected_l1_nodes": expected_nodes,
             "present_nodes": present_nodes,
@@ -243,6 +264,7 @@ def build_validation_report(
             "draft_status_coverage": draft_coverage,
             "conflict_note_coverage": conflict_note_coverage,
             "finding_c_count": finding_c_count,
+            "answer_leak_count": answer_leak_count,
             "secret_scan_findings": secret_findings_count,
             "validation_error_count": len(validation_errors),
         },
