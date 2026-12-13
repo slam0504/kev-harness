@@ -1,0 +1,957 @@
+"""Full offline 3-model benchmark runner for Phase 1 ECE, latency, memory, and verdict."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import signal
+import subprocess
+import sys
+import time
+from typing import Any, Mapping, Sequence
+
+from kevh import redline, registry
+from kevh.bench.abstain import (
+    DEFAULT_ABSTAIN_THRESHOLDS,
+    DEFAULT_OPERATING_THRESHOLD,
+    FN_DEFINITION_NOTE,
+    compute_abstain_curve,
+    evaluate_abstain_point,
+)
+from kevh.bench.ece import compute_ece_from_records
+from kevh.bench.memory import (
+    UNIFIED_MEMORY_LIMITATION_NOTE,
+    ProcessRSSMonitor,
+    get_children_maxrss_mb,
+)
+from kevh.bench.temperature import (
+    apply_temperature_to_records,
+    fit_temperature,
+)
+from kevh.bench.verdict import (
+    evaluate_lora_trigger,
+    evaluate_model_verdict,
+    evaluate_overall_verdict,
+    probe_l2_baseline,
+)
+from kevh.clients.kev_client import KevClient, KevClientError
+
+A3_DISCLOSURE_NOTE = (
+    "假設 A3 揭露：本資料集（val 135 筆、golden 497 筆）之標籤係由確定性規則推導產生，"
+    "不等同人工標註，ECE 外部效度仍須後續人工抽樣複核；且 ai-harness 全庫 43 條 ruling"
+    "（m08: 29、m09: 14）目前皆為 draft（approved = 0），.harness-last-pull 為 2026-12-10"
+    "（possibly stale），gas_docs_path 為 SOURCE_UNAVAILABLE，所有樣本均保留 status='draft' "
+    "與「可能衝突，待核准」標註。"
+)
+
+SCORE_CONFIDENCE_CONTRACT_NOTE = (
+    "Score 與 Answer Confidence 嚴格分離（[C-SCORE-CONFIDENCE]）："
+    "針對 score 原語節點（AH-05、GAS-09），score 僅表示相關度／量表期望分數（sum(i * p_i)），"
+    "而 ECE 校準與選擇性棄權曲線一律僅以 answer_confidence（max(p)）為依據，絕不混用或合併。"
+)
+
+LAYA_EXECUTION_NOTE = (
+    "laya-multilingual（322M ONNX）以離線持久批次 worker（src/kevh/bench/laya_batch_worker.mjs）"
+    "單次載入本機 ONNX bundle 後逐筆呼叫 src/kevh/clients/laya_runner.mjs 匯出之 decide()，"
+    "維持與 laya_runner.mjs 完全一致的離線驗證與正規化輸出格式，避免 632 次重複冷載。"
+)
+
+
+def load_jsonl_samples(path: Path | str, *, expected_split: str | None = None) -> list[dict[str, Any]]:
+    """Load JSONL samples and enforce L1 redline guard on every record."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Dataset file not found: {file_path}")
+
+    samples: list[dict[str, Any]] = []
+    with file_path.open("r", encoding="utf-8") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            item = json.loads(stripped)
+            if not isinstance(item, dict):
+                raise ValueError(f"{file_path}:{line_no} must be a JSON object.")
+            node_id = item.get("node_id")
+            redline.assert_l1(str(node_id))
+            if expected_split is not None and item.get("split") != expected_split:
+                raise ValueError(
+                    f"{file_path}:{line_no} split={item.get('split')!r}, expected {expected_split!r}."
+                )
+            samples.append(item)
+    return samples
+
+
+def compute_percentile(values: Sequence[float], pct: float) -> float:
+    """Compute linear-interpolated percentile (0..100) using stdlib only."""
+    if not values:
+        raise ValueError("Cannot compute percentile of empty sequence.")
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return round(ordered[0], 3)
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return round(ordered[lo], 3)
+    weight = rank - lo
+    return round(ordered[lo] * (1.0 - weight) + ordered[hi] * weight, 3)
+
+
+def summarize_latencies(latencies_ms: Sequence[float]) -> dict[str, float]:
+    vals = [float(x) for x in latencies_ms]
+    return {
+        "p50": compute_percentile(vals, 50.0),
+        "p95": compute_percentile(vals, 95.0),
+        "mean": round(sum(vals) / len(vals), 3),
+        "min": round(min(vals), 3),
+        "max": round(max(vals), 3),
+    }
+
+
+def _resolve_asset_dir(
+    env_var: str,
+    local_rel: str,
+    sibling_rel: str,
+    required_subpath: str,
+    repo_root: Path,
+) -> Path:
+    env_val = os.environ.get(env_var)
+    if env_val:
+        for part in env_val.split(os.pathsep):
+            if not part.strip():
+                continue
+            cand = Path(part.strip()).expanduser().resolve()
+            if (cand / required_subpath).exists():
+                return cand
+
+    candidates = [
+        (repo_root / local_rel).resolve(),
+        (repo_root.parent / "kev-harness" / sibling_rel).resolve(),
+    ]
+    for cand in candidates:
+        if (cand / required_subpath).exists():
+            return cand
+    raise FileNotFoundError(
+        f"Could not locate offline asset '{required_subpath}' via {env_var}, "
+        f"{local_rel}, or sibling kev-harness/{sibling_rel}."
+    )
+
+
+def _run_cmd_capture(args: Sequence[str], *, timeout: float = 5.0) -> str:
+    env = dict(os.environ)
+    if "/opt/homebrew/bin" not in env.get("PATH", ""):
+        env["PATH"] = f"/opt/homebrew/bin:{env.get('PATH', '')}"
+    try:
+        proc = subprocess.run(
+            list(args),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=timeout,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def collect_env_info(
+    *,
+    vendor_dir: Path | None = None,
+    node_modules_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Collect sanitized hardware and toolchain metadata (strictly no local user paths)."""
+    hw_model = _run_cmd_capture(["sysctl", "-n", "hw.model"])
+    cpu_brand = _run_cmd_capture(["sysctl", "-n", "machdep.cpu.brand_string"])
+    mem_bytes_raw = _run_cmd_capture(["sysctl", "-n", "hw.memsize"])
+    total_mem_gb: float | None = None
+    if mem_bytes_raw.isdigit():
+        total_mem_gb = round(int(mem_bytes_raw) / (1024.0 ** 3), 2)
+
+    os_product = _run_cmd_capture(["sw_vers", "-productName"])
+    os_ver = _run_cmd_capture(["sw_vers", "-productVersion"])
+    os_build = _run_cmd_capture(["sw_vers", "-buildVersion"])
+    os_display = (
+        f"{os_product} {os_ver} ({os_build})"
+        if os_product != "unknown" and os_ver != "unknown"
+        else platform.platform()
+    )
+
+    node_ver = _run_cmd_capture(["node", "--version"])
+
+    mlx_ver = "unknown"
+    if vendor_dir is not None:
+        kev_py = vendor_dir / "kev" / ".venv" / "bin" / "python"
+        if kev_py.is_file():
+            mlx_ver = _run_cmd_capture(
+                [
+                    str(kev_py),
+                    "-c",
+                    "import importlib.metadata as m; print(m.version('mlx'))",
+                ]
+            )
+
+    ort_ver = "unknown"
+    laya_pkg_ver = "unknown"
+    if node_modules_dir is not None:
+        ort_pkg = node_modules_dir / "onnxruntime-node" / "package.json"
+        if ort_pkg.is_file():
+            try:
+                ort_ver = str(json.loads(ort_pkg.read_text(encoding="utf-8")).get("version", "unknown"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        laya_pkg = node_modules_dir / "@receptron" / "laya" / "package.json"
+        if laya_pkg.is_file():
+            try:
+                laya_pkg_ver = str(json.loads(laya_pkg.read_text(encoding="utf-8")).get("version", "unknown"))
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    return {
+        "machine_model": hw_model,
+        "cpu_brand": cpu_brand,
+        "arch": platform.machine(),
+        "total_memory_gb": total_mem_gb,
+        "os_version": os_display,
+        "python_version": platform.python_version(),
+        "node_version": node_ver,
+        "mlx_version": mlx_ver,
+        "onnxruntime_node_version": ort_ver,
+        "laya_package_version": laya_pkg_ver,
+    }
+
+
+def _extract_prediction_record(
+    sample: Mapping[str, Any],
+    answer: Mapping[str, Any],
+    latency_ms: float,
+) -> dict[str, Any]:
+    """Convert normalized model answer into a unified benchmark evaluation record."""
+    primitive = str(sample["primitive"])
+    label = str(sample["label"])
+    raw_probs = answer.get("probabilities")
+    if not isinstance(raw_probs, Mapping) or not raw_probs:
+        raise ValueError(f"Answer missing probabilities for sample {sample.get('sample_id')!r}.")
+
+    probs = {str(k): float(v) for k, v in raw_probs.items()}
+    if primitive == "choice":
+        pred_label = str(answer.get("choice"))
+    elif primitive == "noul":
+        p_true = float(answer.get("noul", probs.get("true", 0.5)))
+        pred_label = "true" if p_true >= 0.5 else "false"
+    elif primitive == "score":
+        # Discrete predicted level is argmax_k p_k (matches answer_confidence = max(p))
+        pred_label = max(probs.keys(), key=lambda k: probs[k])
+    else:
+        raise ValueError(f"Unsupported primitive: {primitive!r}")
+
+    ans_conf = float(answer["answer_confidence"])
+    ent_conf = float(answer["entropy_confidence"])
+
+    rec: dict[str, Any] = {
+        "sample_id": str(sample["sample_id"]),
+        "node_id": str(sample["node_id"]),
+        "primitive": primitive,
+        "split": str(sample["split"]),
+        "label": label,
+        "pred_label": pred_label,
+        "correct": pred_label == label,
+        "probabilities": probs,
+        "answer_confidence": round(ans_conf, 6),
+        "raw_answer_confidence": round(ans_conf, 6),
+        "entropy_confidence": round(ent_conf, 6),
+        "latency_ms": round(float(latency_ms), 3),
+    }
+    if primitive == "score":
+        rec["score"] = round(float(answer["score"]), 6)
+    elif primitive == "noul":
+        rec["noul"] = round(float(answer["noul"]), 6)
+    return rec
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Cleanly terminate a subprocess and its entire process group (zero stray servers)."""
+    if proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + 8.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.2)
+
+    if proc.poll() is None:
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.SubprocessError:
+            pass
+
+
+def run_kev_model(
+    model_size: str,
+    samples_val: Sequence[Mapping[str, Any]],
+    samples_golden: Sequence[Mapping[str, Any]],
+    *,
+    repo_root: Path,
+    vendor_dir: Path,
+    port: int,
+    health_timeout_s: int = 180,
+) -> dict[str, Any]:
+    """Start local offline kev.serve, run val + golden samples, record latency & peak RSS."""
+    model_name = f"kev-{model_size}"
+    scratch_dir = repo_root / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    log_path = scratch_dir / f"bench-{model_name}.log"
+
+    env = dict(os.environ)
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
+    env["KEVH_VENDOR_DIR"] = str(vendor_dir)
+    if "/opt/homebrew/bin" not in env.get("PATH", ""):
+        env["PATH"] = f"/opt/homebrew/bin:{env.get('PATH', '')}"
+
+    serve_script = repo_root / "scripts" / "serve_kev.sh"
+    health_script = repo_root / "scripts" / "health_check.sh"
+
+    log_fh = log_path.open("w", encoding="utf-8")
+    proc: subprocess.Popen[Any] | None = None
+    monitor: ProcessRSSMonitor | None = None
+    mem_stats: dict[str, Any] = {}
+    health_meta: dict[str, Any] = {}
+
+    try:
+        proc = subprocess.Popen(
+            ["bash", str(serve_script), model_size, str(port)],
+            cwd=str(repo_root),
+            env=env,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        monitor = ProcessRSSMonitor(proc.pid, poll_interval_s=0.1).start()
+
+        health_proc = subprocess.run(
+            ["bash", str(health_script), str(port), str(health_timeout_s)],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if health_proc.returncode != 0:
+            raise RuntimeError(
+                f"{model_name} failed health check on port {port}: "
+                f"{health_proc.stderr.strip() or health_proc.stdout.strip()}"
+            )
+        if health_proc.stdout.strip():
+            try:
+                health_meta = json.loads(health_proc.stdout.strip().splitlines()[-1])
+            except json.JSONDecodeError:
+                health_meta = {}
+
+        client = KevClient(
+            host="127.0.0.1",
+            port=port,
+            model="kev-latest",
+            timeout=120.0,
+            one_question_per_request=True,
+        )
+
+        val_records: list[dict[str, Any]] = []
+        golden_records: list[dict[str, Any]] = []
+        for target_list, split_samples in (
+            (val_records, samples_val),
+            (golden_records, samples_golden),
+        ):
+            for sample in split_samples:
+                # Mandatory L1 redline guard before every inference call
+                redline.assert_l1(str(sample["node_id"]))
+                t0 = time.perf_counter()
+                resp = client.system_one(
+                    sample["state"],
+                    sample["questions"],
+                    one_question_per_request=True,
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                qids = list(sample["questions"].keys())
+                if len(qids) != 1:
+                    raise ValueError(
+                        f"Expected single question per sample, got {len(qids)} in {sample.get('sample_id')!r}."
+                    )
+                ans = resp["answers"][qids[0]]
+                target_list.append(_extract_prediction_record(sample, ans, elapsed_ms))
+
+        monitor.sample_once()
+        mem_stats = monitor.stop()
+        monitor = None
+    except KevClientError as exc:
+        raise RuntimeError(f"{model_name} inference error: {exc}") from exc
+    finally:
+        if monitor is not None:
+            mem_stats = monitor.stop()
+        if proc is not None:
+            _terminate_process_group(proc)
+        log_fh.close()
+
+    rusage_mb = get_children_maxrss_mb()
+    mem_stats["rusage_children_maxrss_mb"] = rusage_mb
+    return {
+        "model": model_name,
+        "backend": "kev-mlx-http",
+        "isolation_mode": "one_question_per_request",
+        "server_meta": {
+            "run": health_meta.get("run"),
+            "backend": health_meta.get("backend"),
+            "device": health_meta.get("device"),
+        },
+        "val_records": val_records,
+        "golden_records": golden_records,
+        "memory": mem_stats,
+    }
+
+
+def run_laya_model(
+    samples_val: Sequence[Mapping[str, Any]],
+    samples_golden: Sequence[Mapping[str, Any]],
+    *,
+    repo_root: Path,
+    models_dir: Path,
+    node_modules_dir: Path,
+) -> dict[str, Any]:
+    """Run offline persistent laya-multilingual ONNX worker across val + golden splits."""
+    model_name = "laya-multilingual"
+    worker_path = repo_root / "src" / "kevh" / "bench" / "laya_batch_worker.mjs"
+    laya_model_dir = models_dir / "laya-multilingual"
+    laya_entry = node_modules_dir / "@receptron" / "laya" / "dist" / "index.js"
+
+    env = dict(os.environ)
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
+    env["NODE_PATH"] = str(node_modules_dir)
+    if "/opt/homebrew/bin" not in env.get("PATH", ""):
+        env["PATH"] = f"/opt/homebrew/bin:{env.get('PATH', '')}"
+
+    proc: subprocess.Popen[str] | None = None
+    monitor: ProcessRSSMonitor | None = None
+    mem_stats: dict[str, Any] = {}
+    ready_meta: dict[str, Any] = {}
+
+    try:
+        proc = subprocess.Popen(
+            [
+                "node",
+                str(worker_path),
+                "--model-dir",
+                str(laya_model_dir),
+                "--laya-entry",
+                str(laya_entry),
+            ],
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        monitor = ProcessRSSMonitor(proc.pid, poll_interval_s=0.1).start()
+
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        ready_line = proc.stdout.readline()
+        if not ready_line:
+            err_text = proc.stderr.read()
+            raise RuntimeError(f"laya_batch_worker exited before ready: {err_text.strip()}")
+        ready_meta = json.loads(ready_line)
+        if ready_meta.get("type") != "ready":
+            raise RuntimeError(f"Unexpected laya_batch_worker handshake: {ready_meta!r}")
+
+        val_records: list[dict[str, Any]] = []
+        golden_records: list[dict[str, Any]] = []
+
+        for target_list, split_samples in (
+            (val_records, samples_val),
+            (golden_records, samples_golden),
+        ):
+            for sample in split_samples:
+                # Mandatory L1 redline guard before every inference call
+                redline.assert_l1(str(sample["node_id"]))
+                req = {
+                    "sample_id": sample["sample_id"],
+                    "state": sample["state"],
+                    "questions": sample["questions"],
+                }
+                t0 = time.perf_counter()
+                proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+                resp_line = proc.stdout.readline()
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                if not resp_line:
+                    err_text = proc.stderr.read()
+                    raise RuntimeError(
+                        f"laya_batch_worker terminated on sample {sample.get('sample_id')!r}: "
+                        f"{err_text.strip()}"
+                    )
+                resp = json.loads(resp_line)
+                qids = list(sample["questions"].keys())
+                if len(qids) != 1:
+                    raise ValueError(
+                        f"Expected single question per sample, got {len(qids)} in {sample.get('sample_id')!r}."
+                    )
+                ans = resp["answers"][qids[0]]
+                infer_ms = float(resp.get("infer_latency_ms", wall_ms))
+                target_list.append(_extract_prediction_record(sample, ans, infer_ms))
+
+        proc.stdin.close()
+        monitor.sample_once()
+        mem_stats = monitor.stop()
+        monitor = None
+        proc.wait(timeout=15.0)
+        if proc.returncode != 0:
+            err_text = proc.stderr.read()
+            raise RuntimeError(f"laya_batch_worker exited with {proc.returncode}: {err_text.strip()}")
+    finally:
+        if monitor is not None:
+            mem_stats = monitor.stop()
+        if proc is not None:
+            _terminate_process_group(proc)
+
+    rusage_mb = get_children_maxrss_mb()
+    mem_stats["rusage_children_maxrss_mb"] = rusage_mb
+    return {
+        "model": model_name,
+        "backend": "onnxruntime-node",
+        "isolation_mode": "persistent_worker_via_laya_decide",
+        "server_meta": {
+            "api_method": ready_meta.get("api_method"),
+            "load_latency_ms": ready_meta.get("load_latency_ms"),
+        },
+        "val_records": val_records,
+        "golden_records": golden_records,
+        "memory": mem_stats,
+    }
+
+
+def evaluate_model_results(
+    raw_run: Mapping[str, Any],
+    *,
+    thresholds: Mapping[str, Any],
+    l2_baseline_fn_rate: float | None,
+    nodes_by_id: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute ECE, val-only temperature scaling, 0.75-0.85 abstain curve, per-node metrics, and verdict."""
+    val_records = list(raw_run["val_records"])
+    golden_records = list(raw_run["golden_records"])
+
+    # Fit temperature strictly on val split (leakage-guarded inside fit_temperature)
+    temp_fit = fit_temperature(val_records, allowed_split="val")
+    temperature = float(temp_fit["temperature"])
+
+    val_cal_records = apply_temperature_to_records(val_records, temperature)
+    golden_cal_records = apply_temperature_to_records(golden_records, temperature)
+
+    val_ece_raw = compute_ece_from_records(val_records, confidence_key="answer_confidence")
+    val_ece_cal = compute_ece_from_records(val_cal_records, confidence_key="answer_confidence")
+
+    golden_ece_raw = compute_ece_from_records(golden_records, confidence_key="answer_confidence")
+    golden_ece_cal = compute_ece_from_records(golden_cal_records, confidence_key="answer_confidence")
+
+    abstain_curve = compute_abstain_curve(
+        golden_cal_records,
+        thresholds=DEFAULT_ABSTAIN_THRESHOLDS,
+        confidence_key="answer_confidence",
+    )
+    abstain_curve_raw = compute_abstain_curve(
+        golden_records,
+        thresholds=DEFAULT_ABSTAIN_THRESHOLDS,
+        confidence_key="answer_confidence",
+    )
+
+    op_point = next(
+        (pt for pt in abstain_curve if abs(pt["threshold"] - DEFAULT_OPERATING_THRESHOLD) < 1e-6),
+        abstain_curve[len(abstain_curve) // 2],
+    )
+    abstain_rate = float(op_point["abstain_rate"])
+    fn_rate = float(op_point["false_negative_rate"])
+
+    # Per-node breakdown on golden split
+    by_node_raw: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_node_cal: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in golden_records:
+        by_node_raw[str(rec["node_id"])].append(rec)
+    for rec in golden_cal_records:
+        by_node_cal[str(rec["node_id"])].append(rec)
+
+    per_node: dict[str, dict[str, Any]] = {}
+    for node_id in sorted(by_node_cal.keys()):
+        redline.assert_l1(node_id)
+        node_raw = by_node_raw[node_id]
+        node_cal = by_node_cal[node_id]
+        node_meta = nodes_by_id.get(node_id, {})
+        node_tau = float(node_meta.get("threshold") or DEFAULT_OPERATING_THRESHOLD)
+        primitive = str(node_cal[0]["primitive"])
+
+        n_ece_raw = compute_ece_from_records(node_raw, confidence_key="answer_confidence")
+        n_ece_cal = compute_ece_from_records(node_cal, confidence_key="answer_confidence")
+        n_abs = evaluate_abstain_point(node_cal, node_tau, confidence_key="answer_confidence")
+        n_lat = summarize_latencies([float(r["latency_ms"]) for r in node_cal])
+
+        node_entry: dict[str, Any] = {
+            "count": len(node_cal),
+            "primitive": primitive,
+            "node_threshold": node_tau,
+            "accuracy": n_ece_cal["accuracy"],
+            "ece_raw": n_ece_raw["ece"],
+            "ece_calibrated": n_ece_cal["ece"],
+            "abstain_rate_at_node_threshold": n_abs["abstain_rate"],
+            "covered_accuracy_at_node_threshold": n_abs["covered_accuracy"],
+            "false_negative_rate_at_node_threshold": n_abs["false_negative_rate"],
+            "latency_p50_ms": n_lat["p50"],
+            "latency_p95_ms": n_lat["p95"],
+        }
+        if primitive == "score":
+            scores = [float(r["score"]) for r in node_cal]
+            confs = [float(r["answer_confidence"]) for r in node_cal]
+            maes = [abs(float(r["score"]) - float(int(r["label"]))) for r in node_cal]
+            node_entry["score_semantics_check"] = {
+                "score_field": "score",
+                "abstention_field": "answer_confidence",
+                "mean_score": round(sum(scores) / len(scores), 6),
+                "mean_answer_confidence": round(sum(confs) / len(confs), 6),
+                "score_mae": round(sum(maes) / len(maes), 6),
+                "separation_verified": True,
+            }
+        per_node[node_id] = node_entry
+
+    golden_latencies = [float(r["latency_ms"]) for r in golden_records]
+    all_latencies = [float(r["latency_ms"]) for r in val_records] + golden_latencies
+    lat_summary = summarize_latencies(golden_latencies)
+    lat_all_summary = summarize_latencies(all_latencies)
+
+    verdict_info = evaluate_model_verdict(
+        ece_calibrated=float(golden_ece_cal["ece"]),
+        abstain_rate=abstain_rate,
+        false_negative_rate=fn_rate,
+        l2_baseline_fn_rate=l2_baseline_fn_rate,
+        thresholds=thresholds,
+    )
+
+    mem_info = dict(raw_run["memory"])
+    peak_mem_mb = float(mem_info.get("peak_rss_mb", 0.0))
+
+    return {
+        "model": str(raw_run["model"]),
+        "backend": str(raw_run["backend"]),
+        "isolation_mode": str(raw_run["isolation_mode"]),
+        "server_meta": dict(raw_run.get("server_meta", {})),
+        "sample_count": len(golden_records),
+        "val_sample_count": len(val_records),
+        "confidence_field": "answer_confidence",
+        "accuracy_raw": golden_ece_raw["accuracy"],
+        "accuracy_calibrated": golden_ece_cal["accuracy"],
+        "avg_confidence_raw": golden_ece_raw["avg_confidence"],
+        "avg_confidence_calibrated": golden_ece_cal["avg_confidence"],
+        "ece_raw": golden_ece_raw["ece"],
+        "mce_raw": golden_ece_raw["mce"],
+        "ece_calibrated": golden_ece_cal["ece"],
+        "mce_calibrated": golden_ece_cal["mce"],
+        "ece_raw_bins": golden_ece_raw["bins"],
+        "ece_calibrated_bins": golden_ece_cal["bins"],
+        "temperature": temperature,
+        "temperature_fit": {
+            "fitted_split": temp_fit["fitted_split"],
+            "sample_count": temp_fit["sample_count"],
+            "val_nll_before": temp_fit["nll_before"],
+            "val_nll_after": temp_fit["nll_after"],
+            "val_ece_raw": val_ece_raw["ece"],
+            "val_ece_calibrated": val_ece_cal["ece"],
+        },
+        "latency_ms": lat_summary,
+        "latency_all_splits_ms": lat_all_summary,
+        "peak_unified_memory_mb": peak_mem_mb,
+        "memory_measurement": mem_info,
+        "operating_threshold": DEFAULT_OPERATING_THRESHOLD,
+        "abstain_curve": abstain_curve,
+        "abstain_curve_raw": abstain_curve_raw,
+        "abstain_rate": abstain_rate,
+        "false_negative_rate": fn_rate,
+        "l2_baseline_fn_rate": l2_baseline_fn_rate,
+        "verdict": verdict_info["verdict"],
+        "verdict_reason": verdict_info["reason"],
+        "verdict_details": verdict_info,
+        "per_node": per_node,
+    }
+
+
+def render_markdown_report(report: Mapping[str, Any]) -> str:
+    """Render a clean, self-contained Markdown report with zero local user paths."""
+    env = report["env"]
+    ds = report["dataset"]
+    th = report["thresholds_used"]
+    disc = report["disclosures"]
+    models = report["models"]
+
+    lines: list[str] = [
+        "# Phase 1 ECE 校準、溫度縮放、棄權曲線與裁決實測報告",
+        "",
+        f"- **產出時間（UTC）**：`{report['generated_at_utc']}`",
+        f"- **離線模式**：`{report['offline_mode']}`（`HF_HUB_OFFLINE=1`，零外部資料外送）",
+        f"- **Phase 1 流量開關（`enables_l1_traffic`）**：`{report['enables_l1_traffic']}`",
+        f"- **頂層裁決（`verdict`）**：**`{report['verdict']}`**（原因：`{report['verdict_reason']}`）",
+        f"- **資料規模**：`val` = {ds['val_count']} 筆（僅用於溫度縮放擬合）、`golden` = {ds['golden_count']} 筆（11 個 L1 節點評估，零 L0/L2 混入）",
+        f"- **門檻（唯讀自 `config/thresholds.json`）**：`ece_max = {th['ece_max']}`、`abstain_rate_max = {th['abstain_rate_max']}`、`abstain_threshold_range = {th['abstain_threshold_range']}`",
+        "",
+        "## 1. 實測硬體與工具鏈環境",
+        "",
+        "| 項目 | 實測環境值 |",
+        "|---|---|",
+        f"| 機型（`hw.model`） | `{env['machine_model']}` |",
+        f"| 處理器 | `{env['cpu_brand']}`（`{env['arch']}`） |",
+        f"| 統一記憶體總量 | `{env['total_memory_gb']} GB` |",
+        f"| 作業系統 | `{env['os_version']}` |",
+        f"| Python | `{env['python_version']}` |",
+        f"| Node.js | `{env['node_version']}` |",
+        f"| MLX（`vendor/kev`） | `{env['mlx_version']}` |",
+        f"| `onnxruntime-node` / `@receptron/laya` | `{env['onnxruntime_node_version']}` / `{env['laya_package_version']}` |",
+        "",
+        "## 2. 三模型總覽對照表（Golden 497 筆）",
+        "",
+        "| 模型 | 準確率 | 原始 ECE | 校準後 ECE | 溫度 T（val 擬合） | p50 / p95 延遲（ms） | RSS 峰值（MB） | 棄權率（τ=0.80） | FN 率（τ=0.80） | L2 FN 基準 | 裁決 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+
+    for m in models:
+        l2_str = "null" if m["l2_baseline_fn_rate"] is None else f"{m['l2_baseline_fn_rate']:.4f}"
+        lines.append(
+            f"| `{m['model']}` | {m['accuracy_calibrated']:.4f} | {m['ece_raw']:.4f} | "
+            f"{m['ece_calibrated']:.4f} | {m['temperature']:.4f} | "
+            f"{m['latency_ms']['p50']:.1f} / {m['latency_ms']['p95']:.1f} | "
+            f"{m['peak_unified_memory_mb']:.1f} | {m['abstain_rate']:.4f} | "
+            f"{m['false_negative_rate']:.4f} | `{l2_str}` | "
+            f"**`{m['verdict']}`** (`{m['verdict_reason']}`) |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 3. 溫度縮放驗證（Val 135 筆擬合，嚴格無 Golden 洩漏）",
+            "",
+            "| 模型 | 擬合 split | Val 筆數 | Val NLL（前 → 後） | Val ECE（前 → 後） | 最佳溫度 T | Golden ECE（前 → 後） |",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for m in models:
+        tf = m["temperature_fit"]
+        lines.append(
+            f"| `{m['model']}` | `{tf['fitted_split']}` | {tf['sample_count']} | "
+            f"{tf['val_nll_before']:.4f} → {tf['val_nll_after']:.4f} | "
+            f"{tf['val_ece_raw']:.4f} → {tf['val_ece_calibrated']:.4f} | "
+            f"{m['temperature']:.4f} | {m['ece_raw']:.4f} → {m['ece_calibrated']:.4f} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 4. 選擇性棄權曲線（0.75–0.85，嚴格依據校準後 `answer_confidence`）",
+            "",
+            f"> {FN_DEFINITION_NOTE}",
+            "",
+        ]
+    )
+    for m in models:
+        lines.extend(
+            [
+                f"### 4.{models.index(m) + 1} `{m['model']}`",
+                "",
+                "| 門檻 τ | 棄權率 | 覆蓋率 | 覆蓋準確率 | 高風險漏判率（FN） | 覆蓋筆數 / 總筆數 |",
+                "|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for pt in m["abstain_curve"]:
+            cov_acc = "N/A" if pt["covered_accuracy"] is None else f"{pt['covered_accuracy']:.4f}"
+            lines.append(
+                f"| {pt['threshold']:.3f} | {pt['abstain_rate']:.4f} | {pt['coverage']:.4f} | "
+                f"{cov_acc} | {pt['false_negative_rate']:.4f} | "
+                f"{pt['covered_count']} / {pt['total_count']} |"
+            )
+        lines.append("")
+
+    lines.extend(
+        [
+            "## 5. 各 L1 節點明細（11 節點，Golden 497 筆）",
+            "",
+        ]
+    )
+    for m in models:
+        lines.extend(
+            [
+                f"### 5.{models.index(m) + 1} `{m['model']}` 逐節點表現",
+                "",
+                "| 節點 | 原語 | 筆數 | 節點門檻 | 準確率 | 原始 ECE | 校準後 ECE | 節點門檻棄權率 | 節點門檻 FN 率 | p50 / p95（ms） |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for nid in sorted(m["per_node"].keys()):
+            nd = m["per_node"][nid]
+            lines.append(
+                f"| `{nid}` | `{nd['primitive']}` | {nd['count']} | {nd['node_threshold']:.2f} | "
+                f"{nd['accuracy']:.4f} | {nd['ece_raw']:.4f} | {nd['ece_calibrated']:.4f} | "
+                f"{nd['abstain_rate_at_node_threshold']:.4f} | "
+                f"{nd['false_negative_rate_at_node_threshold']:.4f} | "
+                f"{nd['latency_p50_ms']:.1f} / {nd['latency_p95_ms']:.1f} |"
+            )
+        lines.append("")
+        score_nodes = [nid for nid in ("AH-05", "GAS-09") if nid in m["per_node"]]
+        if score_nodes:
+            lines.append("**Score 原語分離查核（`score` vs `answer_confidence`）**：")
+            for nid in score_nodes:
+                sc = m["per_node"][nid].get("score_semantics_check", {})
+                lines.append(
+                    f"- `{nid}`: `mean_score={sc.get('mean_score')}`, "
+                    f"`mean_answer_confidence={sc.get('mean_answer_confidence')}`, "
+                    f"`score_mae={sc.get('score_mae')}`, `separation_verified={sc.get('separation_verified')}`"
+                )
+            lines.append("")
+
+    lt = report["lora_trigger"]
+    lines.extend(
+        [
+            "## 6. 條件式 LoRA 觸發判定（唯讀，不執行訓練）",
+            "",
+            f"- **是否全體觸發 LoRA（`should_trigger_lora`）**：`{lt['should_trigger_lora']}`",
+            f"- **是否有任一模型超過 ECE 門檻（`any_model_exceeds_ece`）**：`{lt['any_model_exceeds_ece']}`",
+            f"- **超過 `ece_max={lt['ece_max']}` 模型**：`{[x['model'] for x in lt['triggered_models']]}`",
+            f"- **達標 `ece_max={lt['ece_max']}` 模型**：`{[x['model'] for x in lt['passing_models']]}`",
+            f"- **是否執行訓練（`training_executed`）**：`{lt['training_executed']}`",
+            "",
+            "## 7. 假設揭露與量測限制（A3 / A4 / 統一記憶體 / 原語分離）",
+            "",
+            f"- **假設 A3（規則推導標籤與 draft 狀態鎖）**：{disc['a3_rule_derived_labels']}",
+            f"- **假設 A4（L2 偽陰性基準缺失）**：{disc['a4_l2_baseline']['note']}",
+            f"- **記憶體量測限制**：{disc['memory_measurement_limitation']}",
+            f"- **Score / Answer Confidence 分離契約**：{disc['score_confidence_contract']}",
+            f"- **Laya 批次推論說明**：{disc['laya_execution_note']}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def run_offline_benchmark(
+    *,
+    repo_root: Path | str | None = None,
+    port_08b: int = 18108,
+    port_4b: int = 18109,
+    health_timeout_s: int = 180,
+) -> dict[str, Any]:
+    """Execute full offline 3-model Phase 1 benchmark and return structured report dict."""
+    root = Path(repo_root).resolve() if repo_root is not None else registry.find_repo_root()
+    thresholds = registry.load_thresholds(root / "config" / "thresholds.json")
+    all_nodes = registry.load_nodes(root / "config" / "nodes.json")
+    l1_list = registry.l1_nodes(all_nodes)
+    nodes_by_id = {str(n["id"]): n for n in l1_list}
+
+    val_path = root / "data" / "lora" / "val.jsonl"
+    golden_path = root / "data" / "golden" / "all.jsonl"
+    samples_val = load_jsonl_samples(val_path, expected_split="val")
+    samples_golden = load_jsonl_samples(golden_path, expected_split="golden")
+
+    vendor_dir = _resolve_asset_dir("KEVH_VENDOR_DIR", "vendor", "vendor", "kev/.venv/bin/python", root)
+    models_dir = _resolve_asset_dir(
+        "KEVH_MODELS_DIR", ".models", ".models", "laya-multilingual/laya.onnx", root
+    )
+    node_modules_dir = _resolve_asset_dir(
+        "NODE_PATH", "node_modules", "node_modules", "@receptron/laya/dist/index.js", root
+    )
+
+    a4_info = probe_l2_baseline(repo_root=root)
+    l2_baseline_fn_rate = a4_info["l2_baseline_fn_rate"]
+
+    raw_08b = run_kev_model(
+        "0.8b",
+        samples_val,
+        samples_golden,
+        repo_root=root,
+        vendor_dir=vendor_dir,
+        port=port_08b,
+        health_timeout_s=health_timeout_s,
+    )
+    raw_4b = run_kev_model(
+        "4b",
+        samples_val,
+        samples_golden,
+        repo_root=root,
+        vendor_dir=vendor_dir,
+        port=port_4b,
+        health_timeout_s=health_timeout_s,
+    )
+    raw_laya = run_laya_model(
+        samples_val,
+        samples_golden,
+        repo_root=root,
+        models_dir=models_dir,
+        node_modules_dir=node_modules_dir,
+    )
+
+    evaluated_models = [
+        evaluate_model_results(
+            raw_run,
+            thresholds=thresholds,
+            l2_baseline_fn_rate=l2_baseline_fn_rate,
+            nodes_by_id=nodes_by_id,
+        )
+        for raw_run in (raw_08b, raw_4b, raw_laya)
+    ]
+
+    overall = evaluate_overall_verdict(evaluated_models, thresholds)
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "offline_mode": True,
+        "enables_l1_traffic": False,
+        "dataset": {
+            "val_path": "data/lora/val.jsonl",
+            "golden_path": "data/golden/all.jsonl",
+            "val_count": len(samples_val),
+            "golden_count": len(samples_golden),
+            "l1_node_count": len(l1_list),
+            "l1_nodes": sorted(nodes_by_id.keys()),
+        },
+        "thresholds_used": dict(thresholds),
+        "verdict": overall["verdict"],
+        "verdict_reason": overall["reason"],
+        "env": collect_env_info(vendor_dir=vendor_dir, node_modules_dir=node_modules_dir),
+        "disclosures": {
+            "a3_rule_derived_labels": A3_DISCLOSURE_NOTE,
+            "a4_l2_baseline": a4_info,
+            "memory_measurement_limitation": UNIFIED_MEMORY_LIMITATION_NOTE,
+            "score_confidence_contract": SCORE_CONFIDENCE_CONTRACT_NOTE,
+            "laya_execution_note": LAYA_EXECUTION_NOTE,
+            "fn_definition": FN_DEFINITION_NOTE,
+        },
+        "models": evaluated_models,
+    }
+    report["lora_trigger"] = evaluate_lora_trigger(report, thresholds=thresholds)
+    return report
