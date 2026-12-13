@@ -1,0 +1,445 @@
+{
+  "assumption_a3": "假設 A3：本資料集標籤由確定性規則推導，不等同人工標註，ECE 外部效度須後續人工抽樣複核。",
+  "coverage": {
+    "conflict_note_coverage": 1.0,
+    "draft_status_coverage": 1.0,
+    "finding_c_count": 0,
+    "secret_scan_findings": 0,
+    "source_sha256_coverage": 1.0,
+    "validation_error_count": 0
+  },
+  "leakage": {
+    "near_duplicate": {
+      "max_cross_split_similarity": 0.7,
+      "near_duplicate_count": 0,
+      "ok": true,
+      "pairs": [],
+      "shingle_k": 5,
+      "threshold": 0.8
+    },
+    "ok": true,
+    "source_sha256": {
+      "global_overlap_count": 0,
+      "global_overlaps": [],
+      "ok": true,
+      "per_node_overlap_count": 0,
+      "per_node_overlaps": {}
+    }
+  },
+  "node_guard": {
+    "all_nodes_meet_golden_min": true,
+    "expected_l1_nodes": [
+      "AH-04",
+      "AH-05",
+      "AH-06",
+      "AH-07",
+      "GAS-08",
+      "GAS-09",
+      "WF-01",
+      "WF-03",
+      "WF-08",
+      "WF-12",
+      "WF-15"
+    ],
+    "l0_or_l2_leaked_nodes": [],
+    "l1_exact_match": true,
+    "l1_node_count": 11,
+    "min_golden_per_node": 40,
+    "present_nodes": [
+      "AH-04",
+      "AH-05",
+      "AH-06",
+      "AH-07",
+      "GAS-08",
+      "GAS-09",
+      "WF-01",
+      "WF-03",
+      "WF-08",
+      "WF-12",
+      "WF-15"
+    ]
+  },
+  "ok": true,
+  "per_node": {
+    "AH-04": {
+      "case_kind_distribution": {
+        "boundary": 13,
+        "negative": 11,
+        "positive": 61
+      },
+      "distinct_source_files": 10,
+      "distinct_source_sha256": 10,
+      "golden_min_met": true,
+      "label_distribution": {
+        "harness-maintenance": 18,
+        "investigate-bug": 15,
+        "query-ruling": 15,
+        "review-pr": 24,
+        "spec-workflow": 13
+      },
+      "primitive": "choice",
+      "source_refs": [
+        "@ai-harness/docs/superpowers/plans/2026-09-06-gas-harness-phase0b3-runtime-routing-governance.md",
+        "@ai-harness/docs/superpowers/plans/2026-09-13-phase1-entrypoint-capability-survey.md",
+        "@ai-harness/docs/superpowers/smoke/2026-09-21-phase1-full-matrix.md",
+        "@ai-harness/skills/README.md",
+        "@ai-harness/skills/SKILL.md",
+        "@ai-harness/skills/harness-maintenance.md",
+        "@ai-harness/skills/investigate-bug.md",
+        "@ai-harness/skills/query-ruling.md",
+        "@ai-harness/skills/review-pr.md",
+        "@ai-harness/skills/spec-workflow.md"
+      ],
+      "splits": {
+        "golden": 45,
+        "train": 25,
+        "val": 15
+      },
+      "threshold": 0.75,
+      "total": 85
+    },
+    "AH-05": {
+      "case_kind_distribution": {
+        "boundary": 23,
+        "negative": 24,
+        "positive": 37
+      },
+      "distinct_source_files": 8,
+      "distinct_source_sha256": 8,
+      "golden_min_met": true,
+      "label_distribution": {
+        "0": 24,
+        "1": 23,
+        "2": 16,
+        "3": 21
+      },
+      "primitive": "score",
+      "source_refs": [
+        "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md",
+        "@ai-harness/knowledge/modules/m08/specs/ddd-context-map.md",
+        "@ai-harness/knowledge/modules/m08/specs/glossary.md",
+        "@ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md",
+        "@ai-harness/knowledge/modules/m09/specs/ddd-context-map.md",
+        "@ai-harness/knowledge/modules/m09/specs/glossary.md",
+        "@ai-harness/knowledge/modules/m10/specs/bdd-scenarios.md",
+        "@ai-harness/knowledge/modules/m10/specs/glossary.md"
+      ],
+      "splits": {
+        "golden": 48,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.75,
+      "total": 84
+    },
+    "AH-06": {
+      "case_kind_distribution": {
+        "boundary": 14,
+        "negative": 23,
+        "positive": 47
+      },
+      "distinct_source_files": 8,
+      "distinct_source_sha256": 8,
+      "golden_min_met": true,
+      "label_distribution": {
+        "A": 23,
+        "B": 28,
+        "draft_conflict": 33
+      },
+      "primitive": "choice",
+      "source_refs": [
+        "@ai-harness/docs/superpowers/plans/2026-12-01-review-pr-closure-assertions.md",
+        "@ai-harness/knowledge/collaboration/review-discipline.md",
+        "@ai-harness/knowledge/governance/authority-order.md",
+        "@ai-harness/knowledge/modules/m08/rulings.md",
+        "@ai-harness/knowledge/modules/m09/rulings.md",
+        "@ai-harness/knowledge/standards/design-guideline-v37.md",
+        "@ai-harness/skills/review-pr/templates.md",
+        "@ai-harness/skills/shared/ai-operations.md"
+      ],
+      "splits": {
+        "golden": 48,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.85,
+      "total": 84
+    },
+    "AH-07": {
+      "case_kind_distribution": {
+        "boundary": 30,
+        "negative": 33,
+        "positive": 17
+      },
+      "distinct_source_files": 9,
+      "distinct_source_sha256": 9,
+      "golden_min_met": true,
+      "label_distribution": {
+        "false": 49,
+        "true": 31
+      },
+      "primitive": "noul",
+      "source_refs": [
+        "@ai-harness/docs/superpowers/specs/2026-09-05-uria-confirmations.md",
+        "@ai-harness/knowledge/README.md",
+        "@ai-harness/knowledge/collaboration/uria-qa-format.md",
+        "@ai-harness/knowledge/governance/acceptance.md",
+        "@ai-harness/knowledge/governance/repo-governance.md",
+        "@ai-harness/knowledge/modules/m08/overview.md",
+        "@ai-harness/knowledge/modules/m08/plans-index.md",
+        "@ai-harness/knowledge/modules/m09/overview.md",
+        "@ai-harness/knowledge/modules/m09/plans-index.md"
+      ],
+      "splits": {
+        "golden": 44,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.8,
+      "total": 80
+    },
+    "GAS-08": {
+      "case_kind_distribution": {
+        "boundary": 30,
+        "negative": 33,
+        "positive": 17
+      },
+      "distinct_source_files": 8,
+      "distinct_source_sha256": 8,
+      "golden_min_met": true,
+      "label_distribution": {
+        "false": 49,
+        "true": 31
+      },
+      "primitive": "noul",
+      "source_refs": [
+        "@gas-modules-private/m09/AP_JS.html",
+        "@gas-modules-private/m09/CreditNote_JS.html",
+        "@gas-modules-private/m09/PreReview_JS.html",
+        "@gas-modules-private/m09/Sign_JS.html",
+        "@gas-modules-private/m09/VendorAdvance_JS.html",
+        "@gas-modules-private/m09/VendorClaim_JS.html",
+        "@gas-modules-private/m09/admin_JS.html",
+        "@gas-modules-private/m09/index.html"
+      ],
+      "splits": {
+        "golden": 44,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.85,
+      "total": 80
+    },
+    "GAS-09": {
+      "case_kind_distribution": {
+        "boundary": 25,
+        "negative": 31,
+        "positive": 28
+      },
+      "distinct_source_files": 8,
+      "distinct_source_sha256": 8,
+      "golden_min_met": true,
+      "label_distribution": {
+        "0": 31,
+        "1": 25,
+        "2": 15,
+        "3": 13
+      },
+      "primitive": "score",
+      "source_refs": [
+        "@gas-modules-private/m08/AttReport_JS.html",
+        "@gas-modules-private/m08/BookFormat.js",
+        "@gas-modules-private/m08/Budget_JS.html",
+        "@gas-modules-private/m08/Code.js",
+        "@gas-modules-private/m08/Package_JS.html",
+        "@gas-modules-private/m09/程式碼.js",
+        "@gas-modules-private/m10/Code.js",
+        "@gas-modules-private/m13/Code.js"
+      ],
+      "splits": {
+        "golden": 48,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.85,
+      "total": 84
+    },
+    "WF-01": {
+      "case_kind_distribution": {
+        "boundary": 20,
+        "negative": 13,
+        "positive": 47
+      },
+      "distinct_source_files": 7,
+      "distinct_source_sha256": 7,
+      "golden_min_met": true,
+      "label_distribution": {
+        "complex": 42,
+        "medium": 25,
+        "simple": 13
+      },
+      "primitive": "choice",
+      "source_refs": [
+        "@workflow/docs/acceptance/cli-i18n.md",
+        "@workflow/docs/acceptance/swarm-research.md",
+        "@workflow/docs/acceptance/tw-ctx-opt-s1.md",
+        "@workflow/docs/acceptance/tw-ctx-opt-s2.md",
+        "@workflow/docs/acceptance/tw-ctx-opt-s3.md",
+        "@workflow/teamwork-workflow/skill/SKILL.md",
+        "@workflow/teamwork-workflow/teamwork-spec.md"
+      ],
+      "splits": {
+        "golden": 44,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.85,
+      "total": 80
+    },
+    "WF-03": {
+      "case_kind_distribution": {
+        "boundary": 17,
+        "negative": 39,
+        "positive": 24
+      },
+      "distinct_source_files": 7,
+      "distinct_source_sha256": 7,
+      "golden_min_met": true,
+      "label_distribution": {
+        "false": 42,
+        "true": 38
+      },
+      "primitive": "noul",
+      "source_refs": [
+        "@workflow/docs/acceptance/windows-p0-compat.md",
+        "@workflow/teamwork-workflow/README.md",
+        "@workflow/teamwork-workflow/skill/references/artifacts.md",
+        "@workflow/teamwork-workflow/skill/references/memory-rag.md",
+        "@workflow/teamwork-workflow/skill/references/roles.md",
+        "@workflow/teamwork-workflow/skill/references/runtime-adapters.md",
+        "@workflow/teamwork-workflow/skill/scripts/slice-milestone.sh"
+      ],
+      "splits": {
+        "golden": 44,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.85,
+      "total": 80
+    },
+    "WF-08": {
+      "case_kind_distribution": {
+        "boundary": 16,
+        "negative": 33,
+        "positive": 31
+      },
+      "distinct_source_files": 7,
+      "distinct_source_sha256": 7,
+      "golden_min_met": true,
+      "label_distribution": {
+        "false": 35,
+        "true": 45
+      },
+      "primitive": "noul",
+      "source_refs": [
+        "@workflow/README.md",
+        "@workflow/bdd-acceptance/bdd-acceptance-design.md",
+        "@workflow/teamwork-workflow/skill/references/audit-checklist.md",
+        "@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh",
+        "@workflow/teamwork-workflow/skill/scripts/check-stale.sh",
+        "@workflow/teamwork-workflow/skill/scripts/pre-audit.sh",
+        "@workflow/teamwork-workflow/skill/scripts/scaffold-artifact.sh"
+      ],
+      "splits": {
+        "golden": 44,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.85,
+      "total": 80
+    },
+    "WF-12": {
+      "case_kind_distribution": {
+        "boundary": 19,
+        "negative": 33,
+        "positive": 28
+      },
+      "distinct_source_files": 8,
+      "distinct_source_sha256": 8,
+      "golden_min_met": true,
+      "label_distribution": {
+        "false": 38,
+        "true": 42
+      },
+      "primitive": "noul",
+      "source_refs": [
+        "@workflow/bdd-acceptance/bdd-acceptance-design-v5-per-case.md",
+        "@workflow/bdd-acceptance/skill/SKILL.md",
+        "@workflow/bdd-acceptance/tools/ac_trace.py",
+        "@workflow/bdd-acceptance/tools/acceptance-spec.md",
+        "@workflow/bdd-acceptance/tools/test-manifest.md",
+        "@workflow/lib/installer-lib.sh",
+        "@workflow/lib/wf-dispatch.sh",
+        "@workflow/lib/workflow-common.sh"
+      ],
+      "splits": {
+        "golden": 44,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.85,
+      "total": 80
+    },
+    "WF-15": {
+      "case_kind_distribution": {
+        "boundary": 16,
+        "negative": 31,
+        "positive": 33
+      },
+      "distinct_source_files": 8,
+      "distinct_source_sha256": 8,
+      "golden_min_met": true,
+      "label_distribution": {
+        "full_branch_workflow": 27,
+        "high_risk_split": 22,
+        "readonly_exempt": 20,
+        "skip_review_candidate": 11
+      },
+      "primitive": "choice",
+      "source_refs": [
+        "@workflow/git-branch-workflow/git-branch-workflow-draft.md",
+        "@workflow/git-branch-workflow/sim-v0.5.sh",
+        "@workflow/git-branch-workflow/sim-v0.6.sh",
+        "@workflow/git-branch-workflow/skill/SKILL.md",
+        "@workflow/git-branch-workflow/skill/scripts/invoke-reviewer.sh",
+        "@workflow/git-branch-workflow/trial-templates.md",
+        "@workflow/install.sh",
+        "@workflow/tests/test-reviewer-adapter.sh"
+      ],
+      "splits": {
+        "golden": 44,
+        "train": 24,
+        "val": 12
+      },
+      "threshold": 0.85,
+      "total": 80
+    }
+  },
+  "ruling_corpus_disclosure": {
+    "approved_rulings": 0,
+    "draft_rulings": 43,
+    "finding_c_permitted": false,
+    "gas_docs_path": "SOURCE_UNAVAILABLE",
+    "harness_freshness": "possibly stale",
+    "harness_last_pull": "2026-12-10",
+    "m08_draft_rulings": 29,
+    "m09_draft_rulings": 14
+  },
+  "schema_version": 1,
+  "totals": {
+    "all": 897,
+    "golden": 497,
+    "train": 265,
+    "val": 135
+  }
+}
