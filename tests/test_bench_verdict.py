@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 
+import pytest
+
 from kevh import registry
+from kevh.bench.runner import (
+    ModelIdentityError,
+    PortOccupiedError,
+    WorkerTimeoutError,
+    assert_port_available,
+    parse_lsof_ip_sockets,
+    render_markdown_report,
+    run_laya_model,
+    verify_kev_model_identity,
+)
 from kevh.bench.verdict import (
     REQUIRED_MODELS,
     evaluate_model_verdict,
@@ -18,6 +32,18 @@ from kevh.bench.verdict import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_benchmark.py"
 LORA_TRIGGER_SCRIPT = REPO_ROOT / "scripts" / "lora_trigger.py"
+
+
+def _load_verify_module():
+    spec = importlib.util.spec_from_file_location("verify_benchmark_mod", VERIFY_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_VERIFY_MOD = _load_verify_module()
+verify_report_dict = _VERIFY_MOD.verify_report_dict
 
 
 def _build_synthetic_report(
@@ -122,6 +148,38 @@ def _build_synthetic_report(
         "schema_version": 1,
         "generated_at_utc": "2026-12-13T00:00:00Z",
         "offline_mode": True,
+        "offline_proof": {
+            "mode": "sandbox_exec_and_lsof_audit",
+            "hf_hub_offline": True,
+            "transformers_offline": True,
+            "sandbox_strict_laya": True,
+            "sandbox_loopback_kev": True,
+            "lsof_checks_passed": 6,
+            "outbound_sockets_detected": 0,
+            "per_model_proof": {
+                "kev-0.8b": {
+                    "enforcement": "sandbox_exec_loopback_and_lsof",
+                    "sandbox_profile": "loopback_only",
+                    "sandbox_enforced": True,
+                    "lsof_checks_passed": 2,
+                    "outbound_sockets_detected": 0,
+                },
+                "kev-4b": {
+                    "enforcement": "sandbox_exec_loopback_and_lsof",
+                    "sandbox_profile": "loopback_only",
+                    "sandbox_enforced": True,
+                    "lsof_checks_passed": 2,
+                    "outbound_sockets_detected": 0,
+                },
+                "laya-multilingual": {
+                    "enforcement": "sandbox_exec_strict_deny_network_and_lsof",
+                    "sandbox_profile": "strict_deny_network",
+                    "sandbox_enforced": True,
+                    "lsof_checks_passed": 2,
+                    "outbound_sockets_detected": 0,
+                },
+            },
+        },
         "enables_l1_traffic": False,
         "dataset": {
             "val_path": "data/lora/val.jsonl",
@@ -371,3 +429,253 @@ def test_lora_trigger_cli_readonly(tmp_path: Path) -> None:
     assert payload["training_executed"] is False
     assert payload["overall_verdict"] == "TRIGGER_LORA"
     assert len(payload["triggered_models"]) == 3
+
+
+def _verify_in_memory(report: dict) -> list[str]:
+    return verify_report_dict(
+        report,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+    )
+
+
+def test_b1_blocks_out_of_range_operating_threshold_on_go_report(tmp_path: Path) -> None:
+    report = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    assert _verify_in_memory(report) == []
+
+    # B1 regression: only change operating_threshold to 0.10 -> MUST fail
+    tampered = copy.deepcopy(report)
+    tampered["models"][0]["operating_threshold"] = 0.10
+    errs = _verify_in_memory(tampered)
+    assert errs, "Expected errors when operating_threshold=0.10 is outside [0.75, 0.85]"
+    assert any("operating_threshold" in e for e in errs)
+    proc = _run_verify(tmp_path, tampered)
+    assert proc.returncode == 1
+
+    # Also block in-range operating_threshold that has no matching point in abstain_curve
+    missing_pt = copy.deepcopy(report)
+    missing_pt["models"][0]["operating_threshold"] = 0.78
+    errs_missing = _verify_in_memory(missing_pt)
+    assert errs_missing
+    assert any("no point matching operating_threshold" in e for e in errs_missing)
+
+
+def test_b1_blocks_missing_covered_accuracy_and_counts(tmp_path: Path) -> None:
+    report = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    del report["models"][0]["abstain_curve"][2]["covered_accuracy"]
+    errs = _verify_in_memory(report)
+    assert errs
+    assert any("covered_accuracy" in e for e in errs)
+    proc = _run_verify(tmp_path, report)
+    assert proc.returncode == 1
+
+    # Removing abstained_count / covered_count must also fail
+    report2 = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    del report2["models"][0]["abstain_curve"][0]["abstained_count"]
+    del report2["models"][0]["abstain_curve"][0]["covered_count"]
+    errs2 = _verify_in_memory(report2)
+    assert errs2
+    assert any("abstained_count" in e for e in errs2)
+    assert any("covered_count" in e for e in errs2)
+
+
+def test_b1_blocks_contradictory_all_abstain_curve_vs_summary(tmp_path: Path) -> None:
+    report = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.10,
+        fn_rate=0.02,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    # Curve at operating_threshold (and whole range) shows 100% abstention,
+    # while summary falsely claims abstain_rate = 0.10
+    for pt in report["models"][0]["abstain_curve"]:
+        pt["abstain_rate"] = 1.0
+        pt["coverage"] = 0.0
+        pt["abstained_count"] = 497
+        pt["covered_count"] = 0
+        pt["covered_accuracy"] = None
+        pt["false_negative_rate"] = 0.0
+    errs = _verify_in_memory(report)
+    assert errs
+    assert any("abstain_rate" in e and "disagrees" in e for e in errs)
+    assert any("false_negative_rate" in e and "disagrees" in e for e in errs)
+    proc = _run_verify(tmp_path, report)
+    assert proc.returncode == 1
+
+
+def test_b2_blocks_missing_offline_proof_and_nonzero_outbound_sockets(tmp_path: Path) -> None:
+    # Missing offline_proof -> must fail
+    report_missing = _build_synthetic_report()
+    del report_missing["offline_proof"]
+    errs_missing = _verify_in_memory(report_missing)
+    assert errs_missing
+    assert any("offline_proof" in e for e in errs_missing)
+    proc_missing = _run_verify(tmp_path, report_missing)
+    assert proc_missing.returncode == 1
+
+    # Non-zero outbound_sockets_detected -> must fail
+    report_outbound = _build_synthetic_report()
+    report_outbound["offline_proof"]["outbound_sockets_detected"] = 1
+    report_outbound["offline_proof"]["per_model_proof"]["kev-0.8b"]["outbound_sockets_detected"] = 1
+    errs_outbound = _verify_in_memory(report_outbound)
+    assert errs_outbound
+    assert any("outbound_sockets_detected" in e for e in errs_outbound)
+    proc_outbound = _run_verify(tmp_path, report_outbound)
+    assert proc_outbound.returncode == 1
+
+
+def test_b2_lsof_parser_and_degraded_markdown_disclosure() -> None:
+    good_lsof = (
+        "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+        "python3 12345 user   10u  IPv4 0x1234      0t0  TCP 127.0.0.1:18108 (LISTEN)\n"
+        "python3 12345 user   11u  IPv4 0x1235      0t0  TCP 127.0.0.1:52001->127.0.0.1:18108 (ESTABLISHED)\n"
+        "python3 12345 user   12u  IPv6 0x1236      0t0  TCP [::1]:18108 (LISTEN)\n"
+    )
+    count, bad = parse_lsof_ip_sockets(good_lsof)
+    assert count == 3
+    assert bad == []
+
+    bad_lsof = (
+        "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+        "python3 12345 user   10u  IPv4 0x1234      0t0  TCP *:18108 (LISTEN)\n"
+        "python3 12345 user   11u  IPv4 0x1235      0t0  TCP 127.0.0.1:52001->93.184.216.34:443 (ESTABLISHED)\n"
+    )
+    count_bad, bad_lines = parse_lsof_ip_sockets(bad_lsof)
+    assert count_bad == 2
+    assert len(bad_lines) == 2
+
+    # Degraded offline mode must honestly disclose lack of full sandbox-exec
+    degraded = _build_synthetic_report()
+    degraded["lora_trigger"] = {
+        "should_trigger_lora": False,
+        "any_model_exceeds_ece": False,
+        "ece_max": 0.05,
+        "triggered_models": [],
+        "passing_models": [{"model": m} for m in REQUIRED_MODELS],
+        "training_executed": False,
+    }
+    degraded["env"].update(
+        {
+            "arch": "arm64",
+            "node_version": "v22.0.0",
+            "mlx_version": "0.32.2",
+            "onnxruntime_node_version": "1.31.1",
+            "laya_package_version": "0.2.0",
+        }
+    )
+    degraded["disclosures"]["laya_execution_note"] = "synthetic note"
+    for m in degraded["models"]:
+        m["temperature_fit"].update(
+            {
+                "val_nll_before": 1.0,
+                "val_nll_after": 0.9,
+                "val_ece_raw": 0.08,
+                "val_ece_calibrated": 0.04,
+            }
+        )
+    degraded["offline_proof"]["mode"] = "env_offline_plus_lsof_audit"
+    degraded["offline_proof"]["sandbox_strict_laya"] = False
+    degraded["offline_proof"]["sandbox_loopback_kev"] = False
+    md = render_markdown_report(degraded)
+    assert "降級揭露" in md
+    assert "不宣稱 kernel 級零外送證明" in md
+
+
+def test_s2_kev_model_identity_and_port_occupied_checks() -> None:
+    # Matching identities pass
+    verify_kev_model_identity("0.8b", {"run": "jaredpalmer/kev-0.8b@bf75a6a8848ea696"})
+    verify_kev_model_identity("4b", {"run": "jaredpalmer/kev-4b@6cfce5c2fa4b4bd6"})
+
+    # Mismatched model raises ModelIdentityError
+    with pytest.raises(ModelIdentityError):
+        verify_kev_model_identity("0.8b", {"run": "jaredpalmer/kev-4b@6cfce5c2fa4b4bd6"})
+
+    # Empty run raises ModelIdentityError
+    with pytest.raises(ModelIdentityError):
+        verify_kev_model_identity("4b", {"run": ""})
+
+    # Occupied port raises PortOccupiedError
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        occupied_port = sock.getsockname()[1]
+        with pytest.raises(PortOccupiedError):
+            assert_port_available("127.0.0.1", occupied_port)
+    finally:
+        sock.close()
+
+
+def test_s2_laya_worker_readline_timeouts_and_terminates(tmp_path: Path) -> None:
+    # 1. Worker hangs before emitting ready handshake
+    hang_ready = tmp_path / "hang_ready.mjs"
+    hang_ready.write_text("setInterval(() => {}, 10000);\n", encoding="utf-8")
+    with pytest.raises(WorkerTimeoutError, match="ready handshake"):
+        run_laya_model(
+            [],
+            [],
+            repo_root=REPO_ROOT,
+            models_dir=tmp_path,
+            node_modules_dir=tmp_path,
+            ready_timeout_s=0.25,
+            request_timeout_s=0.25,
+            worker_script=hang_ready,
+        )
+
+    # 2. Worker emits ready handshake, then hangs on first inference sample
+    hang_req = tmp_path / "hang_req.mjs"
+    hang_req.write_text(
+        'process.stdout.write(JSON.stringify({type: "ready", api_method: "mock", load_latency_ms: 1}) + "\\n");\n'
+        "setInterval(() => {}, 10000);\n",
+        encoding="utf-8",
+    )
+    sample = {
+        "sample_id": "S-TIMEOUT-01",
+        "node_id": "WF-01",
+        "primitive": "choice",
+        "split": "val",
+        "label": "simple",
+        "state": {"text": "dummy"},
+        "questions": {
+            "q": {
+                "type": "choice",
+                "instructions": "classify",
+                "criteria": {"simple": "s", "complex": "c"},
+            }
+        },
+    }
+    with pytest.raises(WorkerTimeoutError, match="S-TIMEOUT-01"):
+        run_laya_model(
+            [sample],
+            [],
+            repo_root=REPO_ROOT,
+            models_dir=tmp_path,
+            node_modules_dir=tmp_path,
+            ready_timeout_s=5.0,
+            request_timeout_s=0.25,
+            worker_script=hang_req,
+        )

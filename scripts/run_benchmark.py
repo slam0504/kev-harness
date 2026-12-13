@@ -55,6 +55,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=180,
         help="Health check timeout seconds per kev server (default: 180).",
     )
+    parser.add_argument(
+        "--require-sandbox",
+        action="store_true",
+        help="Fail closed if macOS sandbox-exec strict/loopback enforcement is unavailable.",
+    )
     return parser
 
 
@@ -81,6 +86,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             port_08b=args.port_08b,
             port_4b=args.port_4b,
             health_timeout_s=args.health_timeout,
+            require_sandbox=args.require_sandbox,
         )
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_md.parent.mkdir(parents=True, exist_ok=True)
@@ -93,8 +99,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[ERROR] Benchmark failed: {exc}", file=sys.stderr)
         return 1
 
+    proof = report.get("offline_proof", {})
     print(
         f"[OK] Phase 1 benchmark complete: verdict={report['verdict']} ({report['verdict_reason']}) "
+        f"offline_mode={proof.get('mode')} sandbox_kev={proof.get('sandbox_loopback_kev')} "
+        f"sandbox_laya={proof.get('sandbox_strict_laya')} lsof_passed={proof.get('lsof_checks_passed')} "
+        f"outbound_sockets={proof.get('outbound_sockets_detected')} "
         f"-> {out_json.relative_to(_REPO_ROOT) if out_json.is_relative_to(_REPO_ROOT) else out_json}"
     )
     for m in report["models"]:

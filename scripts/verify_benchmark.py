@@ -35,6 +35,7 @@ _REQUIRED_MODEL_FIELDS = (
     "temperature",
     "latency_ms",
     "peak_unified_memory_mb",
+    "operating_threshold",
     "abstain_curve",
     "abstain_rate",
     "false_negative_rate",
@@ -43,6 +44,17 @@ _REQUIRED_MODEL_FIELDS = (
     "per_node",
 )
 _SCORE_NODES = ("AH-05", "GAS-09")
+_VALID_OFFLINE_PROOF_MODES = frozenset(
+    {
+        "sandbox_exec_and_lsof_audit",
+        "partial_sandbox_and_lsof_audit",
+        "env_offline_plus_lsof_audit",
+    }
+)
+
+
+def _is_non_negative_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 def _count_jsonl_lines(path: Path) -> int:
@@ -101,12 +113,113 @@ def verify_report_dict(
         "dataset",
         "disclosures",
         "enables_l1_traffic",
+        "offline_mode",
+        "offline_proof",
     ):
         if key not in report:
             errors.append(f"Missing top-level field: {key!r}")
 
     if report.get("enables_l1_traffic") is not False:
         errors.append("Phase 1 report must enforce enables_l1_traffic == false.")
+
+    if report.get("offline_mode") is not True:
+        errors.append("Phase 1 report must enforce offline_mode == true.")
+
+    # 1b. Offline proof structure and zero outbound socket enforcement
+    offline_proof = report.get("offline_proof")
+    if not isinstance(offline_proof, Mapping):
+        errors.append("'offline_proof' must be a JSON object.")
+    else:
+        proof_mode = offline_proof.get("mode")
+        if not isinstance(proof_mode, str) or proof_mode not in _VALID_OFFLINE_PROOF_MODES:
+            errors.append(
+                f"'offline_proof.mode' must be one of {sorted(_VALID_OFFLINE_PROOF_MODES)!r}, "
+                f"got {proof_mode!r}."
+            )
+        sb_laya = offline_proof.get("sandbox_strict_laya")
+        sb_kev = offline_proof.get("sandbox_loopback_kev")
+        if not isinstance(sb_laya, bool):
+            errors.append("'offline_proof.sandbox_strict_laya' must be a boolean.")
+        if not isinstance(sb_kev, bool):
+            errors.append("'offline_proof.sandbox_loopback_kev' must be a boolean.")
+        if proof_mode == "sandbox_exec_and_lsof_audit" and (sb_laya is not True or sb_kev is not True):
+            errors.append(
+                "'offline_proof.mode' claims 'sandbox_exec_and_lsof_audit' but "
+                f"sandbox_strict_laya={sb_laya!r}, sandbox_loopback_kev={sb_kev!r}."
+            )
+
+        lsof_passed = offline_proof.get("lsof_checks_passed")
+        if not _is_non_negative_int(lsof_passed) or int(lsof_passed) < 4:
+            errors.append(
+                f"'offline_proof.lsof_checks_passed' must be an integer >= 4, got {lsof_passed!r}."
+            )
+
+        outbound_detected = offline_proof.get("outbound_sockets_detected")
+        if not _is_non_negative_int(outbound_detected) or int(outbound_detected) != 0:
+            errors.append(
+                f"'offline_proof.outbound_sockets_detected' must be 0, got {outbound_detected!r}."
+            )
+
+        per_model_proof = offline_proof.get("per_model_proof")
+        if not isinstance(per_model_proof, Mapping):
+            errors.append("'offline_proof.per_model_proof' must be a JSON object.")
+        else:
+            per_model_lsof_sum = 0
+            all_per_model_lsof_valid = True
+            for req_model in REQUIRED_MODELS:
+                mp = per_model_proof.get(req_model)
+                if not isinstance(mp, Mapping):
+                    errors.append(f"'offline_proof.per_model_proof' missing object for {req_model!r}.")
+                    all_per_model_lsof_valid = False
+                    continue
+                mp_outbound = mp.get("outbound_sockets_detected")
+                if not _is_non_negative_int(mp_outbound) or int(mp_outbound) != 0:
+                    errors.append(
+                        f"'offline_proof.per_model_proof[{req_model!r}].outbound_sockets_detected' "
+                        f"must be 0, got {mp_outbound!r}."
+                    )
+                mp_sb = mp.get("sandbox_enforced")
+                if not isinstance(mp_sb, bool):
+                    errors.append(
+                        f"'offline_proof.per_model_proof[{req_model!r}].sandbox_enforced' must be a boolean."
+                    )
+                elif req_model == "laya-multilingual" and isinstance(sb_laya, bool) and mp_sb != sb_laya:
+                    errors.append(
+                        f"'offline_proof.per_model_proof[{req_model!r}].sandbox_enforced' ({mp_sb}) "
+                        f"disagrees with sandbox_strict_laya ({sb_laya})."
+                    )
+                elif req_model.startswith("kev-") and isinstance(sb_kev, bool) and mp_sb != sb_kev:
+                    errors.append(
+                        f"'offline_proof.per_model_proof[{req_model!r}].sandbox_enforced' ({mp_sb}) "
+                        f"disagrees with sandbox_loopback_kev ({sb_kev})."
+                    )
+                mp_lsof = mp.get("lsof_checks_passed")
+                if not _is_non_negative_int(mp_lsof):
+                    errors.append(
+                        f"'offline_proof.per_model_proof[{req_model!r}].lsof_checks_passed' must be a non-negative integer."
+                    )
+                    all_per_model_lsof_valid = False
+                else:
+                    per_model_lsof_sum += int(mp_lsof)
+                    if req_model.startswith("kev-") and int(mp_lsof) < 2:
+                        errors.append(
+                            f"'offline_proof.per_model_proof[{req_model!r}].lsof_checks_passed' "
+                            f"must be >= 2 (pre and post inference), got {mp_lsof!r}."
+                        )
+                    if mp_sb is False and int(mp_lsof) < 1:
+                        errors.append(
+                            f"'offline_proof.per_model_proof[{req_model!r}]' has sandbox_enforced=false "
+                            "and lsof_checks_passed < 1 (no offline enforcement evidence)."
+                        )
+            if (
+                all_per_model_lsof_valid
+                and _is_non_negative_int(lsof_passed)
+                and per_model_lsof_sum != int(lsof_passed)
+            ):
+                errors.append(
+                    f"'offline_proof.lsof_checks_passed' ({lsof_passed}) != sum of "
+                    f"per_model_proof lsof_checks_passed ({per_model_lsof_sum})."
+                )
 
     # 2. Thresholds must strictly equal config/thresholds.json (catch any threshold relaxation)
     thresholds_used = report.get("thresholds_used")
@@ -221,14 +334,27 @@ def verify_report_dict(
                 f"Model {mname!r} temperature_fit.fitted_split must be 'val', got {tfit.get('fitted_split')!r}."
             )
 
-        # Abstain curve check: cover [0.75, 0.85], monotonic thresholds & abstain_rate, confidence_field
+        # Operating threshold range check: MUST lie within thresholds_used["abstain_threshold_range"]
+        raw_op_tau = model_entry.get("operating_threshold")
+        op_tau: float | None = None
+        if not _is_finite_number(raw_op_tau):
+            errors.append(f"Model {mname!r} operating_threshold must be a finite number, got {raw_op_tau!r}.")
+        else:
+            op_tau = float(raw_op_tau)
+            if op_tau < tau_lo - 1e-9 or op_tau > tau_hi + 1e-9:
+                errors.append(
+                    f"Model {mname!r} operating_threshold={op_tau} is outside allowed "
+                    f"abstain_threshold_range [{tau_lo}, {tau_hi}]."
+                )
+
+        # Abstain curve check: cover [0.75, 0.85], monotonic thresholds & abstain_rate,
+        # required fields per point, exact operating_threshold match & summary consistency
         curve = model_entry.get("abstain_curve")
         if not isinstance(curve, list) or len(curve) < 2:
             errors.append(f"Model {mname!r} abstain_curve must contain at least 2 points.")
         else:
             taus: list[float] = []
             rates: list[float] = []
-            op_tau = float(model_entry.get("operating_threshold", 0.80))
             matched_op: Mapping[str, Any] | None = None
             for pt_idx, pt in enumerate(curve):
                 if not isinstance(pt, Mapping):
@@ -239,14 +365,76 @@ def verify_report_dict(
                         f"Model {mname!r} abstain_curve[{pt_idx}] must use confidence_field='answer_confidence'."
                     )
                 for req_k in ("threshold", "abstain_rate", "coverage", "false_negative_rate"):
-                    if not _is_finite_number(pt.get(req_k)):
-                        errors.append(f"Model {mname!r} abstain_curve[{pt_idx}] missing numeric {req_k!r}.")
+                    val = pt.get(req_k)
+                    if not _is_finite_number(val) or not (0.0 <= float(val) <= 1.0):
+                        errors.append(
+                            f"Model {mname!r} abstain_curve[{pt_idx}] missing or out-of-range numeric {req_k!r}."
+                        )
+
+                # Mandatory counts (abstained_count & covered_count)
+                abstained_cnt = pt.get("abstained_count")
+                covered_cnt = pt.get("covered_count")
+                if not _is_non_negative_int(abstained_cnt):
+                    errors.append(
+                        f"Model {mname!r} abstain_curve[{pt_idx}] missing non-negative integer 'abstained_count'."
+                    )
+                if not _is_non_negative_int(covered_cnt):
+                    errors.append(
+                        f"Model {mname!r} abstain_curve[{pt_idx}] missing non-negative integer 'covered_count'."
+                    )
+                if _is_non_negative_int(abstained_cnt) and _is_non_negative_int(covered_cnt):
+                    if int(abstained_cnt) + int(covered_cnt) != expected_golden_count:
+                        errors.append(
+                            f"Model {mname!r} abstain_curve[{pt_idx}] abstained_count ({abstained_cnt}) + "
+                            f"covered_count ({covered_cnt}) != {expected_golden_count}."
+                        )
+                    if "total_count" in pt and (
+                        not _is_non_negative_int(pt.get("total_count"))
+                        or int(pt["total_count"]) != expected_golden_count
+                    ):
+                        errors.append(
+                            f"Model {mname!r} abstain_curve[{pt_idx}] total_count={pt.get('total_count')!r} "
+                            f"!= {expected_golden_count}."
+                        )
+                    if expected_golden_count > 0 and _is_finite_number(pt.get("abstain_rate")):
+                        rate_tol = (1.0 / expected_golden_count) + 1e-4
+                        if abs((int(abstained_cnt) / expected_golden_count) - float(pt["abstain_rate"])) > rate_tol:
+                            errors.append(
+                                f"Model {mname!r} abstain_curve[{pt_idx}] abstained_count/{expected_golden_count} "
+                                f"disagrees with abstain_rate={pt['abstain_rate']}."
+                            )
+                    if expected_golden_count > 0 and _is_finite_number(pt.get("coverage")):
+                        rate_tol = (1.0 / expected_golden_count) + 1e-4
+                        if abs((int(covered_cnt) / expected_golden_count) - float(pt["coverage"])) > rate_tol:
+                            errors.append(
+                                f"Model {mname!r} abstain_curve[{pt_idx}] covered_count/{expected_golden_count} "
+                                f"disagrees with coverage={pt['coverage']}."
+                            )
+
+                # Mandatory covered_accuracy field (null permitted ONLY when covered_count == 0 & coverage == 0)
+                if "covered_accuracy" not in pt:
+                    errors.append(f"Model {mname!r} abstain_curve[{pt_idx}] missing required 'covered_accuracy'.")
+                else:
+                    cov_acc = pt["covered_accuracy"]
+                    if cov_acc is None:
+                        cov_zero = _is_finite_number(pt.get("coverage")) and abs(float(pt["coverage"])) <= 1e-9
+                        cnt_zero = _is_non_negative_int(covered_cnt) and int(covered_cnt) == 0
+                        if not (cov_zero and cnt_zero):
+                            errors.append(
+                                f"Model {mname!r} abstain_curve[{pt_idx}] covered_accuracy is null "
+                                f"while coverage={pt.get('coverage')!r}, covered_count={covered_cnt!r}."
+                            )
+                    elif not _is_finite_number(cov_acc) or not (0.0 <= float(cov_acc) <= 1.0):
+                        errors.append(
+                            f"Model {mname!r} abstain_curve[{pt_idx}] invalid covered_accuracy={cov_acc!r}."
+                        )
+
                 if _is_finite_number(pt.get("threshold")) and _is_finite_number(pt.get("abstain_rate")):
                     tau_v = float(pt["threshold"])
                     rate_v = float(pt["abstain_rate"])
                     taus.append(tau_v)
                     rates.append(rate_v)
-                    if abs(tau_v - op_tau) < 1e-6:
+                    if op_tau is not None and abs(tau_v - op_tau) <= 1e-9:
                         matched_op = pt
                 if _is_finite_number(pt.get("abstain_rate")) and _is_finite_number(pt.get("coverage")):
                     if abs((float(pt["abstain_rate"]) + float(pt["coverage"])) - 1.0) > 1e-4:
@@ -262,17 +450,27 @@ def verify_report_dict(
                     errors.append(f"Model {mname!r} abstain_curve thresholds must be strictly increasing.")
                 if any(rates[i] > rates[i + 1] + 1e-9 for i in range(len(rates) - 1)):
                     errors.append(f"Model {mname!r} abstain_curve abstain_rate must be monotonically non-decreasing.")
-            if matched_op is not None:
-                if abs(float(matched_op["abstain_rate"]) - float(model_entry["abstain_rate"])) > 1e-6:
+
+            # Mandatory match at operating_threshold (NEVER silently skip when missing!)
+            if op_tau is not None:
+                if matched_op is None:
                     errors.append(
-                        f"Model {mname!r} abstain_rate ({model_entry['abstain_rate']}) disagrees with "
-                        f"abstain_curve at operating_threshold={op_tau} ({matched_op['abstain_rate']})."
+                        f"Model {mname!r} abstain_curve has no point matching operating_threshold={op_tau} "
+                        "(tolerance 1e-9)."
                     )
-                if abs(float(matched_op["false_negative_rate"]) - float(model_entry["false_negative_rate"])) > 1e-6:
-                    errors.append(
-                        f"Model {mname!r} false_negative_rate ({model_entry['false_negative_rate']}) disagrees with "
-                        f"abstain_curve at operating_threshold={op_tau} ({matched_op['false_negative_rate']})."
-                    )
+                else:
+                    if _is_finite_number(matched_op.get("abstain_rate")) and _is_finite_number(model_entry.get("abstain_rate")):
+                        if abs(float(matched_op["abstain_rate"]) - float(model_entry["abstain_rate"])) > 1e-6:
+                            errors.append(
+                                f"Model {mname!r} abstain_rate ({model_entry['abstain_rate']}) disagrees with "
+                                f"abstain_curve at operating_threshold={op_tau} ({matched_op['abstain_rate']})."
+                            )
+                    if _is_finite_number(matched_op.get("false_negative_rate")) and _is_finite_number(model_entry.get("false_negative_rate")):
+                        if abs(float(matched_op["false_negative_rate"]) - float(model_entry["false_negative_rate"])) > 1e-6:
+                            errors.append(
+                                f"Model {mname!r} false_negative_rate ({model_entry['false_negative_rate']}) disagrees with "
+                                f"abstain_curve at operating_threshold={op_tau} ({matched_op['false_negative_rate']})."
+                            )
 
         # Per-node L1 integrity and score separation check
         per_node = model_entry.get("per_node")

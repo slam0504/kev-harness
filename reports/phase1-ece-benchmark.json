@@ -47,7 +47,7 @@
     "python_version": "3.13.18",
     "total_memory_gb": 64.0
   },
-  "generated_at_utc": "2026-12-13T15:05:15Z",
+  "generated_at_utc": "2026-12-13T15:31:35Z",
   "lora_trigger": {
     "any_model_exceeds_ece": true,
     "ece_max": 0.05,
@@ -414,32 +414,32 @@
       "isolation_mode": "one_question_per_request",
       "l2_baseline_fn_rate": null,
       "latency_all_splits_ms": {
-        "max": 261.163,
-        "mean": 106.095,
-        "min": 68.711,
-        "p50": 101.729,
-        "p95": 151.857
+        "max": 199.847,
+        "mean": 106.973,
+        "min": 69.368,
+        "p50": 102.921,
+        "p95": 153.089
       },
       "latency_ms": {
-        "max": 196.039,
-        "mean": 106.593,
-        "min": 68.978,
-        "p50": 101.638,
-        "p95": 152.359
+        "max": 199.847,
+        "mean": 108.006,
+        "min": 70.047,
+        "p50": 102.627,
+        "p95": 155.455
       },
       "mce_calibrated": 0.233797,
       "mce_raw": 0.192808,
       "memory_measurement": {
         "limitation_note": "量測對象為本機推論子程序樹之常駐記憶體峰值 RSS（MB），透過 macOS `ps -o rss=` 以 100ms 週期輪詢整個程序樹加總並取峰值，輔以 `resource.getrusage(RUSAGE_CHILDREN)` 作為對照。限制說明：在 Apple Silicon 統一記憶體（Unified Memory）架構下，MLX / Metal GPU 配置之 wired/IOSurface 緩衝區不一定完整計入 CPU process RSS，因此本數值屬保守下界參考，不等同系統層 Metal 實體記憶體總占用。",
         "method": "ps_tree_rss_polling_plus_rusage_children",
-        "peak_rss_mb": 3070.5,
+        "peak_rss_mb": 3045.78,
         "poll_interval_s": 0.1,
-        "poll_samples": 362,
-        "rusage_children_maxrss_mb": 3152.62
+        "poll_samples": 380,
+        "rusage_children_maxrss_mb": 3152.33
       },
       "model": "kev-0.8b",
       "operating_threshold": 0.8,
-      "peak_unified_memory_mb": 3070.5,
+      "peak_unified_memory_mb": 3045.78,
       "per_node": {
         "AH-04": {
           "abstain_rate_at_node_threshold": 1.0,
@@ -449,8 +449,8 @@
           "ece_calibrated": 0.086739,
           "ece_raw": 0.163654,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 97.392,
-          "latency_p95_ms": 117.305,
+          "latency_p50_ms": 96.966,
+          "latency_p95_ms": 118.452,
           "node_threshold": 0.75,
           "primitive": "choice"
         },
@@ -462,8 +462,8 @@
           "ece_calibrated": 0.103485,
           "ece_raw": 0.112912,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 116.974,
-          "latency_p95_ms": 148.133,
+          "latency_p50_ms": 117.691,
+          "latency_p95_ms": 155.036,
           "node_threshold": 0.75,
           "primitive": "score",
           "score_semantics_check": {
@@ -483,8 +483,8 @@
           "ece_calibrated": 0.346212,
           "ece_raw": 0.437786,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 126.133,
-          "latency_p95_ms": 176.78,
+          "latency_p50_ms": 127.357,
+          "latency_p95_ms": 177.425,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -496,8 +496,8 @@
           "ece_calibrated": 0.232706,
           "ece_raw": 0.223795,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 146.006,
-          "latency_p95_ms": 177.741,
+          "latency_p50_ms": 147.05,
+          "latency_p95_ms": 177.515,
           "node_threshold": 0.8,
           "primitive": "noul"
         },
@@ -509,8 +509,8 @@
           "ece_calibrated": 0.055839,
           "ece_raw": 0.173173,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 101.535,
-          "latency_p95_ms": 110.921,
+          "latency_p50_ms": 102.549,
+          "latency_p95_ms": 112.176,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -522,8 +522,8 @@
           "ece_calibrated": 0.093464,
           "ece_raw": 0.137438,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 116.273,
-          "latency_p95_ms": 127.076,
+          "latency_p50_ms": 118.202,
+          "latency_p95_ms": 129.676,
           "node_threshold": 0.85,
           "primitive": "score",
           "score_semantics_check": {
@@ -543,8 +543,8 @@
           "ece_calibrated": 0.258676,
           "ece_raw": 0.284967,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 91.487,
-          "latency_p95_ms": 112.159,
+          "latency_p50_ms": 92.184,
+          "latency_p95_ms": 114.231,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -556,8 +556,8 @@
           "ece_calibrated": 0.127926,
           "ece_raw": 0.100698,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 91.208,
-          "latency_p95_ms": 104.854,
+          "latency_p50_ms": 91.237,
+          "latency_p95_ms": 104.793,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -569,8 +569,8 @@
           "ece_calibrated": 0.097489,
           "ece_raw": 0.140773,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 90.019,
-          "latency_p95_ms": 98.053,
+          "latency_p50_ms": 90.994,
+          "latency_p95_ms": 100.362,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -582,8 +582,8 @@
           "ece_calibrated": 0.072075,
           "ece_raw": 0.099464,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 81.345,
-          "latency_p95_ms": 92.089,
+          "latency_p50_ms": 82.836,
+          "latency_p95_ms": 98.206,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -595,8 +595,8 @@
           "ece_calibrated": 0.059108,
           "ece_raw": 0.080655,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 92.83,
-          "latency_p95_ms": 118.17,
+          "latency_p50_ms": 94.079,
+          "latency_p95_ms": 121.531,
           "node_threshold": 0.85,
           "primitive": "choice"
         }
@@ -967,32 +967,32 @@
       "isolation_mode": "one_question_per_request",
       "l2_baseline_fn_rate": null,
       "latency_all_splits_ms": {
-        "max": 1113.384,
-        "mean": 547.171,
-        "min": 311.981,
-        "p50": 506.893,
-        "p95": 871.816
+        "max": 1156.971,
+        "mean": 553.224,
+        "min": 311.591,
+        "p50": 515.584,
+        "p95": 879.076
       },
       "latency_ms": {
-        "max": 1113.384,
-        "mean": 558.646,
-        "min": 314.465,
-        "p50": 510.606,
-        "p95": 895.651
+        "max": 1156.971,
+        "mean": 566.069,
+        "min": 311.591,
+        "p50": 527.604,
+        "p95": 894.384
       },
       "mce_calibrated": 0.177806,
       "mce_raw": 0.177582,
       "memory_measurement": {
         "limitation_note": "量測對象為本機推論子程序樹之常駐記憶體峰值 RSS（MB），透過 macOS `ps -o rss=` 以 100ms 週期輪詢整個程序樹加總並取峰值，輔以 `resource.getrusage(RUSAGE_CHILDREN)` 作為對照。限制說明：在 Apple Silicon 統一記憶體（Unified Memory）架構下，MLX / Metal GPU 配置之 wired/IOSurface 緩衝區不一定完整計入 CPU process RSS，因此本數值屬保守下界參考，不等同系統層 Metal 實體記憶體總占用。",
         "method": "ps_tree_rss_polling_plus_rusage_children",
-        "peak_rss_mb": 12323.98,
+        "peak_rss_mb": 15233.88,
         "poll_interval_s": 0.1,
-        "poll_samples": 1761,
-        "rusage_children_maxrss_mb": 12526.0
+        "poll_samples": 1811,
+        "rusage_children_maxrss_mb": 15485.86
       },
       "model": "kev-4b",
       "operating_threshold": 0.8,
-      "peak_unified_memory_mb": 12323.98,
+      "peak_unified_memory_mb": 15233.88,
       "per_node": {
         "AH-04": {
           "abstain_rate_at_node_threshold": 0.866667,
@@ -1002,8 +1002,8 @@
           "ece_calibrated": 0.147836,
           "ece_raw": 0.149286,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 473.838,
-          "latency_p95_ms": 610.695,
+          "latency_p50_ms": 489.184,
+          "latency_p95_ms": 621.843,
           "node_threshold": 0.75,
           "primitive": "choice"
         },
@@ -1015,8 +1015,8 @@
           "ece_calibrated": 0.141979,
           "ece_raw": 0.141156,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 591.761,
-          "latency_p95_ms": 751.606,
+          "latency_p50_ms": 621.27,
+          "latency_p95_ms": 791.455,
           "node_threshold": 0.75,
           "primitive": "score",
           "score_semantics_check": {
@@ -1036,8 +1036,8 @@
           "ece_calibrated": 0.131417,
           "ece_raw": 0.132177,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 707.265,
-          "latency_p95_ms": 1053.799,
+          "latency_p50_ms": 715.018,
+          "latency_p95_ms": 1025.537,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -1049,8 +1049,8 @@
           "ece_calibrated": 0.115453,
           "ece_raw": 0.087248,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 851.495,
-          "latency_p95_ms": 1018.698,
+          "latency_p50_ms": 852.712,
+          "latency_p95_ms": 1045.121,
           "node_threshold": 0.8,
           "primitive": "noul"
         },
@@ -1062,8 +1062,8 @@
           "ece_calibrated": 0.072761,
           "ece_raw": 0.073402,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 561.573,
-          "latency_p95_ms": 636.94,
+          "latency_p50_ms": 571.7,
+          "latency_p95_ms": 637.811,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1075,8 +1075,8 @@
           "ece_calibrated": 0.147886,
           "ece_raw": 0.147619,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 703.243,
-          "latency_p95_ms": 758.569,
+          "latency_p50_ms": 682.952,
+          "latency_p95_ms": 749.724,
           "node_threshold": 0.85,
           "primitive": "score",
           "score_semantics_check": {
@@ -1096,8 +1096,8 @@
           "ece_calibrated": 0.138782,
           "ece_raw": 0.13805,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 431.408,
-          "latency_p95_ms": 580.226,
+          "latency_p50_ms": 436.524,
+          "latency_p95_ms": 582.9,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -1109,8 +1109,8 @@
           "ece_calibrated": 0.181912,
           "ece_raw": 0.198861,
           "false_negative_rate_at_node_threshold": 0.033333,
-          "latency_p50_ms": 443.348,
-          "latency_p95_ms": 530.485,
+          "latency_p50_ms": 446.542,
+          "latency_p95_ms": 530.609,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1122,8 +1122,8 @@
           "ece_calibrated": 0.119445,
           "ece_raw": 0.119316,
           "false_negative_rate_at_node_threshold": 0.035714,
-          "latency_p50_ms": 430.707,
-          "latency_p95_ms": 485.176,
+          "latency_p50_ms": 427.552,
+          "latency_p95_ms": 484.044,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1135,8 +1135,8 @@
           "ece_calibrated": 0.075162,
           "ece_raw": 0.074386,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 385.458,
-          "latency_p95_ms": 456.379,
+          "latency_p50_ms": 387.195,
+          "latency_p95_ms": 452.594,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1148,8 +1148,8 @@
           "ece_calibrated": 0.159528,
           "ece_raw": 0.159691,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 440.29,
-          "latency_p95_ms": 596.424,
+          "latency_p50_ms": 465.978,
+          "latency_p95_ms": 604.399,
           "node_threshold": 0.85,
           "primitive": "choice"
         }
@@ -1520,32 +1520,32 @@
       "isolation_mode": "persistent_worker_via_laya_decide",
       "l2_baseline_fn_rate": null,
       "latency_all_splits_ms": {
-        "max": 966.64,
-        "mean": 373.921,
-        "min": 193.57,
-        "p50": 340.665,
-        "p95": 624.609
+        "max": 952.24,
+        "mean": 367.188,
+        "min": 187.49,
+        "p50": 336.34,
+        "p95": 606.254
       },
       "latency_ms": {
-        "max": 966.64,
-        "mean": 379.926,
-        "min": 194.43,
-        "p50": 339.42,
-        "p95": 654.074
+        "max": 952.24,
+        "mean": 372.35,
+        "min": 194.88,
+        "p50": 331.48,
+        "p95": 648.88
       },
       "mce_calibrated": 0.257231,
       "mce_raw": 0.451463,
       "memory_measurement": {
         "limitation_note": "量測對象為本機推論子程序樹之常駐記憶體峰值 RSS（MB），透過 macOS `ps -o rss=` 以 100ms 週期輪詢整個程序樹加總並取峰值，輔以 `resource.getrusage(RUSAGE_CHILDREN)` 作為對照。限制說明：在 Apple Silicon 統一記憶體（Unified Memory）架構下，MLX / Metal GPU 配置之 wired/IOSurface 緩衝區不一定完整計入 CPU process RSS，因此本數值屬保守下界參考，不等同系統層 Metal 實體記憶體總占用。",
         "method": "ps_tree_rss_polling_plus_rusage_children",
-        "peak_rss_mb": 1196.66,
+        "peak_rss_mb": 1194.86,
         "poll_interval_s": 0.1,
-        "poll_samples": 1738,
-        "rusage_children_maxrss_mb": 12526.0
+        "poll_samples": 1719,
+        "rusage_children_maxrss_mb": 15485.86
       },
       "model": "laya-multilingual",
       "operating_threshold": 0.8,
-      "peak_unified_memory_mb": 1196.66,
+      "peak_unified_memory_mb": 1194.86,
       "per_node": {
         "AH-04": {
           "abstain_rate_at_node_threshold": 1.0,
@@ -1555,8 +1555,8 @@
           "ece_calibrated": 0.235933,
           "ece_raw": 0.143742,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 314.85,
-          "latency_p95_ms": 427.944,
+          "latency_p50_ms": 314.06,
+          "latency_p95_ms": 443.442,
           "node_threshold": 0.75,
           "primitive": "choice"
         },
@@ -1568,8 +1568,8 @@
           "ece_calibrated": 0.083118,
           "ece_raw": 0.350467,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 432.63,
-          "latency_p95_ms": 623.178,
+          "latency_p50_ms": 432.48,
+          "latency_p95_ms": 615.135,
           "node_threshold": 0.75,
           "primitive": "score",
           "score_semantics_check": {
@@ -1589,8 +1589,8 @@
           "ece_calibrated": 0.062791,
           "ece_raw": 0.404656,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 509.715,
-          "latency_p95_ms": 868.756,
+          "latency_p50_ms": 473.24,
+          "latency_p95_ms": 825.705,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -1602,8 +1602,8 @@
           "ece_calibrated": 0.285513,
           "ece_raw": 0.655448,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 555.565,
-          "latency_p95_ms": 751.964,
+          "latency_p50_ms": 541.065,
+          "latency_p95_ms": 747.754,
           "node_threshold": 0.8,
           "primitive": "noul"
         },
@@ -1615,8 +1615,8 @@
           "ece_calibrated": 0.103857,
           "ece_raw": 0.473091,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 347.535,
-          "latency_p95_ms": 380.567,
+          "latency_p50_ms": 331.825,
+          "latency_p95_ms": 389.847,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1628,8 +1628,8 @@
           "ece_calibrated": 0.110686,
           "ece_raw": 0.311767,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 485.24,
-          "latency_p95_ms": 539.273,
+          "latency_p50_ms": 461.345,
+          "latency_p95_ms": 506.901,
           "node_threshold": 0.85,
           "primitive": "score",
           "score_semantics_check": {
@@ -1649,8 +1649,8 @@
           "ece_calibrated": 0.113976,
           "ece_raw": 0.317925,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 255.0,
-          "latency_p95_ms": 373.295,
+          "latency_p50_ms": 250.095,
+          "latency_p95_ms": 370.727,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -1662,8 +1662,8 @@
           "ece_calibrated": 0.119147,
           "ece_raw": 0.248902,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 301.055,
-          "latency_p95_ms": 401.261,
+          "latency_p50_ms": 283.295,
+          "latency_p95_ms": 368.017,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1675,8 +1675,8 @@
           "ece_calibrated": 0.056018,
           "ece_raw": 0.319527,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 252.16,
-          "latency_p95_ms": 300.549,
+          "latency_p50_ms": 255.995,
+          "latency_p95_ms": 320.481,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1688,8 +1688,8 @@
           "ece_calibrated": 0.11432,
           "ece_raw": 0.192491,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 236.535,
-          "latency_p95_ms": 316.537,
+          "latency_p50_ms": 251.25,
+          "latency_p95_ms": 411.843,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1701,8 +1701,8 @@
           "ece_calibrated": 0.149966,
           "ece_raw": 0.626493,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 286.795,
-          "latency_p95_ms": 426.908,
+          "latency_p50_ms": 287.035,
+          "latency_p95_ms": 424.602,
           "node_threshold": 0.85,
           "primitive": "choice"
         }
@@ -1710,7 +1710,7 @@
       "sample_count": 497,
       "server_meta": {
         "api_method": "systemOne",
-        "load_latency_ms": 1592.81
+        "load_latency_ms": 1609.6
       },
       "temperature": 9.999964,
       "temperature_fit": {
@@ -1742,6 +1742,80 @@
     }
   ],
   "offline_mode": true,
+  "offline_proof": {
+    "hf_hub_offline": true,
+    "lsof_checks_passed": 6,
+    "mode": "sandbox_exec_and_lsof_audit",
+    "outbound_sockets_detected": 0,
+    "per_model_proof": {
+      "kev-0.8b": {
+        "enforcement": "sandbox_exec_loopback_and_lsof",
+        "lsof_checks": [
+          {
+            "ip_socket_count": 1,
+            "label": "kev-0.8b-pre-infer",
+            "outbound_sockets_detected": 0,
+            "passed": true
+          },
+          {
+            "ip_socket_count": 1,
+            "label": "kev-0.8b-post-infer",
+            "outbound_sockets_detected": 0,
+            "passed": true
+          }
+        ],
+        "lsof_checks_passed": 2,
+        "outbound_sockets_detected": 0,
+        "sandbox_enforced": true,
+        "sandbox_profile": "loopback_only"
+      },
+      "kev-4b": {
+        "enforcement": "sandbox_exec_loopback_and_lsof",
+        "lsof_checks": [
+          {
+            "ip_socket_count": 1,
+            "label": "kev-4b-pre-infer",
+            "outbound_sockets_detected": 0,
+            "passed": true
+          },
+          {
+            "ip_socket_count": 1,
+            "label": "kev-4b-post-infer",
+            "outbound_sockets_detected": 0,
+            "passed": true
+          }
+        ],
+        "lsof_checks_passed": 2,
+        "outbound_sockets_detected": 0,
+        "sandbox_enforced": true,
+        "sandbox_profile": "loopback_only"
+      },
+      "laya-multilingual": {
+        "enforcement": "sandbox_exec_strict_deny_network_and_lsof",
+        "lsof_checks": [
+          {
+            "ip_socket_count": 0,
+            "label": "laya-multilingual-pre-infer",
+            "outbound_sockets_detected": 0,
+            "passed": true
+          },
+          {
+            "ip_socket_count": 0,
+            "label": "laya-multilingual-post-infer",
+            "outbound_sockets_detected": 0,
+            "passed": true
+          }
+        ],
+        "lsof_checks_passed": 2,
+        "outbound_sockets_detected": 0,
+        "sandbox_enforced": true,
+        "sandbox_profile": "strict_deny_network"
+      }
+    },
+    "sandbox_loopback_kev": true,
+    "sandbox_strict_laya": true,
+    "transformers_offline": true
+  },
   "schema_version": 1,
   "thresholds_used": {
     "abstain_rate_max": 0.35,

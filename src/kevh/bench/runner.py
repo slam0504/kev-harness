@@ -9,7 +9,10 @@ import math
 import os
 from pathlib import Path
 import platform
+import select
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -60,6 +63,324 @@ LAYA_EXECUTION_NOTE = (
     "單次載入本機 ONNX bundle 後逐筆呼叫 src/kevh/clients/laya_runner.mjs 匯出之 decide()，"
     "維持與 laya_runner.mjs 完全一致的離線驗證與正規化輸出格式，避免 632 次重複冷載。"
 )
+
+STRICT_SANDBOX_PROFILE = (
+    "(version 1)\n"
+    "(allow default)\n"
+    "(deny network*)\n"
+)
+
+LOOPBACK_SANDBOX_PROFILE = (
+    "(version 1)\n"
+    "(allow default)\n"
+    "(deny network*)\n"
+    '(allow network-bind (local ip "localhost:*"))\n'
+    '(allow network-inbound (local ip "localhost:*"))\n'
+    '(allow network-outbound (remote ip "localhost:*"))\n'
+)
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+class OfflineAuditError(RuntimeError):
+    """Raised when offline sandbox enforcement or fail-closed lsof socket auditing fails."""
+
+
+class PortOccupiedError(RuntimeError):
+    """Raised when a target loopback port is already bound before starting kev.serve."""
+
+
+class ModelIdentityError(RuntimeError):
+    """Raised when /v1/models identity does not match the expected kev model."""
+
+
+class WorkerTimeoutError(TimeoutError):
+    """Raised when the persistent laya worker fails to respond within the allowed timeout."""
+
+
+def _is_loopback_hostport(hp: str) -> bool:
+    if not hp:
+        return False
+    if hp.startswith("["):
+        idx = hp.find("]:")
+        if idx == -1:
+            return False
+        host = hp[1:idx]
+        port = hp[idx + 2 :]
+    else:
+        if ":" not in hp:
+            return False
+        host, port = hp.rsplit(":", 1)
+    if host not in LOOPBACK_HOSTS:
+        return False
+    if not port or (port != "*" and not port.isdigit()):
+        return False
+    return True
+
+
+def _is_loopback_endpoint(ep: str) -> bool:
+    if "->" in ep:
+        parts = ep.split("->")
+        if len(parts) != 2:
+            return False
+        return _is_loopback_hostport(parts[0]) and _is_loopback_hostport(parts[1])
+    return _is_loopback_hostport(ep)
+
+
+def parse_lsof_ip_sockets(stdout_text: str) -> tuple[int, list[str]]:
+    """Parse `lsof -w -nP -a -p <pids> -i` output.
+
+    Returns (total_ip_socket_lines, non_loopback_or_unparseable_lines).
+    """
+    lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
+    if not lines:
+        return 0, []
+    if lines[0].startswith("COMMAND"):
+        lines = lines[1:]
+
+    bad_lines: list[str] = []
+    for ln in lines:
+        tokens = ln.split()
+        if not tokens:
+            continue
+        if tokens[-1].startswith("(") and tokens[-1].endswith(")"):
+            if len(tokens) < 2:
+                bad_lines.append(ln)
+                continue
+            endpoint = tokens[-2]
+        else:
+            endpoint = tokens[-1]
+        if not _is_loopback_endpoint(endpoint):
+            bad_lines.append(ln)
+    return len(lines), bad_lines
+
+
+def _collect_descendant_pids(root_pid: int) -> list[int]:
+    seen: list[int] = [int(root_pid)]
+    seen_set: set[int] = {int(root_pid)}
+    queue: list[int] = [int(root_pid)]
+
+    while queue:
+        next_queue: list[int] = []
+        for pid in queue:
+            try:
+                proc = subprocess.run(
+                    ["pgrep", "-P", str(pid)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode != 0:
+                continue
+            for raw in proc.stdout.split():
+                if raw.isdigit():
+                    child = int(raw)
+                    if child not in seen_set:
+                        seen_set.add(child)
+                        seen.append(child)
+                        next_queue.append(child)
+        queue = next_queue
+    return seen
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def audit_loopback_only(
+    root_pid: int,
+    label: str,
+    *,
+    strict_zero_sockets: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed lsof audit ensuring target process tree holds only loopback IP sockets."""
+    lsof_bin = shutil.which("lsof")
+    if not lsof_bin:
+        raise OfflineAuditError(f"[{label}] lsof unavailable; cannot audit network sockets (fail-closed).")
+    if not _pid_is_alive(root_pid):
+        raise OfflineAuditError(f"[{label}] Target process (pid={root_pid}) is not running before audit (fail-closed).")
+
+    pids = _collect_descendant_pids(root_pid)
+    pid_arg = ",".join(str(p) for p in pids)
+    proc = subprocess.run(
+        [lsof_bin, "-w", "-nP", "-a", "-p", pid_arg, "-i"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15.0,
+    )
+
+    if proc.stderr.strip():
+        raise OfflineAuditError(f"[{label}] lsof emitted stderr (fail-closed): {proc.stderr.strip()}")
+    if proc.returncode not in (0, 1):
+        raise OfflineAuditError(f"[{label}] lsof failed with exit code {proc.returncode} (fail-closed).")
+    if proc.returncode == 1:
+        if proc.stdout.strip():
+            raise OfflineAuditError(f"[{label}] lsof exited 1 with non-empty stdout (fail-closed).")
+        if not _pid_is_alive(root_pid):
+            raise OfflineAuditError(
+                f"[{label}] Target process (pid={root_pid}) exited before/during socket audit (fail-closed)."
+            )
+        return {
+            "label": label,
+            "passed": True,
+            "ip_socket_count": 0,
+            "outbound_sockets_detected": 0,
+        }
+
+    total_sockets, bad_lines = parse_lsof_ip_sockets(proc.stdout)
+    if bad_lines:
+        raise OfflineAuditError(
+            f"[{label}] Detected non-loopback or unparseable network socket(s) (fail-closed): "
+            f"{'; '.join(bad_lines)}"
+        )
+    if strict_zero_sockets and total_sockets > 0:
+        raise OfflineAuditError(
+            f"[{label}] Strict offline process opened {total_sockets} IP socket(s) (fail-closed)."
+        )
+    if not _pid_is_alive(root_pid):
+        raise OfflineAuditError(
+            f"[{label}] Target process (pid={root_pid}) exited during socket audit (fail-closed)."
+        )
+    return {
+        "label": label,
+        "passed": True,
+        "ip_socket_count": total_sockets,
+        "outbound_sockets_detected": 0,
+    }
+
+
+def probe_offline_enforcement(
+    scratch_dir: Path,
+    *,
+    require_sandbox: bool = False,
+) -> dict[str, Any]:
+    """Write Seatbelt profiles and probe sandbox-exec + lsof capabilities on this host."""
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    strict_sb = scratch_dir / "bench-strict-offline.sb"
+    loopback_sb = scratch_dir / "bench-loopback-offline.sb"
+    strict_sb.write_text(STRICT_SANDBOX_PROFILE, encoding="utf-8")
+    loopback_sb.write_text(LOOPBACK_SANDBOX_PROFILE, encoding="utf-8")
+
+    lsof_bin = shutil.which("lsof")
+    if not lsof_bin:
+        raise OfflineAuditError("lsof binary not found; cannot enforce fail-closed offline socket auditing.")
+
+    sandbox_bin = shutil.which("sandbox-exec")
+    sandbox_strict_ok = False
+    sandbox_loopback_ok = False
+    if sandbox_bin:
+        for profile_path, is_strict in ((strict_sb, True), (loopback_sb, False)):
+            try:
+                probe = subprocess.run(
+                    [sandbox_bin, "-f", str(profile_path), "/usr/bin/true"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5.0,
+                )
+                if probe.returncode == 0:
+                    if is_strict:
+                        sandbox_strict_ok = True
+                    else:
+                        sandbox_loopback_ok = True
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    if sandbox_strict_ok and sandbox_loopback_ok:
+        mode = "sandbox_exec_and_lsof_audit"
+    elif sandbox_strict_ok or sandbox_loopback_ok:
+        mode = "partial_sandbox_and_lsof_audit"
+    else:
+        mode = "env_offline_plus_lsof_audit"
+
+    if require_sandbox and not (sandbox_strict_ok and sandbox_loopback_ok):
+        raise OfflineAuditError(
+            f"sandbox-exec enforcement required but unavailable (strict={sandbox_strict_ok}, "
+            f"loopback={sandbox_loopback_ok})."
+        )
+
+    return {
+        "mode": mode,
+        "sandbox_exec_bin": sandbox_bin,
+        "lsof_bin": lsof_bin,
+        "strict_sb_path": strict_sb if sandbox_strict_ok else None,
+        "loopback_sb_path": loopback_sb if sandbox_loopback_ok else None,
+        "sandbox_strict_laya": sandbox_strict_ok,
+        "sandbox_loopback_kev": sandbox_loopback_ok,
+    }
+
+
+def assert_port_available(host: str, port: int) -> None:
+    """Fail fast if a loopback TCP port is already occupied before launching kev.serve."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, int(port)))
+    except OSError as exc:
+        raise PortOccupiedError(
+            f"Port {host}:{port} is already in use; refusing to attach to a pre-existing server ({exc})."
+        ) from exc
+    finally:
+        sock.close()
+
+
+def verify_kev_model_identity(model_size: str, health_meta: Mapping[str, Any]) -> None:
+    """Verify `/v1/models` reports the exact expected kev model size (e.g. kev-0.8b vs kev-4b)."""
+    expected_name = f"kev-{model_size}".lower()
+    raw_run = str(health_meta.get("run") or "").strip()
+    if not raw_run:
+        raise ModelIdentityError(
+            f"Health check /v1/models returned empty 'run' field; expected {expected_name!r}."
+        )
+    repo_part = raw_run.split("@", 1)[0].strip().lower()
+    if repo_part != expected_name and not repo_part.endswith(f"/{expected_name}"):
+        raise ModelIdentityError(
+            f"Model identity mismatch on kev server: expected {expected_name!r}, got run={raw_run!r}."
+        )
+
+
+class _TimeoutLineReader:
+    """Line reader backed by raw file descriptor + select.select for strict per-line timeouts."""
+
+    def __init__(self, stream: Any) -> None:
+        self._fd = stream.fileno()
+        self._buf = bytearray()
+        self._eof = False
+
+    def readline(self, timeout_s: float, *, context: str = "worker stdout") -> str:
+        if timeout_s <= 0:
+            raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}.")
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            nl_idx = self._buf.find(b"\n")
+            if nl_idx != -1:
+                raw_line = bytes(self._buf[: nl_idx + 1])
+                del self._buf[: nl_idx + 1]
+                return raw_line.decode("utf-8")
+            if self._eof:
+                if self._buf:
+                    raw_line = bytes(self._buf)
+                    self._buf.clear()
+                    return raw_line.decode("utf-8")
+                return ""
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WorkerTimeoutError(f"Timed out after {timeout_s:.2f}s waiting for {context}.")
+            ready, _, _ = select.select([self._fd], [], [], remaining)
+            if not ready:
+                raise WorkerTimeoutError(f"Timed out after {timeout_s:.2f}s waiting for {context}.")
+            chunk = os.read(self._fd, 4096)
+            if not chunk:
+                self._eof = True
+            else:
+                self._buf.extend(chunk)
 
 
 def load_jsonl_samples(path: Path | str, *, expected_split: str | None = None) -> list[dict[str, Any]]:
@@ -318,12 +639,16 @@ def run_kev_model(
     vendor_dir: Path,
     port: int,
     health_timeout_s: int = 180,
+    sandbox_profile_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Start local offline kev.serve, run val + golden samples, record latency & peak RSS."""
+    """Start local offline kev.serve (sandbox-exec loopback + lsof audited), run val + golden samples."""
     model_name = f"kev-{model_size}"
     scratch_dir = repo_root / ".scratch"
     scratch_dir.mkdir(parents=True, exist_ok=True)
     log_path = scratch_dir / f"bench-{model_name}.log"
+
+    # Fail fast if another process already holds the target loopback port
+    assert_port_available("127.0.0.1", port)
 
     env = dict(os.environ)
     env["HF_HUB_OFFLINE"] = "1"
@@ -335,15 +660,31 @@ def run_kev_model(
     serve_script = repo_root / "scripts" / "serve_kev.sh"
     health_script = repo_root / "scripts" / "health_check.sh"
 
+    sandbox_bin = shutil.which("sandbox-exec") if sandbox_profile_path is not None else None
+    sandbox_enforced = bool(sandbox_bin and sandbox_profile_path is not None)
+    if sandbox_enforced:
+        cmd = [
+            str(sandbox_bin),
+            "-f",
+            str(sandbox_profile_path),
+            "bash",
+            str(serve_script),
+            model_size,
+            str(port),
+        ]
+    else:
+        cmd = ["bash", str(serve_script), model_size, str(port)]
+
     log_fh = log_path.open("w", encoding="utf-8")
     proc: subprocess.Popen[Any] | None = None
     monitor: ProcessRSSMonitor | None = None
     mem_stats: dict[str, Any] = {}
     health_meta: dict[str, Any] = {}
+    lsof_checks: list[dict[str, Any]] = []
 
     try:
         proc = subprocess.Popen(
-            ["bash", str(serve_script), model_size, str(port)],
+            cmd,
             cwd=str(repo_root),
             env=env,
             stdout=log_fh,
@@ -365,6 +706,11 @@ def run_kev_model(
                 f"{model_name} failed health check on port {port}: "
                 f"{health_proc.stderr.strip() or health_proc.stdout.strip()}"
             )
+        if proc.poll() is not None:
+            raise ModelIdentityError(
+                f"Spawned {model_name} process exited prematurely (rc={proc.returncode}) "
+                f"while port {port} responded to health check."
+            )
         if health_proc.stdout.strip():
             try:
                 health_meta = json.loads(health_proc.stdout.strip().splitlines()[-1])
@@ -378,6 +724,15 @@ def run_kev_model(
             timeout=120.0,
             one_question_per_request=True,
         )
+        # Direct /v1/models identity verification against expected model size
+        client_health = client.health()
+        merged_health = dict(health_meta)
+        merged_health.update({k: v for k, v in client_health.items() if v is not None})
+        verify_kev_model_identity(model_size, merged_health)
+        health_meta = merged_health
+
+        # Fail-closed lsof loopback-only audit immediately after server startup
+        lsof_checks.append(audit_loopback_only(proc.pid, f"{model_name}-pre-infer"))
 
         val_records: list[dict[str, Any]] = []
         golden_records: list[dict[str, Any]] = []
@@ -403,6 +758,9 @@ def run_kev_model(
                 ans = resp["answers"][qids[0]]
                 target_list.append(_extract_prediction_record(sample, ans, elapsed_ms))
 
+        # Fail-closed lsof loopback-only audit immediately after all inference completes
+        lsof_checks.append(audit_loopback_only(proc.pid, f"{model_name}-post-infer"))
+
         monitor.sample_once()
         mem_stats = monitor.stop()
         monitor = None
@@ -426,6 +784,18 @@ def run_kev_model(
             "backend": health_meta.get("backend"),
             "device": health_meta.get("device"),
         },
+        "offline_proof": {
+            "enforcement": (
+                "sandbox_exec_loopback_and_lsof"
+                if sandbox_enforced
+                else "env_offline_and_lsof"
+            ),
+            "sandbox_profile": "loopback_only" if sandbox_enforced else None,
+            "sandbox_enforced": sandbox_enforced,
+            "lsof_checks_passed": len(lsof_checks),
+            "lsof_checks": lsof_checks,
+            "outbound_sockets_detected": sum(int(c["outbound_sockets_detected"]) for c in lsof_checks),
+        },
         "val_records": val_records,
         "golden_records": golden_records,
         "memory": mem_stats,
@@ -439,10 +809,14 @@ def run_laya_model(
     repo_root: Path,
     models_dir: Path,
     node_modules_dir: Path,
+    sandbox_profile_path: Path | None = None,
+    ready_timeout_s: float = 120.0,
+    request_timeout_s: float = 60.0,
+    worker_script: Path | None = None,
 ) -> dict[str, Any]:
-    """Run offline persistent laya-multilingual ONNX worker across val + golden splits."""
+    """Run offline persistent laya-multilingual ONNX worker with strict sandbox-exec + lsof + readline timeouts."""
     model_name = "laya-multilingual"
-    worker_path = repo_root / "src" / "kevh" / "bench" / "laya_batch_worker.mjs"
+    worker_path = worker_script or (repo_root / "src" / "kevh" / "bench" / "laya_batch_worker.mjs")
     laya_model_dir = models_dir / "laya-multilingual"
     laya_entry = node_modules_dir / "@receptron" / "laya" / "dist" / "index.js"
 
@@ -453,40 +827,56 @@ def run_laya_model(
     if "/opt/homebrew/bin" not in env.get("PATH", ""):
         env["PATH"] = f"/opt/homebrew/bin:{env.get('PATH', '')}"
 
-    proc: subprocess.Popen[str] | None = None
+    sandbox_bin = shutil.which("sandbox-exec") if sandbox_profile_path is not None else None
+    sandbox_enforced = bool(sandbox_bin and sandbox_profile_path is not None)
+    node_cmd = [
+        "node",
+        str(worker_path),
+        "--model-dir",
+        str(laya_model_dir),
+        "--laya-entry",
+        str(laya_entry),
+    ]
+    cmd = [str(sandbox_bin), "-f", str(sandbox_profile_path), *node_cmd] if sandbox_enforced else node_cmd
+
+    proc: subprocess.Popen[bytes] | None = None
     monitor: ProcessRSSMonitor | None = None
     mem_stats: dict[str, Any] = {}
     ready_meta: dict[str, Any] = {}
+    lsof_checks: list[dict[str, Any]] = []
 
     try:
         proc = subprocess.Popen(
-            [
-                "node",
-                str(worker_path),
-                "--model-dir",
-                str(laya_model_dir),
-                "--laya-entry",
-                str(laya_entry),
-            ],
+            cmd,
             cwd=str(repo_root),
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            text=False,
+            bufsize=0,
             start_new_session=True,
         )
         monitor = ProcessRSSMonitor(proc.pid, poll_interval_s=0.1).start()
 
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-        ready_line = proc.stdout.readline()
+        reader = _TimeoutLineReader(proc.stdout)
+        ready_line = reader.readline(ready_timeout_s, context="laya_batch_worker ready handshake")
         if not ready_line:
-            err_text = proc.stderr.read()
+            err_text = proc.stderr.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"laya_batch_worker exited before ready: {err_text.strip()}")
         ready_meta = json.loads(ready_line)
         if ready_meta.get("type") != "ready":
             raise RuntimeError(f"Unexpected laya_batch_worker handshake: {ready_meta!r}")
+
+        # Fail-closed lsof audit verifying strict zero IP sockets after worker startup
+        lsof_checks.append(
+            audit_loopback_only(
+                proc.pid,
+                f"{model_name}-pre-infer",
+                strict_zero_sockets=True,
+            )
+        )
 
         val_records: list[dict[str, Any]] = []
         golden_records: list[dict[str, Any]] = []
@@ -504,12 +894,15 @@ def run_laya_model(
                     "questions": sample["questions"],
                 }
                 t0 = time.perf_counter()
-                proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+                proc.stdin.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
                 proc.stdin.flush()
-                resp_line = proc.stdout.readline()
+                resp_line = reader.readline(
+                    request_timeout_s,
+                    context=f"laya_batch_worker sample {sample.get('sample_id')!r}",
+                )
                 wall_ms = (time.perf_counter() - t0) * 1000.0
                 if not resp_line:
-                    err_text = proc.stderr.read()
+                    err_text = proc.stderr.read().decode("utf-8", errors="replace")
                     raise RuntimeError(
                         f"laya_batch_worker terminated on sample {sample.get('sample_id')!r}: "
                         f"{err_text.strip()}"
@@ -524,19 +917,34 @@ def run_laya_model(
                 infer_ms = float(resp.get("infer_latency_ms", wall_ms))
                 target_list.append(_extract_prediction_record(sample, ans, infer_ms))
 
+        # Fail-closed lsof audit verifying strict zero IP sockets after all inference completes
+        lsof_checks.append(
+            audit_loopback_only(
+                proc.pid,
+                f"{model_name}-post-infer",
+                strict_zero_sockets=True,
+            )
+        )
+
         proc.stdin.close()
         monitor.sample_once()
         mem_stats = monitor.stop()
         monitor = None
         proc.wait(timeout=15.0)
         if proc.returncode != 0:
-            err_text = proc.stderr.read()
+            err_text = proc.stderr.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"laya_batch_worker exited with {proc.returncode}: {err_text.strip()}")
     finally:
         if monitor is not None:
             mem_stats = monitor.stop()
         if proc is not None:
             _terminate_process_group(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     rusage_mb = get_children_maxrss_mb()
     mem_stats["rusage_children_maxrss_mb"] = rusage_mb
@@ -547,6 +955,18 @@ def run_laya_model(
         "server_meta": {
             "api_method": ready_meta.get("api_method"),
             "load_latency_ms": ready_meta.get("load_latency_ms"),
+        },
+        "offline_proof": {
+            "enforcement": (
+                "sandbox_exec_strict_deny_network_and_lsof"
+                if sandbox_enforced
+                else "env_offline_and_lsof"
+            ),
+            "sandbox_profile": "strict_deny_network" if sandbox_enforced else None,
+            "sandbox_enforced": sandbox_enforced,
+            "lsof_checks_passed": len(lsof_checks),
+            "lsof_checks": lsof_checks,
+            "outbound_sockets_detected": sum(int(c["outbound_sockets_detected"]) for c in lsof_checks),
         },
         "val_records": val_records,
         "golden_records": golden_records,
@@ -712,18 +1132,45 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     th = report["thresholds_used"]
     disc = report["disclosures"]
     models = report["models"]
+    proof = report.get("offline_proof", {})
+    proof_mode = str(proof.get("mode", "unknown"))
+    sb_laya = bool(proof.get("sandbox_strict_laya", False))
+    sb_kev = bool(proof.get("sandbox_loopback_kev", False))
+    lsof_passed = int(proof.get("lsof_checks_passed", 0))
+    outbound_detected = int(proof.get("outbound_sockets_detected", -1))
+
+    if (
+        proof_mode == "sandbox_exec_and_lsof_audit"
+        and sb_laya
+        and sb_kev
+        and lsof_passed >= 4
+        and outbound_detected == 0
+    ):
+        offline_summary_line = (
+            f"- **離線封鎖與稽核實證**：`mode = {proof_mode}`"
+            f"（`HF_HUB_OFFLINE=1`，`sandbox_loopback_kev = true`，`sandbox_strict_laya = true`，"
+            f"通過 `{lsof_passed}` 次 fail-closed `lsof` 稽核，`outbound_sockets_detected = 0`，"
+            "於 macOS Seatbelt + `lsof` 實證下未發生對外網路外送）"
+        )
+    else:
+        offline_summary_line = (
+            f"- **離線模式（降級揭露）**：`mode = {proof_mode}`"
+            f"（`sandbox_loopback_kev = {sb_kev}`，`sandbox_strict_laya = {sb_laya}`，"
+            f"`lsof_checks_passed = {lsof_passed}`，`outbound_sockets_detected = {outbound_detected}`；"
+            "本環境未啟用完整 kernel `sandbox-exec` 封鎖，故不宣稱 kernel 級零外送證明）"
+        )
 
     lines: list[str] = [
         "# Phase 1 ECE 校準、溫度縮放、棄權曲線與裁決實測報告",
         "",
         f"- **產出時間（UTC）**：`{report['generated_at_utc']}`",
-        f"- **離線模式**：`{report['offline_mode']}`（`HF_HUB_OFFLINE=1`，零外部資料外送）",
+        offline_summary_line,
         f"- **Phase 1 流量開關（`enables_l1_traffic`）**：`{report['enables_l1_traffic']}`",
         f"- **頂層裁決（`verdict`）**：**`{report['verdict']}`**（原因：`{report['verdict_reason']}`）",
         f"- **資料規模**：`val` = {ds['val_count']} 筆（僅用於溫度縮放擬合）、`golden` = {ds['golden_count']} 筆（11 個 L1 節點評估，零 L0/L2 混入）",
         f"- **門檻（唯讀自 `config/thresholds.json`）**：`ece_max = {th['ece_max']}`、`abstain_rate_max = {th['abstain_rate_max']}`、`abstain_threshold_range = {th['abstain_threshold_range']}`",
         "",
-        "## 1. 實測硬體與工具鏈環境",
+        "## 1. 實測硬體、工具鏈與離線稽核證據",
         "",
         "| 項目 | 實測環境值 |",
         "|---|---|",
@@ -735,12 +1182,35 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"| Node.js | `{env['node_version']}` |",
         f"| MLX（`vendor/kev`） | `{env['mlx_version']}` |",
         f"| `onnxruntime-node` / `@receptron/laya` | `{env['onnxruntime_node_version']}` / `{env['laya_package_version']}` |",
+        f"| 離線封鎖模式（`offline_proof.mode`） | `{proof_mode}` |",
+        f"| `sandbox_loopback_kev` / `sandbox_strict_laya` | `{sb_kev}` / `{sb_laya}` |",
+        f"| `lsof` 稽核通過次數 / 對外 socket 偵測數 | `{lsof_passed}` / `{outbound_detected}` |",
         "",
-        "## 2. 三模型總覽對照表（Golden 497 筆）",
+        "### 1.1 逐模型離線封鎖與 `lsof` 稽核明細",
         "",
-        "| 模型 | 準確率 | 原始 ECE | 校準後 ECE | 溫度 T（val 擬合） | p50 / p95 延遲（ms） | RSS 峰值（MB） | 棄權率（τ=0.80） | FN 率（τ=0.80） | L2 FN 基準 | 裁決 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| 模型 | 強制模式 | `sandbox-exec` 啟用 | `sandbox_profile` | `lsof` 通過次數 | 偵測對外 socket 數 |",
+        "|---|---|---|---:|---:|---:|",
     ]
+    per_model_proof = proof.get("per_model_proof", {})
+    for m in models:
+        mname = str(m["model"])
+        mp = per_model_proof.get(mname, {})
+        lines.append(
+            f"| `{mname}` | `{mp.get('enforcement', 'unknown')}` | "
+            f"`{mp.get('sandbox_enforced', False)}` | "
+            f"`{mp.get('sandbox_profile') or 'none'}` | "
+            f"{mp.get('lsof_checks_passed', 0)} | "
+            f"{mp.get('outbound_sockets_detected', -1)} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## 2. 三模型總覽對照表（Golden 497 筆）",
+            "",
+            "| 模型 | 準確率 | 原始 ECE | 校準後 ECE | 溫度 T（val 擬合） | p50 / p95 延遲（ms） | RSS 峰值（MB） | 棄權率（τ=0.80） | FN 率（τ=0.80） | L2 FN 基準 | 裁決 |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        ]
+    )
 
     for m in models:
         l2_str = "null" if m["l2_baseline_fn_rate"] is None else f"{m['l2_baseline_fn_rate']:.4f}"
@@ -865,6 +1335,7 @@ def run_offline_benchmark(
     port_08b: int = 18108,
     port_4b: int = 18109,
     health_timeout_s: int = 180,
+    require_sandbox: bool = False,
 ) -> dict[str, Any]:
     """Execute full offline 3-model Phase 1 benchmark and return structured report dict."""
     root = Path(repo_root).resolve() if repo_root is not None else registry.find_repo_root()
@@ -886,6 +1357,7 @@ def run_offline_benchmark(
         "NODE_PATH", "node_modules", "node_modules", "@receptron/laya/dist/index.js", root
     )
 
+    enforcement = probe_offline_enforcement(root / ".scratch", require_sandbox=require_sandbox)
     a4_info = probe_l2_baseline(repo_root=root)
     l2_baseline_fn_rate = a4_info["l2_baseline_fn_rate"]
 
@@ -897,6 +1369,7 @@ def run_offline_benchmark(
         vendor_dir=vendor_dir,
         port=port_08b,
         health_timeout_s=health_timeout_s,
+        sandbox_profile_path=enforcement["loopback_sb_path"],
     )
     raw_4b = run_kev_model(
         "4b",
@@ -906,6 +1379,7 @@ def run_offline_benchmark(
         vendor_dir=vendor_dir,
         port=port_4b,
         health_timeout_s=health_timeout_s,
+        sandbox_profile_path=enforcement["loopback_sb_path"],
     )
     raw_laya = run_laya_model(
         samples_val,
@@ -913,7 +1387,25 @@ def run_offline_benchmark(
         repo_root=root,
         models_dir=models_dir,
         node_modules_dir=node_modules_dir,
+        sandbox_profile_path=enforcement["strict_sb_path"],
     )
+
+    per_model_proof = {
+        str(raw_run["model"]): dict(raw_run["offline_proof"])
+        for raw_run in (raw_08b, raw_4b, raw_laya)
+    }
+    total_lsof_passed = sum(int(p["lsof_checks_passed"]) for p in per_model_proof.values())
+    total_outbound = sum(int(p["outbound_sockets_detected"]) for p in per_model_proof.values())
+    offline_proof: dict[str, Any] = {
+        "mode": str(enforcement["mode"]),
+        "hf_hub_offline": True,
+        "transformers_offline": True,
+        "sandbox_strict_laya": bool(enforcement["sandbox_strict_laya"]),
+        "sandbox_loopback_kev": bool(enforcement["sandbox_loopback_kev"]),
+        "lsof_checks_passed": total_lsof_passed,
+        "outbound_sockets_detected": total_outbound,
+        "per_model_proof": per_model_proof,
+    }
 
     evaluated_models = [
         evaluate_model_results(
@@ -930,6 +1422,7 @@ def run_offline_benchmark(
         "schema_version": 1,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "offline_mode": True,
+        "offline_proof": offline_proof,
         "enables_l1_traffic": False,
         "dataset": {
             "val_path": "data/lora/val.jsonl",
