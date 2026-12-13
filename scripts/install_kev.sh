@@ -15,6 +15,8 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/_lib.sh
 source "${SCRIPT_DIR}/_lib.sh"
+# shellcheck source=scripts/serve_kev.sh
+source "${SCRIPT_DIR}/serve_kev.sh"
 
 REPO_ROOT="$(kevh_repo_root)"
 VENDOR_DIR="${KEVH_VENDOR_DIR:-${REPO_ROOT}/vendor}"
@@ -101,18 +103,18 @@ else
 fi
 
 if [ "${SKIP_WARM}" -eq 0 ]; then
-  kevh_log_info "Warming Hugging Face cache for jaredpalmer/kev-0.8b and jaredpalmer/kev-4b (+ base backbones)..."
+  kevh_log_info "Warming Hugging Face cache for ${KEV_08B_RUN} and ${KEV_4B_RUN} (+ base backbones)..."
   (
     cd "${KEV_DIR}"
-    uv run --no-sync --extra serve python - <<'PY'
+    uv run --no-sync --extra serve python - "${KEV_08B_RUN}" "${KEV_4B_RUN}" <<'PY'
 import sys
 from transformers import AutoConfig
 from kev.checkpoint import Checkpoint, resolve_run
 from kev.model import load_tokenizer
 
-for repo in ("jaredpalmer/kev-0.8b", "jaredpalmer/kev-4b"):
-    print(f"[INFO] Warming checkpoint {repo}...", file=sys.stderr, flush=True)
-    ck = Checkpoint(repo)
+for run_ref in sys.argv[1:]:
+    print(f"[INFO] Warming checkpoint {run_ref}...", file=sys.stderr, flush=True)
+    ck = Checkpoint(run_ref)
     meta = ck.meta
     if not ck.full:
         base_ref = f"{meta.base}@{meta.base_revision}" if meta.base_revision else meta.base
@@ -123,7 +125,7 @@ for repo in ("jaredpalmer/kev-0.8b", "jaredpalmer/kev-4b"):
     else:
         AutoConfig.from_pretrained(ck.path)
         load_tokenizer(meta.base, revision=meta.base_revision)
-    print(f"[INFO] Warmed {repo} (hybrid={ck.hybrid_base()}, full={ck.full})", file=sys.stderr, flush=True)
+    print(f"[INFO] Warmed {run_ref} (hybrid={ck.hybrid_base()}, full={ck.full})", file=sys.stderr, flush=True)
 PY
   )
 fi
@@ -131,7 +133,7 @@ fi
 kevh_log_info "Collecting installed kev runtime metadata (offline check)..."
 KEV_PROBE_JSON="$(
   cd "${KEV_DIR}"
-  HF_HUB_OFFLINE=1 uv run --no-sync --extra serve python - <<'PY'
+  HF_HUB_OFFLINE=1 uv run --offline --no-sync --extra serve python - "${KEV_08B_RUN}" "${KEV_4B_RUN}" <<'PY'
 import importlib.metadata
 import json
 import sys
@@ -148,10 +150,13 @@ offline_errors = {}
 
 from kev.checkpoint import Checkpoint, mlx_available
 
-for repo in ("jaredpalmer/kev-0.8b", "jaredpalmer/kev-4b"):
+for run_ref in sys.argv[1:]:
+    repo, _, revision = run_ref.partition("@")
     try:
-        ck = Checkpoint(repo)
+        ck = Checkpoint(run_ref)
         models_info[repo] = {
+            "run": run_ref,
+            "checkpoint_revision": revision or None,
             "base": ck.meta.base,
             "base_revision": ck.meta.base_revision,
             "weights_mode": ck.meta.weights,
@@ -163,7 +168,12 @@ for repo in ("jaredpalmer/kev-0.8b", "jaredpalmer/kev-4b"):
     except Exception as exc:
         offline_ok = False
         offline_errors[repo] = type(exc).__name__
-        models_info[repo] = {"offline_cache_ready": False, "error_type": type(exc).__name__}
+        models_info[repo] = {
+            "run": run_ref,
+            "checkpoint_revision": revision or None,
+            "offline_cache_ready": False,
+            "error_type": type(exc).__name__,
+        }
 
 print(json.dumps({
     "python_version": sys.version.split()[0],

@@ -16,23 +16,17 @@ source "${SCRIPT_DIR}/_lib.sh"
 
 REPO_ROOT="$(kevh_repo_root)"
 SCRATCH_DIR="${REPO_ROOT}/.scratch"
-mkdir -p "${SCRATCH_DIR}"
-
-export HF_HUB_OFFLINE=1
-export TRANSFORMERS_OFFLINE=1
-if [ -n "${KEVH_HF_HOME:-}" ]; then
-  export HF_HOME="${KEVH_HF_HOME}"
-fi
-
 PORT_08B="${KEVH_SMOKE_PORT_08B:-18008}"
 PORT_4B="${KEVH_SMOKE_PORT_4B:-18009}"
 HEALTH_TIMEOUT="${KEVH_SMOKE_HEALTH_TIMEOUT:-120}"
 PY="$(_kevh_python)"
-
 KEV_PID=""
 STRICT_SB="${SCRATCH_DIR}/smoke-strict-offline.sb"
 LOOPBACK_SB="${SCRATCH_DIR}/smoke-loopback-offline.sb"
 PAYLOAD_FILE="${SCRATCH_DIR}/smoke-payload.json"
+SANDBOX_STRICT_OK=0
+SANDBOX_LOOPBACK_OK=0
+OFFLINE_PROOF_MODE=""
 
 stop_kev() {
   if [ -n "${KEV_PID}" ]; then
@@ -59,104 +53,161 @@ stop_kev() {
 cleanup() {
   stop_kev
 }
-trap cleanup EXIT INT TERM
 
-cat > "${STRICT_SB}" <<'SB'
-(version 1)
-(allow default)
-(deny network*)
-SB
-
-cat > "${LOOPBACK_SB}" <<'SB'
-(version 1)
-(allow default)
-(deny network*)
-(allow network-bind (local ip "localhost:*"))
-(allow network-inbound (local ip "localhost:*"))
-(allow network-outbound (remote ip "localhost:*"))
-SB
-
-cat > "${PAYLOAD_FILE}" <<'JSON'
-{
-  "state": {
-    "node_context": "PR modifies m09/index.html tooltip text only; no backend write fence, no permission map, no payment formula changed.",
-    "summary_zh": "本次變更僅調整前端提示文字，未涉及請款寫入鎖、權限表或金額計算邏輯。",
-    "changed_files": ["m09/index.html"]
-  },
-  "questions": {
-    "q_choice": {
-      "type": "choice",
-      "instructions": "Classify the engineering complexity of this change.",
-      "criteria": {
-        "simple": "Single-file cosmetic or wording adjustment",
-        "medium": "Multi-file functional change within one module",
-        "complex": "Cross-module architectural or high-risk logic change"
-      }
-    },
-    "q_score": {
-      "type": "score",
-      "instructions": "Rate how relevant this snippet is to backend write-lock concurrency rules.",
-      "criteria": [
-        "irrelevant: unrelated UI wording",
-        "weak: mentions module indirectly",
-        "relevant: discusses write lock behavior",
-        "highly_relevant: defines write fence contract"
-      ]
-    },
-    "q_noul": {
-      "type": "noul",
-      "instructions": "Does this change modify backend write-lock or payment logic?"
-    }
-  }
+_collect_descendant_pids() {
+  local queue="$1"
+  local seen="$1"
+  local next=""
+  local p children c
+  while [ -n "${queue}" ]; do
+    next=""
+    for p in ${queue}; do
+      children="$(pgrep -P "${p}" 2>/dev/null || true)"
+      for c in ${children}; do
+        case ",${seen}," in
+          *,"${c}",*) ;;
+          *)
+            seen="${seen},${c}"
+            next="${next} ${c}"
+            ;;
+        esac
+      done
+    done
+    queue="${next# }"
+  done
+  printf '%s\n' "${seen}"
 }
-JSON
 
-# Probe sandbox-exec feasibility on this host/environment.
-SANDBOX_STRICT_OK=0
-SANDBOX_LOOPBACK_OK=0
-if command -v sandbox-exec >/dev/null 2>&1; then
-  if sandbox-exec -f "${STRICT_SB}" /usr/bin/true >/dev/null 2>&1; then
-    SANDBOX_STRICT_OK=1
-  fi
-  if sandbox-exec -f "${LOOPBACK_SB}" /usr/bin/true >/dev/null 2>&1; then
-    SANDBOX_LOOPBACK_OK=1
-  fi
-fi
+_parse_lsof_loopback() {
+  local lsof_stdout_file="$1"
+  "${PY}" - "${lsof_stdout_file}" <<'PY'
+import sys
 
-if [ "${SANDBOX_STRICT_OK}" -eq 1 ] && [ "${SANDBOX_LOOPBACK_OK}" -eq 1 ]; then
-  OFFLINE_PROOF_MODE="sandbox_exec_and_lsof_audit"
-else
-  OFFLINE_PROOF_MODE="env_offline_plus_lsof_audit"
-fi
-kevh_log_info "Offline proof mode: ${OFFLINE_PROOF_MODE} (sandbox_strict=${SANDBOX_STRICT_OK}, sandbox_loopback=${SANDBOX_LOOPBACK_OK})"
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as fh:
+    lines = [ln.strip() for ln in fh if ln.strip()]
+
+if not lines:
+    sys.exit(0)
+
+if lines[0].startswith("COMMAND"):
+    lines = lines[1:]
+
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+def is_loopback_hostport(hp: str) -> bool:
+    if not hp:
+        return False
+    if hp.startswith("["):
+        idx = hp.find("]:")
+        if idx == -1:
+            return False
+        host = hp[1:idx]
+        port = hp[idx + 2 :]
+    else:
+        if ":" not in hp:
+            return False
+        host, port = hp.rsplit(":", 1)
+    if host not in LOOPBACK_HOSTS:
+        return False
+    if not port or (port != "*" and not port.isdigit()):
+        return False
+    return True
+
+def is_loopback_endpoint(ep: str) -> bool:
+    if "->" in ep:
+        parts = ep.split("->")
+        if len(parts) != 2:
+            return False
+        return is_loopback_hostport(parts[0]) and is_loopback_hostport(parts[1])
+    return is_loopback_hostport(ep)
+
+bad_lines = []
+for ln in lines:
+    tokens = ln.split()
+    if len(tokens) < 1:
+        continue
+    if tokens[-1].startswith("(") and tokens[-1].endswith(")"):
+        if len(tokens) < 2:
+            bad_lines.append(ln)
+            continue
+        endpoint = tokens[-2]
+    else:
+        endpoint = tokens[-1]
+    if not is_loopback_endpoint(endpoint):
+        bad_lines.append(ln)
+
+if bad_lines:
+    for bad in bad_lines:
+        print(bad, file=sys.stderr)
+    sys.exit(1)
+PY
+}
 
 audit_loopback_only() {
-  local root_pid="$1"
-  local label="$2"
+  local root_pid="${1:-}"
+  local label="${2:-audit}"
+  local quiet="${3:-0}"
+
   if ! command -v lsof >/dev/null 2>&1; then
-    kevh_log_info "[${label}] lsof unavailable; skipping socket audit."
-    return 0
-  fi
-  local pids="${root_pid}"
-  local child_pids
-  child_pids="$(pgrep -P "${root_pid}" 2>/dev/null || true)"
-  if [ -n "${child_pids}" ]; then
-    pids="${pids},$(printf '%s' "${child_pids}" | tr '\n' ',' | sed 's/,$//')"
-  fi
-  local sockets
-  sockets="$(lsof -nP -a -p "${pids}" -i 2>/dev/null | tail -n +2 || true)"
-  if [ -z "${sockets}" ]; then
-    kevh_log_info "[${label}] Network audit: 0 open IP sockets."
-    return 0
-  fi
-  local non_loopback
-  non_loopback="$(printf '%s\n' "${sockets}" | grep -Ev '127\.0\.0\.1|\[::1\]|localhost' || true)"
-  if [ -n "${non_loopback}" ]; then
-    kevh_log_error "[${label}] Detected non-loopback network socket:"
-    printf '%s\n' "${non_loopback}" >&2
+    kevh_log_error "[${label}] lsof unavailable; cannot audit network sockets (fail-closed)."
     return 1
   fi
-  kevh_log_info "[${label}] Network audit passed: all sockets strictly loopback (127.0.0.1/::1)."
+  if [ -z "${root_pid}" ] || ! kill -0 "${root_pid}" 2>/dev/null; then
+    kevh_log_error "[${label}] Target process (pid=${root_pid:-unset}) is not running; cannot audit sockets (fail-closed)."
+    return 1
+  fi
+
+  local pids
+  pids="$(_collect_descendant_pids "${root_pid}")"
+
+  local tmp_base="${TMPDIR:-/tmp}"
+  if [ -d "${SCRATCH_DIR}" ]; then
+    tmp_base="${SCRATCH_DIR}"
+  fi
+  local stdout_file stderr_file lsof_rc=0
+  stdout_file="$(mktemp "${tmp_base}/kevh_lsof_out.XXXXXX")"
+  stderr_file="$(mktemp "${tmp_base}/kevh_lsof_err.XXXXXX")"
+
+  lsof -w -nP -a -p "${pids}" -i >"${stdout_file}" 2>"${stderr_file}" || lsof_rc=$?
+
+  if [ -s "${stderr_file}" ]; then
+    kevh_log_error "[${label}] lsof emitted stderr (fail-closed):"
+    cat "${stderr_file}" >&2
+    rm -f "${stdout_file}" "${stderr_file}"
+    return 1
+  fi
+  if [ "${lsof_rc}" -ne 0 ] && [ "${lsof_rc}" -ne 1 ]; then
+    kevh_log_error "[${label}] lsof failed with exit code ${lsof_rc} (fail-closed)."
+    rm -f "${stdout_file}" "${stderr_file}"
+    return 1
+  fi
+  if [ "${lsof_rc}" -eq 1 ] && [ ! -s "${stdout_file}" ]; then
+    rm -f "${stdout_file}" "${stderr_file}"
+    if ! kill -0 "${root_pid}" 2>/dev/null; then
+      kevh_log_error "[${label}] Target process (pid=${root_pid}) exited before/during socket audit (fail-closed)."
+      return 1
+    fi
+    if [ "${quiet}" -eq 0 ]; then
+      kevh_log_info "[${label}] Network audit: 0 open IP sockets."
+    fi
+    return 0
+  fi
+
+  if ! _parse_lsof_loopback "${stdout_file}"; then
+    kevh_log_error "[${label}] Detected non-loopback or unparseable network socket (fail-closed)."
+    rm -f "${stdout_file}" "${stderr_file}"
+    return 1
+  fi
+  rm -f "${stdout_file}" "${stderr_file}"
+
+  if ! kill -0 "${root_pid}" 2>/dev/null; then
+    kevh_log_error "[${label}] Target process (pid=${root_pid}) exited during socket audit (fail-closed)."
+    return 1
+  fi
+  if [ "${quiet}" -eq 0 ]; then
+    kevh_log_info "[${label}] Network audit passed: all sockets strictly loopback (127.0.0.1/::1/localhost)."
+  fi
 }
 
 validate_smoke_response() {
@@ -263,17 +314,132 @@ run_laya_smoke() {
   local runner="${REPO_ROOT}/src/kevh/clients/laya_runner.mjs"
 
   kevh_log_info "=== Smoke testing ${label} (offline ONNX) ==="
-  if [ "${SANDBOX_STRICT_OK}" -eq 1 ]; then
+  if [ "${SANDBOX_STRICT_OK:-0}" -eq 1 ]; then
     sandbox-exec -f "${STRICT_SB}" node "${runner}" --input "${PAYLOAD_FILE}" >"${out_file}"
   else
-    node "${runner}" --input "${PAYLOAD_FILE}" >"${out_file}"
+    if ! command -v lsof >/dev/null 2>&1; then
+      kevh_log_error "[${label}] sandbox-exec unavailable and lsof unavailable; cannot verify offline execution (fail-closed)."
+      return 1
+    fi
+    node "${runner}" --input "${PAYLOAD_FILE}" >"${out_file}" &
+    local laya_pid="$!"
+    local audit_count=0
+    local laya_rc=0
+    while kill -0 "${laya_pid}" 2>/dev/null; do
+      if audit_loopback_only "${laya_pid}" "${label}" 1; then
+        audit_count=$((audit_count + 1))
+      else
+        if kill -0 "${laya_pid}" 2>/dev/null; then
+          kevh_log_error "[${label}] Live network audit failed during Laya fallback execution (fail-closed)."
+          kill -TERM "${laya_pid}" 2>/dev/null || true
+          wait "${laya_pid}" 2>/dev/null || true
+          return 1
+        fi
+        break
+      fi
+      sleep 0.05
+    done
+    wait "${laya_pid}" || laya_rc=$?
+    if [ "${laya_rc}" -ne 0 ]; then
+      return "${laya_rc}"
+    fi
+    if [ "${audit_count}" -lt 1 ]; then
+      kevh_log_error "[${label}] No live network audit completed while Laya was running without sandbox-exec (fail-closed)."
+      return 1
+    fi
+    kevh_log_info "[${label}] Fallback live network audit passed (${audit_count} checks)."
   fi
 
   validate_smoke_response "${label}" "laya_onnx_batch" "${out_file}"
 }
 
-run_kev_smoke "0.8b" "${PORT_08B}"
-run_kev_smoke "4b" "${PORT_4B}"
-run_laya_smoke
+smoke_test_main() {
+  mkdir -p "${SCRATCH_DIR}"
 
-kevh_log_info "ALL 3 MODELS PASSED OFFLINE SMOKE TEST (mode=${OFFLINE_PROOF_MODE})."
+  export HF_HUB_OFFLINE=1
+  export TRANSFORMERS_OFFLINE=1
+  if [ -n "${KEVH_HF_HOME:-}" ]; then
+    export HF_HOME="${KEVH_HF_HOME}"
+  fi
+
+  trap cleanup EXIT INT TERM
+
+  cat > "${STRICT_SB}" <<'SB'
+(version 1)
+(allow default)
+(deny network*)
+SB
+
+  cat > "${LOOPBACK_SB}" <<'SB'
+(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+SB
+
+  cat > "${PAYLOAD_FILE}" <<'JSON'
+{
+  "state": {
+    "node_context": "PR modifies m09/index.html tooltip text only; no backend write fence, no permission map, no payment formula changed.",
+    "summary_zh": "本次變更僅調整前端提示文字，未涉及請款寫入鎖、權限表或金額計算邏輯。",
+    "changed_files": ["m09/index.html"]
+  },
+  "questions": {
+    "q_choice": {
+      "type": "choice",
+      "instructions": "Classify the engineering complexity of this change.",
+      "criteria": {
+        "simple": "Single-file cosmetic or wording adjustment",
+        "medium": "Multi-file functional change within one module",
+        "complex": "Cross-module architectural or high-risk logic change"
+      }
+    },
+    "q_score": {
+      "type": "score",
+      "instructions": "Rate how relevant this snippet is to backend write-lock concurrency rules.",
+      "criteria": [
+        "irrelevant: unrelated UI wording",
+        "weak: mentions module indirectly",
+        "relevant: discusses write lock behavior",
+        "highly_relevant: defines write fence contract"
+      ]
+    },
+    "q_noul": {
+      "type": "noul",
+      "instructions": "Does this change modify backend write-lock or payment logic?"
+    }
+  }
+}
+JSON
+
+  # Probe sandbox-exec feasibility on this host/environment.
+  SANDBOX_STRICT_OK=0
+  SANDBOX_LOOPBACK_OK=0
+  if command -v sandbox-exec >/dev/null 2>&1; then
+    if sandbox-exec -f "${STRICT_SB}" /usr/bin/true >/dev/null 2>&1; then
+      SANDBOX_STRICT_OK=1
+    fi
+    if sandbox-exec -f "${LOOPBACK_SB}" /usr/bin/true >/dev/null 2>&1; then
+      SANDBOX_LOOPBACK_OK=1
+    fi
+  fi
+
+  if [ "${SANDBOX_STRICT_OK}" -eq 1 ] && [ "${SANDBOX_LOOPBACK_OK}" -eq 1 ]; then
+    OFFLINE_PROOF_MODE="sandbox_exec_and_lsof_audit"
+  else
+    OFFLINE_PROOF_MODE="env_offline_plus_lsof_audit"
+  fi
+  kevh_log_info "Offline proof mode: ${OFFLINE_PROOF_MODE} (sandbox_strict=${SANDBOX_STRICT_OK}, sandbox_loopback=${SANDBOX_LOOPBACK_OK})"
+
+  run_kev_smoke "0.8b" "${PORT_08B}"
+  run_kev_smoke "4b" "${PORT_4B}"
+  run_laya_smoke
+
+  kevh_log_info "ALL 3 MODELS PASSED OFFLINE SMOKE TEST (mode=${OFFLINE_PROOF_MODE})."
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  smoke_test_main "$@"
+fi

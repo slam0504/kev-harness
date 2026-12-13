@@ -430,3 +430,143 @@ def test_health_check_script_usage_and_timeout(repo_root: Path) -> None:
     )
     assert timeout_proc.returncode == 1
     assert "timed out" in timeout_proc.stderr
+
+
+def _run_smoke_fn(
+    repo_root: Path,
+    bash_body: str,
+    path_prefix: str | None = None,
+    base_path: str = "/usr/bin:/bin",
+) -> subprocess.CompletedProcess[str]:
+    smoke_script = repo_root / "scripts" / "smoke_test.sh"
+    env = dict(os.environ)
+    env["PATH"] = f"{path_prefix}:{base_path}" if path_prefix else base_path
+    cmd = f"source '{smoke_script}'\n{bash_body}"
+    return subprocess.run(["bash", "-c", cmd], env=env, text=True, capture_output=True, check=False)
+
+
+def _write_fake_lsof(bin_dir: Path, body: str) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    lsof_path = bin_dir / "lsof"
+    lsof_path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+    lsof_path.chmod(0o755)
+    return lsof_path
+
+
+def test_smoke_audit_loopback_only_fails_closed_on_lsof_errors(repo_root: Path, tmp_path: Path) -> None:
+    # 1. Missing lsof binary on PATH -> fail-closed (exit != 0)
+    missing_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-missing-lsof"')
+    assert missing_res.returncode != 0
+    assert "lsof unavailable" in missing_res.stderr
+
+    # 2. lsof emits stderr even with exit 0 -> fail-closed
+    err_bin = tmp_path / "err_bin"
+    _write_fake_lsof(err_bin, 'echo "lsof: permission denied" >&2\nexit 0')
+    stderr_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-stderr"', path_prefix=str(err_bin))
+    assert stderr_res.returncode != 0
+    assert "lsof emitted stderr" in stderr_res.stderr
+
+    # 3. lsof exits 2 -> fail-closed
+    rc2_bin = tmp_path / "rc2_bin"
+    _write_fake_lsof(rc2_bin, "exit 2")
+    rc2_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-rc2"', path_prefix=str(rc2_bin))
+    assert rc2_res.returncode != 0
+    assert "exit code 2" in rc2_res.stderr
+
+    # 4. Non-existent PID -> fail-closed
+    ok_bin = tmp_path / "ok_bin"
+    _write_fake_lsof(ok_bin, "exit 1")
+    dead_res = _run_smoke_fn(repo_root, 'audit_loopback_only "999999999" "test-dead-pid"', path_prefix=str(ok_bin))
+    assert dead_res.returncode != 0
+    assert "not running" in dead_res.stderr
+
+
+def test_smoke_audit_loopback_only_rejects_non_loopback_remote_and_wildcard(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    # Local is 127.0.0.1, remote is external 93.184.216.34:443 -> must fail-closed
+    ext_bin = tmp_path / "ext_bin"
+    _write_fake_lsof(
+        ext_bin,
+        """cat <<'OUT'
+COMMAND   PID  USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+Python  12345 user    4u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:54321->93.184.216.34:443 (ESTABLISHED)
+OUT
+exit 0""",
+    )
+    ext_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-ext-remote"', path_prefix=str(ext_bin))
+    assert ext_res.returncode != 0
+    assert "non-loopback" in ext_res.stderr
+
+    # Wildcard listen *:* -> must fail-closed
+    wild_bin = tmp_path / "wild_bin"
+    _write_fake_lsof(
+        wild_bin,
+        """cat <<'OUT'
+COMMAND   PID  USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+node    12345 user    4u  IPv4 0x1234567890abcdef      0t0  UDP *:*
+OUT
+exit 0""",
+    )
+    wild_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-wildcard"', path_prefix=str(wild_bin))
+    assert wild_res.returncode != 0
+    assert "non-loopback" in wild_res.stderr
+
+
+def test_smoke_audit_loopback_only_allows_strictly_loopback_and_zero_sockets(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    # Valid loopback LISTEN + ESTABLISHED (both IPv4 and IPv6) -> exit 0
+    loop_bin = tmp_path / "loop_bin"
+    _write_fake_lsof(
+        loop_bin,
+        """cat <<'OUT'
+COMMAND   PID  USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+Python  12345 user    3u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:18008 (LISTEN)
+Python  12345 user    4u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:54321->127.0.0.1:18008 (ESTABLISHED)
+Python  12345 user    5u  IPv6 0x1234567890abcdef      0t0  TCP [::1]:18008 (LISTEN)
+Python  12345 user    6u  IPv6 0x1234567890abcdef      0t0  TCP [::1]:54321->[::1]:18008 (ESTABLISHED)
+OUT
+exit 0""",
+    )
+    loop_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-loopback"', path_prefix=str(loop_bin))
+    assert loop_res.returncode == 0, loop_res.stderr
+    assert "strictly loopback" in loop_res.stderr
+
+    # Alive process with 0 open IP sockets (lsof exits 1, stdout & stderr empty) -> exit 0
+    zero_bin = tmp_path / "zero_bin"
+    _write_fake_lsof(zero_bin, "exit 1")
+    zero_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-zero"', path_prefix=str(zero_bin))
+    assert zero_res.returncode == 0, zero_res.stderr
+    assert "0 open IP sockets" in zero_res.stderr
+
+
+def test_laya_fallback_without_sandbox_and_without_lsof_fails_closed(repo_root: Path) -> None:
+    res = _run_smoke_fn(repo_root, "SANDBOX_STRICT_OK=0\nrun_laya_smoke")
+    assert res.returncode != 0
+    assert "fail-closed" in res.stderr
+
+
+def test_kev_checkpoint_revisions_pinned_and_shared(repo_root: Path) -> None:
+    serve_script = repo_root / "scripts" / "serve_kev.sh"
+    install_script = repo_root / "scripts" / "install_kev.sh"
+    res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source '{serve_script}'\necho \"$KEV_08B_RUN\"\necho \"$KEV_4B_RUN\"\nkevh_kev_run_for_size 0.8b\nkevh_kev_run_for_size 4b",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.strip().splitlines()
+    assert len(lines) == 4
+    assert lines[0] == lines[2] and lines[0].startswith("jaredpalmer/kev-0.8b@")
+    assert lines[1] == lines[3] and lines[1].startswith("jaredpalmer/kev-4b@")
+    rev_08b = lines[0].split("@", 1)[1]
+    rev_4b = lines[1].split("@", 1)[1]
+    assert len(rev_08b) == 40 and all(c in "0123456789abcdef" for c in rev_08b)
+    assert len(rev_4b) == 40 and all(c in "0123456789abcdef" for c in rev_4b)
+    assert 'source "${SCRIPT_DIR}/serve_kev.sh"' in install_script.read_text(encoding="utf-8")
