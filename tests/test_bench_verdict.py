@@ -46,6 +46,49 @@ _VERIFY_MOD = _load_verify_module()
 verify_report_dict = _VERIFY_MOD.verify_report_dict
 
 
+def _build_synthetic_ece_bins(total_count: int, target_ece: float, n_bins: int = 10) -> list[dict]:
+    """Build 10-bin ECE breakdown whose counts, gaps, and weighted ECE match target_ece exactly."""
+    ece_val = round(float(target_ece), 6)
+    if ece_val <= 0.85:
+        acc = 0.85
+        avg_conf = round(acc - ece_val, 6)
+    else:
+        avg_conf = 0.0
+        acc = ece_val
+    gap = round(abs(avg_conf - acc), 6)
+    target_bin = min(n_bins - 1, max(0, int(avg_conf * n_bins)))
+
+    bins_out: list[dict] = []
+    for i in range(n_bins):
+        lower = round(i / n_bins, 6)
+        upper = round((i + 1) / n_bins, 6)
+        if i == target_bin:
+            bins_out.append(
+                {
+                    "index": i,
+                    "lower": lower,
+                    "upper": upper,
+                    "count": total_count,
+                    "avg_confidence": avg_conf,
+                    "accuracy": acc,
+                    "gap": gap,
+                }
+            )
+        else:
+            bins_out.append(
+                {
+                    "index": i,
+                    "lower": lower,
+                    "upper": upper,
+                    "count": 0,
+                    "avg_confidence": None,
+                    "accuracy": None,
+                    "gap": 0.0,
+                }
+            )
+    return bins_out
+
+
 def _build_synthetic_report(
     *,
     ece_cal: float = 0.04,
@@ -55,14 +98,20 @@ def _build_synthetic_report(
     model_verdict: str = "NO-GO",
     top_verdict: str = "NO-GO",
     thresholds_override: dict | None = None,
+    golden_count: int = 497,
+    high_risk_positive_count: int = 200,
 ) -> dict:
     thresholds = copy.deepcopy(registry.load_thresholds())
     if thresholds_override:
         thresholds.update(thresholds_override)
     l1_nodes = registry.l1_nodes()
-    # Distribute 497 golden samples across the 11 L1 nodes
-    counts = [45] * len(l1_nodes)
-    counts[0] += 497 - sum(counts)
+    # Distribute golden_count samples across the 11 L1 nodes
+    base_node_cnt = golden_count // len(l1_nodes)
+    counts = [base_node_cnt] * len(l1_nodes)
+    counts[0] += golden_count - sum(counts)
+
+    hrp_cnt = min(golden_count, max(0, int(high_risk_positive_count)))
+    ece_raw_val = 0.09
 
     models = []
     for mname in REQUIRED_MODELS:
@@ -74,26 +123,29 @@ def _build_synthetic_report(
             (0.825, min(1.0, round(abstain_rate + 0.02, 6))),
             (0.85, min(1.0, round(abstain_rate + 0.04, 6))),
         ):
-            abstained_cnt = max(0, min(497, int(round(497 * target_rate))))
-            covered_cnt = 497 - abstained_cnt
-            exact_rate = round(abstained_cnt / 497, 6)
-            exact_cov = round(covered_cnt / 497, 6)
+            abstained_cnt = max(0, min(golden_count, int(round(golden_count * target_rate))))
+            covered_cnt = golden_count - abstained_cnt
+            exact_rate = round(abstained_cnt / golden_count, 6)
+            exact_cov = round(covered_cnt / golden_count, 6)
+            fn_cnt = max(0, min(hrp_cnt, covered_cnt, int(round(hrp_cnt * fn_rate))))
+            exact_fn_rate = round(fn_cnt / hrp_cnt, 6) if hrp_cnt > 0 else 0.0
             curve.append(
                 {
                     "threshold": tau,
                     "confidence_field": "answer_confidence",
-                    "total_count": 497,
+                    "total_count": golden_count,
                     "covered_count": covered_cnt,
                     "abstained_count": abstained_cnt,
                     "abstain_rate": exact_rate,
                     "coverage": exact_cov,
                     "covered_accuracy": 0.90 if covered_cnt > 0 else None,
-                    "high_risk_positive_count": 200,
-                    "fn_count": int(round(200 * fn_rate)),
-                    "false_negative_rate": fn_rate,
+                    "high_risk_positive_count": hrp_cnt,
+                    "fn_count": fn_cnt,
+                    "false_negative_rate": exact_fn_rate,
                 }
             )
         op_abstain_rate = curve[2]["abstain_rate"]
+        op_fn_rate = curve[2]["false_negative_rate"]
 
         per_node = {}
         for node, cnt in zip(l1_nodes, counts):
@@ -108,7 +160,7 @@ def _build_synthetic_report(
                 "ece_calibrated": ece_cal,
                 "abstain_rate_at_node_threshold": op_abstain_rate,
                 "covered_accuracy_at_node_threshold": 0.90,
-                "false_negative_rate_at_node_threshold": fn_rate,
+                "false_negative_rate_at_node_threshold": op_fn_rate,
                 "latency_p50_ms": 20.0,
                 "latency_p95_ms": 40.0,
             }
@@ -128,13 +180,15 @@ def _build_synthetic_report(
                 "model": mname,
                 "backend": "synthetic",
                 "isolation_mode": "one_question_per_request",
-                "sample_count": 497,
+                "sample_count": golden_count,
                 "val_sample_count": 135,
                 "confidence_field": "answer_confidence",
                 "accuracy_raw": 0.85,
                 "accuracy_calibrated": 0.85,
-                "ece_raw": 0.09,
+                "ece_raw": ece_raw_val,
+                "ece_raw_bins": _build_synthetic_ece_bins(golden_count, ece_raw_val),
                 "ece_calibrated": ece_cal,
+                "ece_calibrated_bins": _build_synthetic_ece_bins(golden_count, ece_cal),
                 "temperature": 1.4,
                 "temperature_fit": {"fitted_split": "val", "sample_count": 135},
                 "latency_ms": {"p50": 25.0, "p95": 55.0, "mean": 30.0, "min": 10.0, "max": 80.0},
@@ -142,7 +196,7 @@ def _build_synthetic_report(
                 "operating_threshold": 0.80,
                 "abstain_curve": curve,
                 "abstain_rate": op_abstain_rate,
-                "false_negative_rate": fn_rate,
+                "false_negative_rate": op_fn_rate,
                 "l2_baseline_fn_rate": l2_baseline_fn_rate,
                 "verdict": model_verdict,
                 "verdict_reason": "INCOMPLETE_L2_BASELINE",
@@ -191,7 +245,7 @@ def _build_synthetic_report(
             "val_path": "data/lora/val.jsonl",
             "golden_path": "data/golden/all.jsonl",
             "val_count": 135,
-            "golden_count": 497,
+            "golden_count": golden_count,
             "l1_node_count": 11,
             "l1_nodes": sorted(str(n["id"]) for n in l1_nodes),
         },
@@ -524,6 +578,7 @@ def test_b1_blocks_contradictory_all_abstain_curve_vs_summary(tmp_path: Path) ->
         pt["abstained_count"] = 497
         pt["covered_count"] = 0
         pt["covered_accuracy"] = None
+        pt["fn_count"] = 0
         pt["false_negative_rate"] = 0.0
     errs = _verify_in_memory(report)
     assert errs
@@ -720,7 +775,6 @@ def test_b3_blocks_abstain_count_exceeding_hard_gate_with_declared_035_go(tmp_pa
     # the 1e-6 precision check, exact abstained_count / N = 700001 / 2000001 > 0.35 MUST reject GO.
     big_n = 2_000_001
     big_abs = 700_001  # 700001 / 2000001 = 0.350000325... -> rounds to 0.350000 at 6 decimals
-    big_cov = big_n - big_abs
     big_report = _build_synthetic_report(
         ece_cal=0.04,
         abstain_rate=0.20,
@@ -728,14 +782,9 @@ def test_b3_blocks_abstain_count_exceeding_hard_gate_with_declared_035_go(tmp_pa
         l2_baseline_fn_rate=0.05,
         model_verdict="GO",
         top_verdict="GO",
+        golden_count=big_n,
     )
-    big_report["dataset"]["golden_count"] = big_n
     for m in big_report["models"]:
-        m["sample_count"] = big_n
-        node_ids = list(m["per_node"].keys())
-        base_cnt = big_n // len(node_ids)
-        for idx_n, nid in enumerate(node_ids):
-            m["per_node"][nid]["count"] = base_cnt + (big_n - base_cnt * len(node_ids) if idx_n == 0 else 0)
         for pt_idx, delta in enumerate((-20000, -10000, 0, 10000, 20000)):
             pt = m["abstain_curve"][pt_idx]
             a_cnt = big_abs + delta
@@ -772,3 +821,183 @@ def test_b3_blocks_abstain_count_exceeding_hard_gate_with_declared_035_go(tmp_pa
     assert _verify_in_memory(valid_go) == []
     proc_valid = _run_verify(tmp_path, valid_go)
     assert proc_valid.returncode == 0, proc_valid.stderr
+
+
+def test_b4_blocks_fn_count_exceeding_l2_baseline_with_declared_go(tmp_path: Path) -> None:
+    thresholds = registry.load_thresholds()
+    l1_node_ids = [str(n["id"]) for n in registry.l1_nodes()]
+
+    # 1. Exact B4 reproduction: fn_count=11, high_risk_positive_count=200 (0.055 > 0.05),
+    # while declared false_negative_rate=0.03 and verdict=GO -> MUST be rejected.
+    report_11 = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    assert _verify_in_memory(report_11) == []
+    for m in report_11["models"]:
+        for pt in m["abstain_curve"]:
+            pt["fn_count"] = 11
+            pt["high_risk_positive_count"] = 200
+            # Keep declared false_negative_rate=0.03 to simulate tampered rate
+
+    errs_11 = _verify_in_memory(report_11)
+    assert errs_11, "Expected 11/200=0.055 > 0.05 with declared 0.03 + GO to fail"
+    assert any("fn_count/high_risk_positive_count" in e and "disagrees" in e for e in errs_11)
+    assert any("FN_RATE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_11)
+    assert any("Top-level verdict mismatch" in e and "FN_RATE_EXCEEDED" in e for e in errs_11)
+    proc_11 = _run_verify(tmp_path, report_11)
+    assert proc_11.returncode == 1
+
+    # 2a. Rounding-exceeded boundary: 51 / 1000 = 0.051 > 0.05 with declared 0.05 + GO -> MUST fail.
+    rep_51 = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.05,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+        golden_count=1000,
+        high_risk_positive_count=1000,
+    )
+    for m in rep_51["models"]:
+        for pt in m["abstain_curve"]:
+            pt["fn_count"] = 51
+            pt["false_negative_rate"] = 0.05
+        m["false_negative_rate"] = 0.05
+    errs_51 = verify_report_dict(
+        rep_51,
+        expected_thresholds=thresholds,
+        expected_golden_count=1000,
+        expected_l1_nodes=l1_node_ids,
+    )
+    assert errs_51
+    assert any("fn_count/high_risk_positive_count" in e and "disagrees" in e for e in errs_51)
+    assert any("FN_RATE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_51)
+    assert any("Top-level verdict mismatch" in e and "FN_RATE_EXCEEDED" in e for e in errs_51)
+
+    # 2b. Rounding-exceeded boundary: 101 / 2000 = 0.0505 > 0.05 with declared 0.05 + GO -> MUST fail.
+    rep_101 = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.05,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+        golden_count=2000,
+        high_risk_positive_count=2000,
+    )
+    for m in rep_101["models"]:
+        for pt in m["abstain_curve"]:
+            pt["fn_count"] = 101
+            pt["false_negative_rate"] = 0.05
+        m["false_negative_rate"] = 0.05
+    errs_101 = verify_report_dict(
+        rep_101,
+        expected_thresholds=thresholds,
+        expected_golden_count=2000,
+        expected_l1_nodes=l1_node_ids,
+    )
+    assert errs_101
+    assert any("fn_count/high_risk_positive_count" in e and "disagrees" in e for e in errs_101)
+    assert any("FN_RATE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_101)
+    assert any("Top-level verdict mismatch" in e and "FN_RATE_EXCEEDED" in e for e in errs_101)
+
+    # 2c. Sub-1e-6 rounding boundary: 100001 / 2000001 = 0.050000475... -> rounds to 0.050000 at 6 decimals.
+    # Even though declared false_negative_rate=0.05 passes the 1e-6 check, exact count ratio > 0.05 MUST reject GO.
+    big_hrp = 2_000_001
+    big_fn = 100_001
+    assert round(big_fn / big_hrp, 6) == 0.05
+    rep_sub = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.05,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+        golden_count=big_hrp,
+        high_risk_positive_count=big_hrp,
+    )
+    for m in rep_sub["models"]:
+        for pt in m["abstain_curve"]:
+            pt["fn_count"] = big_fn
+            pt["false_negative_rate"] = 0.05
+        m["false_negative_rate"] = 0.05
+    errs_sub = verify_report_dict(
+        rep_sub,
+        expected_thresholds=thresholds,
+        expected_golden_count=big_hrp,
+        expected_l1_nodes=l1_node_ids,
+    )
+    assert errs_sub, "Expected exact FN count ratio > 0.05 to reject GO even when 6-decimal rounded rate is 0.05"
+    assert any("FN_RATE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_sub)
+    assert any("Top-level verdict mismatch" in e and "FN_RATE_EXCEEDED" in e for e in errs_sub)
+    assert not any("disagrees" in e for e in errs_sub)
+
+    # 3. Valid boundary: fn_count=10, high_risk_positive_count=200 (0.05 <= 0.05) + GO -> MUST pass.
+    valid_fn_go = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.05,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    assert valid_fn_go["models"][0]["abstain_curve"][2]["fn_count"] == 10
+    assert valid_fn_go["models"][0]["abstain_curve"][2]["high_risk_positive_count"] == 200
+    assert valid_fn_go["models"][0]["false_negative_rate"] == 0.05
+    assert _verify_in_memory(valid_fn_go) == []
+    proc_valid_fn = _run_verify(tmp_path, valid_fn_go)
+    assert proc_valid_fn.returncode == 0, proc_valid_fn.stderr
+
+    # 4. Zero high_risk_positive_count boundary & invalid/missing FN counts
+    zero_hrp_ok = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.0,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+        high_risk_positive_count=0,
+    )
+    assert _verify_in_memory(zero_hrp_ok) == []
+
+    zero_hrp_bad_rate = copy.deepcopy(zero_hrp_ok)
+    zero_hrp_bad_rate["models"][0]["abstain_curve"][2]["false_negative_rate"] = 0.01
+    zero_hrp_bad_rate["models"][0]["false_negative_rate"] = 0.01
+    errs_zero_rate = _verify_in_memory(zero_hrp_bad_rate)
+    assert errs_zero_rate and any("high_risk_positive_count == 0" in e for e in errs_zero_rate)
+
+    missing_fn_cnt = copy.deepcopy(valid_fn_go)
+    del missing_fn_cnt["models"][0]["abstain_curve"][2]["fn_count"]
+    errs_missing_fn = _verify_in_memory(missing_fn_cnt)
+    assert errs_missing_fn and any("fn_count" in e for e in errs_missing_fn)
+
+    # 5. ECE bins count / gap / weighted-ECE anti-tampering checks
+    tampered_bin_cnt = copy.deepcopy(valid_fn_go)
+    for b in tampered_bin_cnt["models"][0]["ece_calibrated_bins"]:
+        if b["count"] > 0:
+            b["count"] -= 1
+            break
+    errs_bin_cnt = _verify_in_memory(tampered_bin_cnt)
+    assert errs_bin_cnt and any("ece_calibrated_bins" in e and "count sum" in e for e in errs_bin_cnt)
+    assert _run_verify(tmp_path, tampered_bin_cnt).returncode == 1
+
+    tampered_bin_gap = copy.deepcopy(valid_fn_go)
+    for b in tampered_bin_gap["models"][0]["ece_calibrated_bins"]:
+        if b["count"] > 0:
+            b["gap"] = 0.09
+            break
+    errs_bin_gap = _verify_in_memory(tampered_bin_gap)
+    assert errs_bin_gap and any("ece_calibrated_bins" in e and "gap" in e for e in errs_bin_gap)
+    assert _run_verify(tmp_path, tampered_bin_gap).returncode == 1
+
+    tampered_declared_ece = copy.deepcopy(valid_fn_go)
+    # Keep bins internally consistent at ECE=0.08 while falsely claiming ece_calibrated=0.04
+    tampered_declared_ece["models"][0]["ece_calibrated_bins"] = _build_synthetic_ece_bins(497, 0.08)
+    errs_decl_ece = _verify_in_memory(tampered_declared_ece)
+    assert errs_decl_ece and any("ece_calibrated=0.04" in e and "disagrees" in e for e in errs_decl_ece)
+    assert _run_verify(tmp_path, tampered_declared_ece).returncode == 1
