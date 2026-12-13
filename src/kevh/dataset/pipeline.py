@@ -43,8 +43,50 @@ SOURCE_ROLE_DISCLOSURE: dict[str, str] = {
         "真實唯讀來源摘錄本身即為核心待判斷內容（decision_core），不含跨 split 重複之假設模板。"
     ),
     "paired_target_and_excerpt": (
-        "真實唯讀來源摘錄與各 split 互斥之查詢／BDD 目標情境配對，相關度分數由純確定性規則計算，零序號依賴。"
+        "真實唯讀來源摘錄與各 split 互斥之配對情境組合：AH-05／GAS-09 配對查詢與 BDD 目標情境"
+        "（相關度分數由純確定性規則計算）；AH-07 配對合成之 L0 查核／阻塞／升級分流情境"
+        "（SPLIT_TRIAGE_CONTEXTS，各 split 互斥）。所有 source_sha256 僅對應真實唯讀來源摘錄檔，"
+        "合成查核／查詢／BDD 目標敘述屬規則配對構造而非歷史事件記錄，且全程零序號依賴。"
     ),
+}
+
+PROVENANCE_DISCLOSURE: dict[str, Any] = {
+    "source_sha256_scope": (
+        "100% 樣本之 source_sha256 皆對應外部唯讀來源檔案的實算 SHA-256 雜湊值（涵蓋 source_excerpt），"
+        "不代表合成配對之查詢、BDD 目標或 AH-07 查核／升級敘述曾為實際發生之歷史事件記錄。"
+    ),
+    "paired_synthetic_contexts": {
+        "AH-05": {
+            "source_role": "paired_target_and_excerpt",
+            "synthetic_fields": ["rag_query", "query_module"],
+            "assumption": (
+                "以各 split 互斥之查詢庫（SPLIT_QUERY_BANKS）與真實規格摘錄配對，"
+                "相關度分數（0–3）由純確定性模組與詞彙規則計算。"
+            ),
+        },
+        "AH-07": {
+            "source_role": "paired_target_and_excerpt",
+            "synthetic_fields": [
+                "issue_summary",
+                "l0_search_audit",
+                "blocking_assessment",
+                "escalation_scope_note",
+            ],
+            "assumption": (
+                "以各 split 互斥之合成 L0 查核／阻塞／升級配對情境（SPLIT_TRIAGE_CONTEXTS）與真實唯讀摘錄配對，"
+                "藉以構造問 Uria 四條件全滿與缺任一條件之邊界例；source_sha256 對應真實摘錄檔，"
+                "合成查核與升級敘述屬規則配對構造而非歷史事件記錄。"
+            ),
+        },
+        "GAS-09": {
+            "source_role": "paired_target_and_excerpt",
+            "synthetic_fields": ["target_bdd_scenario", "target_module"],
+            "assumption": (
+                "以各 split 互斥之 BDD 目標情境庫（SPLIT_BDD_TARGETS）與真實 GAS 程式碼區塊配對，"
+                "相關度分數（0–3）由純確定性模組與符號規則計算。"
+            ),
+        },
+    },
 }
 
 
@@ -241,6 +283,7 @@ def build_validation_report(
         "schema_version": 2,
         "ok": overall_ok,
         "assumption_a3": ASSUMPTION_A3_DISCLOSURE,
+        "provenance_disclosure": dict(PROVENANCE_DISCLOSURE),
         "ruling_corpus_disclosure": dict(RULING_CORPUS_DISCLOSURE),
         "source_role_disclosure": dict(SOURCE_ROLE_DISCLOSURE),
         "source_role_distribution": dict(sorted(source_role_totals.items())),

@@ -32,7 +32,8 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
 先排除含有字面答案洩漏字樣（`Finding A/B/C`、`A/B/C 類`、`分類 A/B/C`、`review_impact: C` 等）之原始段落，
-再對 `text = section_heading + "\n" + source_excerpt` 執行純確定性判定（與序號或 split 無關）：
+再僅對待分類正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
+避免章節背景詞如「審查流程」誤把技術／文件摘要標成操作變動 Finding B）執行純確定性判定（與序號或 split 無關）：
 - `AH06_R1_DRAFT_CONFLICT_NO_C`: 命中 >= 1 個 draft 裁示／鎖定／衝突訊號（`m09-r`、`m08-r`、`draft`、
   `ruling`、`裁示`、`fence`、`請款鎖`、`鎖定`、`取代`、`supersedes`、`衝突`、`待核准`、`未核准`、
   `權威來源`、`不可刪`）→ 因 `approved = 0` 嚴禁輸出 `C`，一律標為 `label = "draft_conflict"`
@@ -56,6 +57,7 @@ from kevh.dataset.extractors._common import (
     make_scenario_group_id,
     make_unit_key,
     select_stratified_samples,
+    strip_metadata_headers,
 )
 from kevh.dataset.schema import SourceDoc, check_answer_leakage
 from kevh.dataset.sources import TextUnit
@@ -148,13 +150,11 @@ UX_CHANGE_SIGNALS: tuple[str, ...] = (
 
 
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
-    """Pure deterministic AH-06 classifier depending solely on model-visible `state` (zero Finding C)."""
-    heading = str(state.get("section_heading", ""))
-    excerpt = str(state.get("source_excerpt", ""))
-    combined = f"{heading}\n{excerpt}"
+    """Pure deterministic AH-06 classifier depending solely on finding excerpt body in `state` (zero Finding C)."""
+    body = strip_metadata_headers(str(state.get("source_excerpt", "")))
 
-    draft_hits = keyword_hits(combined, DRAFT_RULING_SIGNALS)
-    ux_hits = keyword_hits(combined, UX_CHANGE_SIGNALS)
+    draft_hits = keyword_hits(body, DRAFT_RULING_SIGNALS)
+    ux_hits = keyword_hits(body, UX_CHANGE_SIGNALS)
 
     if draft_hits:
         case_kind = "boundary" if ux_hits else "positive"
@@ -166,9 +166,9 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample | None:
     """Build a single AH-06 candidate from a real source unit, skipping any unit with literal answer leaks."""
-    combined = f"{unit.title}\n{unit.text}"
-    draft_hits = keyword_hits(combined, DRAFT_RULING_SIGNALS)
-    ux_hits = keyword_hits(combined, UX_CHANGE_SIGNALS)
+    body = strip_metadata_headers(unit.text)
+    draft_hits = keyword_hits(body, DRAFT_RULING_SIGNALS)
+    ux_hits = keyword_hits(body, UX_CHANGE_SIGNALS)
     state: dict[str, Any] = {
         "node_task": "審查發現語意預分類與 draft 裁示狀態鎖（AH-06）",
         "l0_ruling_lock": {
@@ -193,7 +193,7 @@ def build_candidate(unit: TextUnit, split: str) -> CandidateSample | None:
         source_ref=unit.source_ref,
         source_sha256=unit.source_sha256,
         scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
-        decision_core=combined.strip(),
+        decision_core=unit.text.strip(),
         source_role=SOURCE_ROLE,
         unit_key=make_unit_key(unit),
     )

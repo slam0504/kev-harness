@@ -25,14 +25,20 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
-輸入文字 `text = section_heading + "\n" + source_excerpt`，與序號或 split 完全無關：
-- `WF01_R1_COMPLEX_RISK`: 命中 >= 2 個高風險／跨模組複雜度訊號（`跨模組`、`平行`、`worktree`、
+僅依據待判斷任務正文 `body = extract_task_body(state)`（明確排除 `section_heading` 與
+`章節標題：`／`來源：`／`行號：` 等元資料列，並排除「不適用／不涉及權限」之否定免責詞），與序號或 split 完全無關：
+- `WF01_R2_SIMPLE_DOC`（顯式簡單任務優先）：正文明確定義簡單任務特徵（`單一檔案微調`、`純文件／註解更新`、
+  `純文件或註解更新`、`單檔微調`）且不含任何跨模組／高風險／中等規模任務條款（`跨模組`、`平行`、`worktree`、
+  `金流`、`權限`、`批次刪`、`請款鎖`、`pcces`、`高風險`、`紅線`、`5 檔以上`、`**複雜**`、`**中等**`、
+  `2–4 個相關檔案`、`2 至 4 個相關檔案`、`低耦合`），即使標題或第三欄提及「審計／Final Audit／批次送審」仍必判
+  `label = "simple"` (`negative`)。
+- `WF01_R1_COMPLEX_RISK`: 正文命中 >= 2 個高風險／跨模組複雜度訊號（`跨模組`、`平行`、`worktree`、
   `orchestrator`、`self-succession`、`接班`、`契約`、`審計`、`auditor`、`planner`、`swarm`、
   `高風險`、`紅線`、`權限`、`金流`、`批次刪`、`請款鎖`、`pcces`、`phase 1`、`milestones`）
   → `label = "complex"` (`positive`)。
-- `WF01_R4_BOUNDARY_CONSERVATIVE`: 恰命中 1 個複雜度訊號（邊界任務，採保守升級原則）
+- `WF01_R4_BOUNDARY_CONSERVATIVE`: 正文恰命中 1 個複雜度訊號（邊界任務，採保守升級原則）
   → `label = "complex"` (`boundary`)。
-- `WF01_R3_MEDIUM_BATCH`: 0 個複雜度訊號，且命中 >= 1 個中規模批次／設定／腳本／測試訊號
+- `WF01_R3_MEDIUM_BATCH`: 0 個複雜度訊號，且正文命中 >= 1 個中規模批次／設定／腳本／測試訊號
   （`批次`、`低耦合`、`測試`、`locales`、`i18n`、`設定`、`cli`、`參數`、`欄位`、`選項`、`檢查`、
   `腳本`、`輸出`、`json`、`yaml`、`schema`）→ `label = "medium"`（>= 3 命中為 `boundary`，其餘為 `positive`）。
 - `WF01_R2_SIMPLE_DOC`: 0 個複雜度訊號且 0 個中規模訊號（純說明、文案、格式或單檔微調）
@@ -41,6 +47,7 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Sequence
 
 from kevh import secrets
@@ -50,6 +57,7 @@ from kevh.dataset.extractors._common import (
     make_scenario_group_id,
     make_unit_key,
     select_stratified_samples,
+    strip_metadata_headers,
 )
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
@@ -128,14 +136,60 @@ MEDIUM_SIGNALS: tuple[str, ...] = (
 )
 
 
-def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
-    """Pure deterministic WF-01 classifier depending solely on model-visible `state`."""
-    heading = str(state.get("section_heading", ""))
-    excerpt = str(state.get("source_excerpt", ""))
-    combined = f"{heading}\n{excerpt}"
+EXPLICIT_SIMPLE_MARKERS: tuple[str, ...] = (
+    "單一檔案微調",
+    "純文件／註解更新",
+    "純文件或註解更新",
+    "單檔微調",
+)
 
-    complex_hits = keyword_hits(combined, COMPLEX_SIGNALS)
-    medium_hits = keyword_hits(combined, MEDIUM_SIGNALS)
+DISQUALIFY_SIMPLE_MARKERS: tuple[str, ...] = (
+    "跨模組",
+    "平行",
+    "worktree",
+    "金流",
+    "權限",
+    "批次刪",
+    "請款鎖",
+    "pcces",
+    "高風險",
+    "紅線",
+    "5 檔以上",
+    "**複雜**",
+    "**中等**",
+    "2–4 個相關檔案",
+    "2 至 4 個相關檔案",
+    "低耦合",
+)
+
+_NEGATED_PERMISSION_RE = re.compile(
+    r"(?:\|\s*權限不足\s*\|\s*不適用\s*\||不涉及[^。\n；;]*權限)"
+)
+
+
+def extract_task_body(state: Mapping[str, Any]) -> str:
+    """Extract only the task body for classification, excluding section headings and metadata lines."""
+    raw = str(
+        state.get("source_excerpt")
+        or state.get("task_description")
+        or state.get("任務描述")
+        or ""
+    )
+    body = strip_metadata_headers(raw)
+    return _NEGATED_PERMISSION_RE.sub("", body)
+
+
+def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Pure deterministic WF-01 classifier depending solely on model-visible task body in `state`."""
+    body = extract_task_body(state)
+
+    simple_hits = keyword_hits(body, EXPLICIT_SIMPLE_MARKERS)
+    disqualify_simple_hits = keyword_hits(body, DISQUALIFY_SIMPLE_MARKERS)
+    if simple_hits and not disqualify_simple_hits:
+        return "simple", "negative", "WF01_R2_SIMPLE_DOC"
+
+    complex_hits = keyword_hits(body, COMPLEX_SIGNALS)
+    medium_hits = keyword_hits(body, MEDIUM_SIGNALS)
 
     if len(complex_hits) >= 2:
         return "complex", "positive", "WF01_R1_COMPLEX_RISK"
@@ -149,9 +203,15 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
     """Build a single WF-01 candidate purely from a real source unit."""
-    combined = f"{unit.title}\n{unit.text}"
-    complex_hits = keyword_hits(combined, COMPLEX_SIGNALS)
-    medium_hits = keyword_hits(combined, MEDIUM_SIGNALS)
+    task_body = extract_task_body({"source_excerpt": unit.text})
+    simple_hits = keyword_hits(task_body, EXPLICIT_SIMPLE_MARKERS)
+    disqualify_simple_hits = keyword_hits(task_body, DISQUALIFY_SIMPLE_MARKERS)
+    if simple_hits and not disqualify_simple_hits:
+        complex_hits: list[str] = []
+        medium_hits: list[str] = []
+    else:
+        complex_hits = keyword_hits(task_body, COMPLEX_SIGNALS)
+        medium_hits = keyword_hits(task_body, MEDIUM_SIGNALS)
     state: dict[str, Any] = {
         "node_task": "Teamwork 任務複雜度分級（WF-01）",
         "l0_detected_signals": {
@@ -171,14 +231,26 @@ def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
         source_ref=unit.source_ref,
         source_sha256=unit.source_sha256,
         scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
-        decision_core=combined.strip(),
+        decision_core=unit.text.strip(),
         source_role=SOURCE_ROLE,
         unit_key=make_unit_key(unit),
     )
 
 
 def _build_split_candidates(units: Sequence[TextUnit], split: str) -> list[CandidateSample]:
-    return [build_candidate(unit, split) for unit in units]
+    candidates = [build_candidate(unit, split) for unit in units]
+    # Prioritize canonical explicit simple-task definitions before generic prose within the same bucket
+    return sorted(
+        candidates,
+        key=lambda c: (
+            0
+            if (
+                c.label == "simple"
+                and keyword_hits(extract_task_body(c.state), EXPLICIT_SIMPLE_MARKERS)
+            )
+            else 1
+        ),
+    )
 
 
 def extract(

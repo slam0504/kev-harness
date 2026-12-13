@@ -45,6 +45,18 @@ class CandidateSample:
     unit_key: str
 
 
+_METADATA_HEADER_LINE_RE = re.compile(
+    r"^\s*(?:章節標題|章節|來源|行號|section_heading|source_ref|source_lines)\s*[:：]",
+    re.IGNORECASE,
+)
+
+
+def strip_metadata_headers(text: str) -> str:
+    """Remove provenance/metadata prefix lines so classifiers focus strictly on task body."""
+    kept = [line for line in text.splitlines() if not _METADATA_HEADER_LINE_RE.match(line)]
+    return "\n".join(kept).strip()
+
+
 def keyword_hits(text: str, keywords: Sequence[str]) -> list[str]:
     """Return deterministically sorted keywords found (case-insensitive) in text."""
     lower = text.lower()

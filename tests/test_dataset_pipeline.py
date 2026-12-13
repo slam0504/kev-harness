@@ -651,6 +651,108 @@ def test_b3_ah07_strict_four_conditions_and_negative_cases(repo_root: Path) -> N
     assert len(golden_neg_with_uria) >= 3, "AH-07 golden must include Uria-mentioning negative examples"
 
 
+def test_b4_wf01_excludes_heading_noise_and_simple_definitions_stay_simple(repo_root: Path) -> None:
+    """Regression test for B4: WF-01 classifies strictly on task body (not heading) and keeps simple definitions simple."""
+    # 1. Exact Teamwork SKILL.md:25 table row with heading containing '審計' MUST be 'simple'
+    skill_l25_state = {
+        "section_heading": "任務分級與角色分工（不可擅自替換規劃與審計引擎）",
+        "source_excerpt": (
+            "| 級別 | 適用特徵 | 執行與送審策略 |\n"
+            "|---|---|---|\n"
+            "| **簡單** | 單一檔案微調、純文件／註解更新 | 收斂為單一里程碑；符合白名單可走 `SKIP` 留痕，仍須 Final Audit |"
+        ),
+    }
+    assert wf_01.classify_state(skill_l25_state) == ("simple", "negative", "WF01_R2_SIMPLE_DOC")
+
+    # 2. Exact '簡單任務（單一檔案微調、純文件／註解更新）' (both standalone & with P0-7 sub-heading) MUST be 'simple'
+    simple_standalone = {
+        "section_heading": "任務分級與角色分工（不可擅自替換規劃與審計引擎）",
+        "source_excerpt": "簡單任務（單一檔案微調、純文件／註解更新）",
+    }
+    assert wf_01.classify_state(simple_standalone) == ("simple", "negative", "WF01_R2_SIMPLE_DOC")
+
+    spec_p07_state = {
+        "section_heading": "中立模型分級策略與任務分級（Reasoning Tier & Task Sizing）",
+        "source_excerpt": (
+            "4. **任務分級與批次送審（P0-7）**：\n"
+            "   - **簡單任務**（單一檔案微調、純文件／註解更新）：可直接收斂為單一里程碑，"
+            "若符合白名單可走 `SKIP` 留痕，但仍受 Final Success Audit 把關。"
+        ),
+    }
+    assert wf_01.classify_state(spec_p07_state) == ("simple", "negative", "WF01_R2_SIMPLE_DOC")
+
+    # 3. Metadata prefix lines inside source_excerpt ('章節標題：' / '來源：') MUST be stripped
+    prefixed_state = {
+        "section_heading": "審計與跨模組契約",
+        "source_excerpt": (
+            "章節標題：跨模組契約與審計引擎\n"
+            "來源：@workflow/teamwork-workflow/skill/SKILL.md\n"
+            "單一檔案微調、純文件／註解更新，修正說明文字與標點。"
+        ),
+    }
+    assert wf_01.classify_state(prefixed_state) == ("simple", "negative", "WF01_R2_SIMPLE_DOC")
+
+    # 4. Adversarial check: adding genuine cross-module / high-risk conditions MUST NOT be downgraded to simple
+    mixed_high_risk = {
+        "section_heading": "任務分級",
+        "source_excerpt": "單一檔案微調，但涉及跨模組契約與請款鎖權限變更。",
+    }
+    assert wf_01.classify_state(mixed_high_risk)[0] == "complex"
+
+    # 5. Heading-perturbation invariance across WF-01, WF-03, and AH-06
+    noisy_heading = "跨模組契約、審計、高風險、worktree、隔離策略、快取、審查流程"
+    assert wf_01.classify_state(
+        {"section_heading": noisy_heading, "source_excerpt": "修正段落錯別字與標點符號"}
+    ) == ("simple", "negative", "WF01_R2_SIMPLE_DOC")
+    assert wf_03.classify_state(
+        {"section_heading": noisy_heading, "source_excerpt": "整理介面術語與對照清單"}
+    ) == ("false", "negative", "WF03_R2_SAFE_GENERAL_SLICE")
+    assert ah_06.classify_state(
+        {"section_heading": noisy_heading, "source_excerpt": "數值解析前補上空字串檢查避免 NaN"}
+    ) == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
+
+    # 6. Exhaustive check over committed data/golden/WF-01.jsonl AND all real WF-01 golden source units:
+    #    any excerpt explicitly stating '單一檔案微調、純文件／註解更新' without high-risk/cross-module/medium clauses -> simple
+    wf01_golden = _read_jsonl(repo_root / "data" / "golden" / "WF-01.jsonl")
+    matched_simple_defs = 0
+    for sample in wf01_golden:
+        excerpt = sample["state"]["source_excerpt"]
+        if "單一檔案微調、純文件／註解更新" in excerpt and not any(
+            k in excerpt for k in ("跨模組", "平行", "金流", "權限", "批次刪", "**複雜**", "**中等**")
+        ):
+            matched_simple_defs += 1
+            assert sample["label"] == "simple", (
+                f"{sample['sample_id']} describes simple task but was labeled {sample['label']!r}: {excerpt!r}"
+            )
+            assert sample["state"]["l0_detected_signals"] == {"complex": [], "medium": []}, (
+                f"{sample['sample_id']} leaked heading signals into l0_detected_signals"
+            )
+    assert matched_simple_defs >= 1, (
+        "Expected at least 1 explicit simple-task definition in committed WF-01 golden"
+    )
+
+    # Also verify BOTH canonical source units (SKILL.md:25 and teamwork-spec.md P0-7) from live read-only docs
+    from kevh.dataset.sources import extract_units_for_doc, load_source_docs
+
+    wf01_golden_docs = [
+        d for d in load_source_docs(wf_01.SOURCE_SPECS, repo_root=repo_root) if d.split == "golden"
+    ]
+    live_simple_defs = 0
+    for doc in wf01_golden_docs:
+        for unit in extract_units_for_doc(doc):
+            if "單一檔案微調、純文件／註解更新" in unit.text and not any(
+                k in unit.text for k in ("跨模組", "平行", "金流", "權限", "批次刪", "**複雜**", "**中等**")
+            ):
+                live_simple_defs += 1
+                cand = wf_01.build_candidate(unit, "golden")
+                assert (cand.label, cand.case_kind, cand.rule_id) == (
+                    "simple",
+                    "negative",
+                    "WF01_R2_SIMPLE_DOC",
+                ), f"Live unit {unit.source_ref}:L{unit.start_line} misclassified as {cand.label!r}"
+    assert live_simple_defs >= 2, f"Expected >= 2 canonical simple-task units in WF-01 sources, found {live_simple_defs}"
+
+
 def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root: Path) -> None:
     """scenario_group_id must depend strictly on content (never split) so leakage.py independently catches reuse."""
     all_samples = _load_all_committed_samples(repo_root)
@@ -751,6 +853,16 @@ def test_validation_report_discloses_assumption_a3(repo_root: Path) -> None:
     assert "ECE" in a3
     assert "direct_decision_excerpt" in report["source_role_disclosure"]
     assert "paired_target_and_excerpt" in report["source_role_disclosure"]
+    paired_desc = report["source_role_disclosure"]["paired_target_and_excerpt"]
+    assert "AH-07" in paired_desc
+    assert "非歷史事件記錄" in paired_desc
+    prov = report["provenance_disclosure"]
+    assert "source_sha256" in prov["source_sha256_scope"]
+    assert "AH-07" in prov["paired_synthetic_contexts"]
+    ah07_prov = prov["paired_synthetic_contexts"]["AH-07"]
+    assert ah07_prov["source_role"] == "paired_target_and_excerpt"
+    assert "SPLIT_TRIAGE_CONTEXTS" in ah07_prov["assumption"]
+    assert "非歷史事件記錄" in ah07_prov["assumption"]
     assert sum(report["source_role_distribution"].values()) == report["totals"]["all"]
     assert report["coverage"]["source_sha256_coverage"] == 1.0
     assert report["coverage"]["draft_status_coverage"] == 1.0

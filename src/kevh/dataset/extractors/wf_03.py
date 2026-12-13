@@ -23,7 +23,8 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
-輸入文字 `text = section_heading + "\n" + source_excerpt`，與序號或 split 完全無關：
+僅依據待檢核切片正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
+避免章節背景詞如「隔離策略／快取」誤把純設定表或說明段落標成高風險），與序號或 split 完全無關：
 - `WF03_R1_EXPLICIT_HIGH_RISK`: 命中 >= 1 個顯性高風險邊界詞（`高風險`、`金流`、`帳務`、`請款`、
   `權限`、`刪除`、`損毀`、`安全`、`越界`、`紅線`、`不可逆`、`阻塞`、`護欄`、`阻斷`、`rm -rf`、
   `force`、`overwrite`、`secret`、`token`、`保護`）→ `label = "true"` (`positive`)。
@@ -45,6 +46,7 @@ from kevh.dataset.extractors._common import (
     make_scenario_group_id,
     make_unit_key,
     select_stratified_samples,
+    strip_metadata_headers,
 )
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
@@ -122,13 +124,11 @@ IMPLICIT_RISK_SIGNALS: tuple[str, ...] = (
 
 
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
-    """Pure deterministic WF-03 classifier depending solely on model-visible `state`."""
-    heading = str(state.get("section_heading", ""))
-    excerpt = str(state.get("source_excerpt", ""))
-    combined = f"{heading}\n{excerpt}"
+    """Pure deterministic WF-03 classifier depending solely on task excerpt body in `state`."""
+    body = strip_metadata_headers(str(state.get("source_excerpt", "")))
 
-    explicit_hits = keyword_hits(combined, EXPLICIT_RISK_SIGNALS)
-    implicit_hits = keyword_hits(combined, IMPLICIT_RISK_SIGNALS)
+    explicit_hits = keyword_hits(body, EXPLICIT_RISK_SIGNALS)
+    implicit_hits = keyword_hits(body, IMPLICIT_RISK_SIGNALS)
 
     if explicit_hits:
         return "true", "positive", "WF03_R1_EXPLICIT_HIGH_RISK"
@@ -139,9 +139,9 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
     """Build a single WF-03 candidate purely from a real source unit."""
-    combined = f"{unit.title}\n{unit.text}"
-    explicit_hits = keyword_hits(combined, EXPLICIT_RISK_SIGNALS)
-    implicit_hits = keyword_hits(combined, IMPLICIT_RISK_SIGNALS)
+    body = strip_metadata_headers(unit.text)
+    explicit_hits = keyword_hits(body, EXPLICIT_RISK_SIGNALS)
+    implicit_hits = keyword_hits(body, IMPLICIT_RISK_SIGNALS)
     state: dict[str, Any] = {
         "node_task": "高風險操作獨立切片檢核（WF-03）",
         "l0_explicit_risk_signals": explicit_hits[:6],
@@ -159,7 +159,7 @@ def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
         source_ref=unit.source_ref,
         source_sha256=unit.source_sha256,
         scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
-        decision_core=combined.strip(),
+        decision_core=unit.text.strip(),
         source_role=SOURCE_ROLE,
         unit_key=make_unit_key(unit),
     )
