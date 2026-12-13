@@ -869,7 +869,7 @@ def test_b5_ascii_word_boundary_prevents_substring_false_hits(repo_root: Path) -
                 strip_metadata_headers(st["source_excerpt"]).lower(),
             ), f"{sample['sample_id']} has substring-only 'ui' hit"
 
-        if nid in ("WF-01", "WF-03", "AH-06"):
+        if nid in ("WF-01", "WF-03", "WF-08", "WF-12", "WF-15", "AH-06"):
             text = strip_metadata_headers(st["source_excerpt"])
         elif nid in ("GAS-08", "GAS-09"):
             text = f"{st['function_or_block']}\n{st['source_excerpt']}"
@@ -901,6 +901,117 @@ def test_b5_ascii_word_boundary_prevents_substring_false_hits(repo_root: Path) -
                 assert re.search(pre + re.escape(kl) + post, target), (
                     f"{sample['sample_id']} ({nid}) substring-only ASCII signal {kw!r}"
                 )
+
+
+def test_b6_ah06_neutral_definition_with_workflow_word_is_not_class_b(repo_root: Path) -> None:
+    """Regression test for B6: AH-06 distinguishes mentioning generic nouns ('流程') from UX/operation changes."""
+    # 1. Exact ai-operations.md:55-56 responsibility-allocation definition table MUST NEVER be classified as B
+    ai_ops_l55_text = (
+        "| 既有情境 | 已知的卡單或診斷情境 |\n"
+        "| 共用層 | 多條流程都會經過的層，例如錯誤轉換、RPC 封裝、共用 helper |"
+    )
+    ai_ops_l55_state = {
+        "section_heading": "派出前：責任分配表",
+        "source_excerpt": ai_ops_l55_text,
+    }
+    label_l55, _, _ = ah_06.classify_state(ai_ops_l55_state)
+    assert label_l55 != "B", f"ai-operations.md:55 neutral definition must never be labeled B, got {label_l55!r}"
+
+    # Pure neutral definition table is also filtered out of AH-06 dataset candidates
+    ai_ops_l55_unit = TextUnit(
+        title="派出前：責任分配表",
+        start_line=55,
+        end_line=56,
+        text=ai_ops_l55_text,
+        source_ref="@ai-harness/skills/shared/ai-operations.md",
+        source_sha256="f" * 64,
+        split="golden",
+    )
+    assert ah_06.build_candidate(ai_ops_l55_unit, "golden") is None
+
+    # Bare loose generic nouns (流程/畫面/欄位/提示/步驟/同仁/使用者/顯示) alone must NOT yield B
+    for neutral_text in (
+        "委派不得讓實際的審查流程或規格流程割裂。",
+        "共用層是多條流程都會經過的層，例如錯誤轉換、RPC 封裝、共用 helper。",
+        "| 欄位 | 內容 |\n|---|---|\n| 目的 | 這份工作服務哪幾條完成條件 |",
+        "請在說明文件列出畫面欄位與步驟說明，供同仁查閱。",
+        "本修法不改變同仁既有操作方式，使用者操作不被擋。",
+    ):
+        lbl, _, _ = ah_06.classify_state({"section_heading": "說明", "source_excerpt": neutral_text})
+        assert lbl != "B", f"Neutral text falsely classified as B: {neutral_text!r}"
+
+    # 2. Genuine colleague-operation-changing fixes MUST be classified as B
+    genuine_ux_change_state = {
+        "section_heading": "核銷送出確認",
+        "source_excerpt": "將原本點擊送出後直接寫入，改為先跳出自訂確認視窗並要求同仁填寫核銷備註",
+    }
+    assert ah_06.classify_state(genuine_ux_change_state) == (
+        "B",
+        "positive",
+        "AH06_R2_FINDING_B_UX_CHANGE",
+    )
+    assert ah_06.classify_state(
+        {
+            "section_heading": "按鈕調整",
+            "source_excerpt": "儲存成功後移除自動彈窗，並在主清單新增手動重整按鈕改由使用者刷新。",
+        }
+    ) == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE")
+
+    # 3. Exhaustive check over committed data/golden/AH-06.jsonl:
+    #    - ai-operations.md:55 never appears labeled B (or at all)
+    #    - every golden B sample satisfies the compound UX-change rule with non-empty signals and zero neutral tables
+    ah06_golden = _read_jsonl(repo_root / "data" / "golden" / "AH-06.jsonl")
+    b_samples = [s for s in ah06_golden if s["label"] == "B"]
+    assert len(b_samples) >= 8, f"Expected >= 8 genuine B samples in AH-06 golden, got {len(b_samples)}"
+    for sample in ah06_golden:
+        excerpt = sample["state"]["source_excerpt"]
+        assert "多條流程都會經過的層" not in excerpt, (
+            f"{sample['sample_id']} must not include neutral responsibility table from ai-operations.md:55"
+        )
+    for sample in b_samples:
+        st = sample["state"]
+        excerpt = st["source_excerpt"]
+        assert st["l0_ux_change_signals"], f"{sample['sample_id']} labeled B without UX change signals"
+        assert not ah_06._is_non_finding_unit(strip_metadata_headers(excerpt)), (
+            f"{sample['sample_id']} labeled B is a non-finding neutral unit"
+        )
+
+    # 4. Horizontal cross-extractor negative guards (WF-08, WF-12, WF-15) against loose-word / heading false hits
+    # WF-08: version/status metadata header & directory tree comment must stay false (allow SKIP)
+    assert wf_08.classify_state(
+        {
+            "section_heading": "bdd-acceptance skill 設計文件",
+            "source_excerpt": "- 版本：v5（2026-12-07）\n- 狀態：定稿。第四輪設計審查通過；審查紀錄列在標頭。",
+        }
+    ) == ("false", "negative", "WF08_R2_PURE_PROSE_ALLOW_SKIP")
+    assert wf_08.classify_state(
+        {
+            "section_heading": "6.1 交付物",
+            "source_excerpt": "bdd-acceptance/\n  templates/acceptance-spec.md  # 驗收規格模板",
+        }
+    ) == ("false", "negative", "WF08_R2_PURE_PROSE_ALLOW_SKIP")
+
+    # WF-12: pure date/version metadata under a heading containing '紅燈' & pure path listing must stay false
+    assert wf_12.classify_state(
+        {
+            "section_heading": "設計：以案例為核准與紅燈證據的單位",
+            "source_excerpt": "- 日期：2026-12-06\n- 狀態：第 12 版。第 11 版已由使用者核定。",
+        }
+    ) == ("false", "negative", "WF12_R2_NO_BEHAVIOR_IMPACT")
+    assert wf_12.classify_state(
+        {
+            "section_heading": "bdd-acceptance",
+            "source_excerpt": "- 測試清單模板：`../templates/test-manifest.md`\n- 核對腳本：`../tools/ac_trace.py`",
+        }
+    ) == ("false", "negative", "WF12_R2_NO_BEHAVIOR_IMPACT")
+
+    # WF-15: normal integrator role description mentioning '合併回 main' is full_branch_workflow, NOT high_risk_split
+    assert wf_15.classify_state(
+        {
+            "section_heading": "3. 分支結構與角色",
+            "source_excerpt": "| 整合者 | 固定的整合 worktree | 核對 SHA 並依序合併階段、執行整合驗證、合併回 `main` |",
+        }
+    )[0] == "full_branch_workflow"
 
 
 def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root: Path) -> None:

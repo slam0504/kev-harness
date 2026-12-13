@@ -25,19 +25,21 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
-輸入文字 `text = section_heading + "\n" + source_excerpt`，與序號或 split 完全無關：
+僅依據待檢核變更正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
+並排除僅含標題與分隔線的空表格），與序號或 split 完全無關：
 - `WF08_R1_SEMANTIC_FORBID_SKIP`: 片段命中程式碼／指令／行號／旗標正則（`:<line>`、反引號程式碼、
   `--flag`、`exit N`、`MUST/SHOULD/REQUIRED/FAIL/BLOCK`、shell 控制敘述 `if [` / `return ` / `function `）
   → `label = "true"` (`positive`)。
-- `WF08_R3_BOUNDARY_NORMATIVE_WORDING`: 未命中程式碼正則，但包含 >= 1 個規範性語氣關鍵詞
-  （`必須`、`嚴禁`、`禁止`、`不可`、`不得`、`退回`、`阻塞`、`門檻`、`結束碼`、`退出碼`、`驗收`、
-  `審查`、`白名單`、`強制`、`規則`）→ 保守禁止 `SKIP`，標 `label = "true"` (`boundary`)。
+- `WF08_R3_BOUNDARY_NORMATIVE_WORDING`: 未命中程式碼正則，但包含 >= 1 個明確規範性語氣詞
+  （`必須`、`嚴禁`、`禁止`、`不可`、`不得`、`退回`、`阻塞`、`門檻`、`結束碼`、`退出碼`、`白名單`、`強制`；
+  移除泛用名詞 `審查`、`驗收`、`規則`，避免版本標頭或目錄註解被誤判）→ 保守禁止 `SKIP`，標 `label = "true"` (`boundary`)。
 - `WF08_R2_PURE_PROSE_ALLOW_SKIP`: 兩者皆未命中（純說明文字、格式或敘述段落）
   → `label = "false"` (`negative`)。
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Sequence
 
 from kevh import secrets
@@ -48,6 +50,7 @@ from kevh.dataset.extractors._common import (
     make_unit_key,
     regex_any,
     select_stratified_samples,
+    strip_metadata_headers,
 )
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
@@ -102,22 +105,24 @@ NORMATIVE_KEYWORDS: tuple[str, ...] = (
     "門檻",
     "結束碼",
     "退出碼",
-    "驗收",
-    "審查",
     "白名單",
     "強制",
-    "規則",
 )
+
+_TABLE_SEPARATOR_LINE_RE = re.compile(r"^\|[\s\-:|]+\|$")
+
+
+def _is_header_only_table(body: str) -> bool:
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    return len(lines) == 2 and lines[0].startswith("|") and bool(_TABLE_SEPARATOR_LINE_RE.match(lines[1]))
 
 
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
-    """Pure deterministic WF-08 classifier depending solely on model-visible `state`."""
-    heading = str(state.get("section_heading", ""))
-    excerpt = str(state.get("source_excerpt", ""))
-    combined = f"{heading}\n{excerpt}"
+    """Pure deterministic WF-08 classifier depending solely on excerpt body in `state`."""
+    body = strip_metadata_headers(str(state.get("source_excerpt", "")))
 
-    has_code_ref = regex_any(combined, SEMANTIC_REGEXES)
-    norm_hits = keyword_hits(combined, NORMATIVE_KEYWORDS)
+    has_code_ref = regex_any(body, SEMANTIC_REGEXES)
+    norm_hits = keyword_hits(body, NORMATIVE_KEYWORDS)
 
     if has_code_ref:
         return "true", "positive", "WF08_R1_SEMANTIC_FORBID_SKIP"
@@ -126,11 +131,13 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
     return "false", "negative", "WF08_R2_PURE_PROSE_ALLOW_SKIP"
 
 
-def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
-    """Build a single WF-08 candidate purely from a real source unit."""
-    combined = f"{unit.title}\n{unit.text}"
-    has_code_ref = regex_any(combined, SEMANTIC_REGEXES)
-    norm_hits = keyword_hits(combined, NORMATIVE_KEYWORDS)
+def build_candidate(unit: TextUnit, split: str) -> CandidateSample | None:
+    """Build a single WF-08 candidate purely from a real source unit, skipping header-only tables."""
+    body = strip_metadata_headers(unit.text)
+    if _is_header_only_table(body):
+        return None
+    has_code_ref = regex_any(body, SEMANTIC_REGEXES)
+    norm_hits = keyword_hits(body, NORMATIVE_KEYWORDS)
     state: dict[str, Any] = {
         "node_task": "SKIP 語意引用與規範變更檢核（WF-08）",
         "l0_regex_code_ref_detected": has_code_ref,
@@ -148,14 +155,19 @@ def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
         source_ref=unit.source_ref,
         source_sha256=unit.source_sha256,
         scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
-        decision_core=combined.strip(),
+        decision_core=unit.text.strip(),
         source_role=SOURCE_ROLE,
         unit_key=make_unit_key(unit),
     )
 
 
 def _build_split_candidates(units: Sequence[TextUnit], split: str) -> list[CandidateSample]:
-    return [build_candidate(unit, split) for unit in units]
+    results: list[CandidateSample] = []
+    for unit in units:
+        cand = build_candidate(unit, split)
+        if cand is not None:
+            results.append(cand)
+    return results
 
 
 def extract(

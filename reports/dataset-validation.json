@@ -12,7 +12,7 @@
   "leakage": {
     "decision_core": {
       "exact_match_count": 0,
-      "max_cross_split_similarity": 0.3506,
+      "max_cross_split_similarity": 0.3612,
       "near_duplicate_count": 0,
       "ok": true,
       "pairs": [],
@@ -160,31 +160,29 @@
     },
     "AH-06": {
       "case_kind_distribution": {
-        "boundary": 18,
-        "negative": 22,
-        "positive": 44
+        "boundary": 7,
+        "negative": 24,
+        "positive": 53
       },
       "distinct_scenario_groups": 84,
-      "distinct_source_files": 10,
-      "distinct_source_sha256": 10,
+      "distinct_source_files": 8,
+      "distinct_source_sha256": 8,
       "golden_min_met": true,
       "label_distribution": {
-        "A": 22,
-        "B": 22,
-        "draft_conflict": 40
+        "A": 24,
+        "B": 26,
+        "draft_conflict": 34
       },
       "primitive": "choice",
       "source_refs": [
         "@ai-harness/docs/superpowers/plans/2026-10-06-pr17-bdd-tdd-gap-handoff.md",
         "@ai-harness/docs/superpowers/plans/2026-10-06-pr17-review-skill-improvement-proposal-v2.md",
-        "@ai-harness/docs/superpowers/plans/2026-12-01-review-pr-closure-assertions.md",
-        "@ai-harness/knowledge/collaboration/review-discipline.md",
-        "@ai-harness/knowledge/governance/authority-order.md",
         "@ai-harness/knowledge/modules/m08/rulings.md",
         "@ai-harness/knowledge/modules/m09/rulings.md",
+        "@ai-harness/knowledge/modules/m09/specs/evidence/build-changelog-127-triage.md",
+        "@ai-harness/knowledge/modules/m09/specs/evidence/impl-verification.md",
         "@ai-harness/knowledge/standards/design-guideline-v37.md",
-        "@ai-harness/skills/review-pr/templates.md",
-        "@ai-harness/skills/shared/ai-operations.md"
+        "@ai-harness/skills/review-pr/templates.md"
       ],
       "source_role_distribution": {
         "direct_decision_excerpt": 84
@@ -383,17 +381,17 @@
     },
     "WF-08": {
       "case_kind_distribution": {
-        "boundary": 16,
-        "negative": 31,
-        "positive": 33
+        "boundary": 12,
+        "negative": 33,
+        "positive": 35
       },
       "distinct_scenario_groups": 80,
       "distinct_source_files": 8,
       "distinct_source_sha256": 8,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 31,
-        "true": 49
+        "false": 33,
+        "true": 47
       },
       "primitive": "noul",
       "source_refs": [
@@ -424,8 +422,8 @@
         "positive": 29
       },
       "distinct_scenario_groups": 80,
-      "distinct_source_files": 8,
-      "distinct_source_sha256": 8,
+      "distinct_source_files": 7,
+      "distinct_source_sha256": 7,
       "golden_min_met": true,
       "label_distribution": {
         "false": 28,
@@ -438,7 +436,6 @@
         "@workflow/bdd-acceptance/tools/ac_trace.py",
         "@workflow/bdd-acceptance/tools/acceptance-spec.md",
         "@workflow/bdd-acceptance/tools/test-manifest.md",
-        "@workflow/lib/installer-lib.sh",
         "@workflow/lib/wf-dispatch.sh",
         "@workflow/lib/workflow-common.sh"
       ],
@@ -456,17 +453,17 @@
     "WF-15": {
       "case_kind_distribution": {
         "boundary": 20,
-        "negative": 23,
-        "positive": 37
+        "negative": 24,
+        "positive": 36
       },
       "distinct_scenario_groups": 80,
       "distinct_source_files": 11,
       "distinct_source_sha256": 11,
       "golden_min_met": true,
       "label_distribution": {
-        "full_branch_workflow": 40,
-        "high_risk_split": 17,
-        "readonly_exempt": 18,
+        "full_branch_workflow": 41,
+        "high_risk_split": 15,
+        "readonly_exempt": 19,
         "skip_review_candidate": 5
       },
       "primitive": "choice",

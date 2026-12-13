@@ -29,9 +29,10 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
-輸入文字 `text = section_heading + "\n" + source_excerpt`，與序號或 split 完全無關：
+僅依據待預篩工作正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
+並移除單獨 `main` 避免一般合併回 `main` 的角色說明被誤判為高風險切片），與序號或 split 完全無關：
 - `WF15_R3_HIGH_RISK_SPLIT`: 命中 >= 1 個高風險訊號（`金流`、`帳務`、`權限`、`批次刪`、`高風險`、
-  `硬阻塞`、`損毀`、`請款`、`鎖`、`安全`、`越界`、`force`、`main`）→ `label = "high_risk_split"` (`positive`)。
+  `硬阻塞`、`損毀`、`請款`、`鎖`、`安全`、`越界`、`force`）→ `label = "high_risk_split"` (`positive`)。
 - `WF15_R1_READONLY_EXEMPT`: 未命中高風險或程式碼／分支寫入訊號，且命中唯讀查詢訊號（`唯讀`、`查詢`、
   `檢視`、`read-only`、`readonly`、`不修改`、`盤點`、`審查報告`、`git status`、`git log`、`git diff`、
   `查閱`、`調查`）或無任何寫入／文件改動訊號 → `label = "readonly_exempt"` (`negative`)。
@@ -45,6 +46,7 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Sequence
 
 from kevh import secrets
@@ -54,6 +56,7 @@ from kevh.dataset.extractors._common import (
     make_scenario_group_id,
     make_unit_key,
     select_stratified_samples,
+    strip_metadata_headers,
 )
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
@@ -104,7 +107,6 @@ HIGH_RISK_SIGNALS: tuple[str, ...] = (
     "安全",
     "越界",
     "force",
-    "main",
 )
 
 READONLY_SIGNALS: tuple[str, ...] = (
@@ -158,17 +160,22 @@ FULL_WORKFLOW_SIGNALS: tuple[str, ...] = (
     "patch",
 )
 
+_DOC_VERSION_HEADER_RE = re.compile(r"^\s*-\s*(?:版本|日期)[：:]", re.MULTILINE)
+
+
+def _is_doc_version_header(body: str) -> bool:
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    return bool(lines) and all(_DOC_VERSION_HEADER_RE.match(ln) for ln in lines)
+
 
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
-    """Pure deterministic WF-15 classifier depending solely on model-visible `state`."""
-    heading = str(state.get("section_heading", ""))
-    excerpt = str(state.get("source_excerpt", ""))
-    combined = f"{heading}\n{excerpt}"
+    """Pure deterministic WF-15 classifier depending solely on excerpt body in `state`."""
+    body = strip_metadata_headers(str(state.get("source_excerpt", "")))
 
-    risk_hits = keyword_hits(combined, HIGH_RISK_SIGNALS)
-    readonly_hits = keyword_hits(combined, READONLY_SIGNALS)
-    skip_hits = keyword_hits(combined, SKIP_DOC_SIGNALS)
-    workflow_hits = keyword_hits(combined, FULL_WORKFLOW_SIGNALS)
+    risk_hits = keyword_hits(body, HIGH_RISK_SIGNALS)
+    readonly_hits = keyword_hits(body, READONLY_SIGNALS)
+    skip_hits = keyword_hits(body, SKIP_DOC_SIGNALS)
+    workflow_hits = keyword_hits(body, FULL_WORKFLOW_SIGNALS)
 
     if risk_hits:
         return "high_risk_split", "positive", "WF15_R3_HIGH_RISK_SPLIT"
@@ -180,11 +187,13 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
     return "readonly_exempt", "negative", "WF15_R1_READONLY_EXEMPT"
 
 
-def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
-    """Build a single WF-15 candidate purely from a real source unit."""
-    combined = f"{unit.title}\n{unit.text}"
-    risk_hits = keyword_hits(combined, HIGH_RISK_SIGNALS)
-    workflow_hits = keyword_hits(combined, FULL_WORKFLOW_SIGNALS)
+def build_candidate(unit: TextUnit, split: str) -> CandidateSample | None:
+    """Build a single WF-15 candidate purely from a real source unit, skipping version-header metadata."""
+    body = strip_metadata_headers(unit.text)
+    if _is_doc_version_header(body):
+        return None
+    risk_hits = keyword_hits(body, HIGH_RISK_SIGNALS)
+    workflow_hits = keyword_hits(body, FULL_WORKFLOW_SIGNALS)
     state: dict[str, Any] = {
         "node_task": "git-branch-workflow 範圍、高風險切分與免審預篩（WF-15）",
         "l0_high_risk_signals": risk_hits[:6],
@@ -202,14 +211,19 @@ def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
         source_ref=unit.source_ref,
         source_sha256=unit.source_sha256,
         scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
-        decision_core=combined.strip(),
+        decision_core=unit.text.strip(),
         source_role=SOURCE_ROLE,
         unit_key=make_unit_key(unit),
     )
 
 
 def _build_split_candidates(units: Sequence[TextUnit], split: str) -> list[CandidateSample]:
-    return [build_candidate(unit, split) for unit in units]
+    results: list[CandidateSample] = []
+    for unit in units:
+        cand = build_candidate(unit, split)
+        if cand is not None:
+            results.append(cand)
+    return results
 
 
 def extract(

@@ -24,19 +24,22 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
-輸入文字 `text = section_heading + "\n" + source_excerpt`，與序號或 split 完全無關：
+僅依據待判定變更正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
+避免章節標題中的「紅燈／指紋／腳本」把純日期版本標頭或路徑索引錯標為影響行為），與序號或 split 完全無關：
 - `WF12_R1_BEHAVIOR_IMPACT`: 命中 >= 1 個直接行為／執行路徑訊號（`def `、`return `、`raise `、
   `exit `、`bug`、`路由`、`指紋`、`結束碼`、`cli`、`dispatch`、`schema`、`驗證`、`紅燈`、`權限`、
   `資料正確性`、`功能`、`行為`）→ `label = "true"` (`positive`)。
 - `WF12_R3_BOUNDARY_UNCERTAIN_CONSERVATIVE`: 未命中直接行為訊號，但命中 >= 1 個設定檔／預設門檻／
   參數／重構邊界訊號（`設定檔`、`config`、`default`、`預設`、`門檻`、`threshold`、`flag`、`參數`、
-  `環境`、`重構`、`邊界`、`無法判斷`、`腳本`、`變數`）→ 依保守原則標 `label = "true"` (`boundary`)。
-- `WF12_R2_NO_BEHAVIOR_IMPACT`: 兩者皆未命中（純文件、註解、表格結構或排版說明）
+  `環境`、`重構`、`邊界`、`無法判斷`、`腳本`、`變數`；純檔案路徑索引列表不計入 `腳本`）→ 依保守原則標
+  `label = "true"` (`boundary`)。
+- `WF12_R2_NO_BEHAVIOR_IMPACT`: 兩者皆未命中（純文件、註解、日期標頭、路徑清單或排版說明）
   → `label = "false"` (`negative`)。
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Sequence
 
 from kevh import secrets
@@ -46,6 +49,7 @@ from kevh.dataset.extractors._common import (
     make_scenario_group_id,
     make_unit_key,
     select_stratified_samples,
+    strip_metadata_headers,
 )
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
@@ -116,15 +120,26 @@ CONFIG_BOUNDARY_SIGNALS: tuple[str, ...] = (
     "變數",
 )
 
+# Pure file-path inventory bullets (e.g., "- 核對腳本：`../tools/ac_trace.py`" or "- 現行腳本：`[LOCAL_PATH]`")
+# carry no behavior-change semantics.
+_PATH_LISTING_LINE_RE = re.compile(
+    r"^\s*[-*]\s*[^：:\n]{1,16}[：:]\s*`[^`]+`",
+)
+
+
+def _is_pure_path_listing(body: str) -> bool:
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    return bool(lines) and all(_PATH_LISTING_LINE_RE.match(ln) for ln in lines)
+
 
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
-    """Pure deterministic WF-12 classifier depending solely on model-visible `state`."""
-    heading = str(state.get("section_heading", ""))
-    excerpt = str(state.get("source_excerpt", ""))
-    combined = f"{heading}\n{excerpt}"
+    """Pure deterministic WF-12 classifier depending solely on excerpt body in `state`."""
+    body = strip_metadata_headers(str(state.get("source_excerpt", "")))
+    if _is_pure_path_listing(body):
+        return "false", "negative", "WF12_R2_NO_BEHAVIOR_IMPACT"
 
-    behavior_hits = keyword_hits(combined, DIRECT_BEHAVIOR_SIGNALS)
-    config_hits = keyword_hits(combined, CONFIG_BOUNDARY_SIGNALS)
+    behavior_hits = keyword_hits(body, DIRECT_BEHAVIOR_SIGNALS)
+    config_hits = keyword_hits(body, CONFIG_BOUNDARY_SIGNALS)
 
     if behavior_hits:
         return "true", "positive", "WF12_R1_BEHAVIOR_IMPACT"
@@ -135,9 +150,13 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
     """Build a single WF-12 candidate purely from a real source unit."""
-    combined = f"{unit.title}\n{unit.text}"
-    behavior_hits = keyword_hits(combined, DIRECT_BEHAVIOR_SIGNALS)
-    config_hits = keyword_hits(combined, CONFIG_BOUNDARY_SIGNALS)
+    body = strip_metadata_headers(unit.text)
+    if _is_pure_path_listing(body):
+        behavior_hits: list[str] = []
+        config_hits: list[str] = []
+    else:
+        behavior_hits = keyword_hits(body, DIRECT_BEHAVIOR_SIGNALS)
+        config_hits = keyword_hits(body, CONFIG_BOUNDARY_SIGNALS)
     state: dict[str, Any] = {
         "node_task": "BDD 行為影響適用性判定（WF-12）",
         "l0_behavior_signals": behavior_hits[:6],
@@ -155,7 +174,7 @@ def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
         source_ref=unit.source_ref,
         source_sha256=unit.source_sha256,
         scenario_group_id=make_scenario_group_id(NODE_ID, split, unit),
-        decision_core=combined.strip(),
+        decision_core=unit.text.strip(),
         source_role=SOURCE_ROLE,
         unit_key=make_unit_key(unit),
     )
