@@ -14,7 +14,7 @@
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線
 
-- 引述 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:58-85` 的 `5,427` 行實證（`RAW_EVIDENCE_UNAVAILABLE`）。
+- 引用 `tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json` 與 `@spike06/REPORT.md:25`、`@spike06/docs/05-routing.md:58-85` 的 `5,427` 行實證。
 
 ## Phase 2 Shadow Mode 與 5 分鐘回滾機制
 

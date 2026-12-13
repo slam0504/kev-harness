@@ -281,11 +281,15 @@ flowchart LR
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線
 
-### 問題實證出處與原始檔揭露（`RAW_EVIDENCE_UNAVAILABLE`）
+### 問題實證出處與實測原始證據（5,427 行 JSON）
 
-依二手研究紀錄 `@spike06/REPORT.md:25`、`@spike06/REPORT.md:83`、`@spike06/docs/05-routing.md:60` 與 `@spike06/data/decision_nodes_ai_harness.json:64` 記載，呼叫 `ai-harness-rag` `rag_query("M09 鎖 fence 裁示", limit=5)` 曾回傳高達 **5,427 行 JSON**，單一 `module-spec` chunk 夾帶跨多版修訂（`v1.7–v2.0`、`B332–F88`）；依 `@spike06/REPORT.md:191` 敏感度分析，未經展平壓縮直接注入會將輸入暴增至約 `24,000` tokens 且 L1 誤差升高；直接交由 System 1 推理長文又易發生多跳取代失效。
+依實測與研究紀錄 `@spike06/REPORT.md:25`、`@spike06/REPORT.md:83`、`@spike06/docs/05-routing.md:60` 與 `@spike06/data/decision_nodes_ai_harness.json:64`，呼叫 `ai-harness-rag` `rag_query("M09 鎖 fence 裁示", limit=5)` 回傳高達 **5,427 行 JSON**，單一 `module-spec` chunk 夾帶跨多版修訂（`v1.7–v2.0`、`B332–F88`）；依 `@spike06/REPORT.md:191` 敏感度分析，未經展平壓縮直接注入會將輸入暴增至約 `24,000` tokens 且 L1 誤差升高；直接交由 System 1 推理長文又易發生多跳取代失效。
 
-> **誠實揭露（`RAW_EVIDENCE_UNAVAILABLE`）**：經實地盤點確認，`@spike06` 與 `@ai-harness` 皆**未保存**該次 `rag_query("M09 鎖 fence 裁示", limit=5)` 的原始 5,427 行 JSON 檔案（`@spike06` 倉儲內最大 JSON 僅 1,015 行）。`5,427` 為 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:60` 所載之二手實測數值；本規格書明確標記 `RAW_EVIDENCE_UNAVAILABLE`，**不宣稱已獨立重算原始 JSON 檔案行數**。於 Phase 2 掛載實際 SQLite RAG DB 後，須以 `@rag-harness/setup/rag-lib/rag.py`（介面定義見 `@rag-harness/setup/rag-lib/ragcore/cli.py:201-247`）重現量測：
+> **實測落盤原始證據（已獨立核實 5,427 行）**：
+> - **原始證據檔**：`tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json`
+> - **SHA-256**：`888474d20dceee61daded31769514c0f57c4090d050c06d88aaccf3e7e2167dc`
+> - **查詢來源與實測摘要**：透過唯讀 MCP `ai-harness-rag` 呼叫 `rag_query(text="M09 鎖 fence 裁示", limit=5)`，經 `json.dumps(d, ensure_ascii=False, indent=2) + "\n"` 落盤；核對 `result = "HITS"`、`query.text = "M09 鎖 fence 裁示"`、`query.limit = 5`、`len(hits) = 5`、`index.schema_version = 1`、`index.fingerprint = "894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c"`，實檔行數（`wc -l` 與 `splitlines()`）皆嚴格為 **`5,427` 行**，與 `@spike06/REPORT.md:25`、`@spike06/docs/05-routing.md:60` 互相印證，且經 `secret_scan.py` 確認 0 findings。
+> - **CLI 等價重現介面**：亦對應 `@rag-harness/setup/rag-lib/rag.py`（介面定義見 `@rag-harness/setup/rag-lib/ragcore/cli.py:201-247`）：
 >
 > ```bash
 > python3 setup/rag-lib/rag.py query \
@@ -400,10 +404,9 @@ flowchart LR
 ## 待驗證假設
 
 1. **繁體中文與領域校準假設**：`@spike06/data/quant_model.json` 中關於 `kev`（`0.8B` / `4B`）與 `laya-multilingual` 在繁體中文＋GAS／Teamwork 領域的 ECE 與 Token 節省率目前仍標註為 `UNVERIFIED`，尚待 Phase 1 黃金集離線實測驗證是否滿足 `ECE <= 0.05` 與 `abstain_rate <= 0.35`。
-2. **`AH-05` 70% 壓縮無失真假設**：將 5,427 行 RAG JSON 經 L0 展平後再由 `AH-05` `Score` 裁剪 70%，是否會截斷跨版修訂的間接取代線索，尚待 Phase 1/2 對照實測確認。
+2. **`AH-05` 70% 壓縮無失真假設**：原始 5,427 行 RAG JSON 已於 `tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json` 實測落盤並核實行數與查詢來源，但將該 5,427 行 JSON 經 L0 展平後再由 `AH-05` `Score` 裁剪 70%，是否會截斷跨版修訂的間接取代線索，尚待 Phase 1/2 對照實測確認。
 3. **43 條 `draft` ruling 核准進度**：目前 `ai-harness` 全庫 `approved = 0`、`draft = 43`（`m08`: 29、`m09`: 14），在完成人工審核升級前，`Planner` 有效 `constraints` 覆蓋率可能偏低且大量命中 `excluded (not_approved)`。
 4. **冷啟動延遲與記憶體預算**：在 Apple M1 Max 64GB 環境同時載入 `kev` MLX 模型與執行 `tw_adapter.py` + SQLite FTS5 查詢時，並行子代理的統一記憶體峰值需實測驗證是否低於預算上限。
-5. **A5 原始 5,427 行 RAG JSON 未落盤（`RAW_EVIDENCE_UNAVAILABLE`）**：`5,427` 行僅為二手來源 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:60` 所記載的實測數值，`@spike06`（最大 JSON 僅 1,015 行）與 `@ai-harness` 皆未保存該次查詢之原始 JSON 回傳檔，本規格不宣稱已獨立重算原始檔案行數。待 Phase 2 掛載真實 `WORKFLOW_RAG_DB` 時，須執行 `python3 setup/rag-lib/rag.py query --db "${WORKFLOW_RAG_DB}" --text "M09 鎖 fence 裁示" --limit 5 | python3 -m json.tool | wc -l` 重現量測並落盤校驗。
 
 ---
 

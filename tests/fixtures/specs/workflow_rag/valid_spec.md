@@ -19,7 +19,7 @@
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線
 
-- 引述二手來源 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:60` 記載之 `5,427` 行實證；原始 RAG JSON 未落盤，標記 `RAW_EVIDENCE_UNAVAILABLE`。
+- 引用落盤之實測原始證據檔 `tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json`（5,427 行、`M09 鎖 fence 裁示`、`limit=5`），並與 `@spike06/REPORT.md:25` 及 `@spike06/docs/05-routing.md:60` 互相印證。
 - 在 `AH-01` 之後執行展平，再由 `AH-05` `score` 排序、`answer_confidence < 0.75` 退回 L2。
 
 ## Phase 2 Shadow Mode 與 5 分鐘回滾機制

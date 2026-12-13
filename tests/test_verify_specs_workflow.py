@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -52,7 +53,16 @@ def test_real_workflow_rag_spec_passes_both_pythons(repo_root: Path) -> None:
     assert payload["ok"] is True
     assert payload["refs_checked"] > 0
     assert payload["nodes_checked"] >= 18
-    assert payload["raw_rag_json_evidence"] == "UNAVAILABLE_DISCLOSED"
+    assert payload["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    assert payload["raw_rag_json_lines"] == 5427
+    assert (
+        payload["raw_rag_json_path"]
+        == "tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json"
+    )
+    expected_sha = hashlib.sha256(
+        (repo_root / payload["raw_rag_json_path"]).read_bytes()
+    ).hexdigest()
+    assert payload["raw_rag_json_sha256"] == expected_sha
 
     py3 = shutil.which("python3")
     if py3:
@@ -75,7 +85,8 @@ def test_valid_fixture_passes(repo_root: Path) -> None:
     )
     assert proc_json.returncode == 0, proc_json.stderr
     payload = json.loads(proc_json.stdout)
-    assert payload["raw_rag_json_evidence"] == "UNAVAILABLE_DISCLOSED"
+    assert payload["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    assert payload["raw_rag_json_lines"] == 5427
 
 
 @pytest.mark.parametrize(
@@ -87,7 +98,10 @@ def test_valid_fixture_passes(repo_root: Path) -> None:
         ("bad_missing_rollback.md", "Shadow Mode"),
         ("bad_out_of_bounds_line.md", "out of bounds"),
         ("bad_out_of_bounds_chinese_line.md", "out of bounds"),
-        ("bad_missing_raw_evidence_disclosure.md", "RAW_EVIDENCE_UNAVAILABLE"),
+        ("bad_missing_raw_evidence_disclosure.md", "Missing required AH-05 raw RAG JSON"),
+        ("bad_raw_evidence_unavailable_rejected.md", "RAW_EVIDENCE_UNAVAILABLE"),
+        ("bad_ah05_wrong_lines.md", "expected 5427"),
+        ("bad_ah05_forged_5427_wrong_query.md", "query.text"),
     ],
 )
 def test_bad_fixtures_fail_with_exit_1(
@@ -211,10 +225,47 @@ def test_workflow_rag_direct_check_reports_stats(repo_root: Path) -> None:
     assert result["ok"] is True
     assert result["errors"] == []
     assert result["refs_checked"] > 10
-    assert result["raw_rag_json_evidence"] == "UNAVAILABLE_DISCLOSED"
+    assert result["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    assert result["raw_rag_json_lines"] == 5427
 
 
-def test_workflow_rag_counts_actual_raw_json_lines_when_present(
+def _make_padded_rag_json(
+    *,
+    target_lines: int,
+    query_text: str = "M09 鎖 fence 裁示",
+    limit: int = 5,
+    hits_count: int = 5,
+    schema_version: int = 1,
+    fingerprint: str = "894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c",
+    result: str = "HITS",
+) -> str:
+    hits: list[dict[str, object]] = [{"rank": 1, "padding": []}] + [
+        {"rank": i} for i in range(2, hits_count + 1)
+    ]
+    obj: dict[str, object] = {
+        "hits": hits,
+        "index": {
+            "fingerprint": fingerprint,
+            "projects": ["gas"],
+            "schema_version": schema_version,
+        },
+        "query": {
+            "limit": limit,
+            "text": query_text,
+        },
+        "result": result,
+        "warnings": [],
+    }
+    base_lines = len((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").splitlines())
+    needed = target_lines - base_lines - 1
+    assert needed >= 1
+    hits[0]["padding"] = [0] * needed
+    rendered = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    assert len(rendered.splitlines()) == target_lines
+    return rendered
+
+
+def test_workflow_rag_ah05_evidence_edge_cases(
     repo_root: Path,
     scratch_dir: Path,
 ) -> None:
@@ -230,25 +281,19 @@ def test_workflow_rag_counts_actual_raw_json_lines_when_present(
         alias: os.path.relpath((repo_root / rel).resolve(), fake_root)
         for alias, rel in real_roots.items()
     }
-    raw_dir = scratch_dir / "raw-rag"
-    raw_dir.mkdir(parents=True)
-    resolved_roots["raw-rag"] = os.path.relpath(raw_dir, fake_root)
+    ext_dir = scratch_dir / "ext-spoof"
+    ext_dir.mkdir(parents=True)
+    resolved_roots["ext-spoof"] = os.path.relpath(ext_dir, fake_root)
     (fake_root / "config" / "roots.json").write_text(
         json.dumps(resolved_roots, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
-    raw_json_5427 = raw_dir / "ah05_5427.json"
-    lines_5427 = ["{", '  "hits": ['] + ['    "row",'] * 5422 + ['    "last"', "  ]", "}"]
-    assert len(lines_5427) == 5427
-    raw_json_5427.write_text("\n".join(lines_5427) + "\n", encoding="utf-8")
+    ev_dir = fake_root / "tests" / "fixtures" / "specs" / "workflow_rag"
+    ev_dir.mkdir(parents=True)
+    ev_rel = "tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json"
 
-    raw_json_5426 = raw_dir / "ah05_5426.json"
-    lines_5426 = ["{", '  "hits": ['] + ['    "row",'] * 5421 + ['    "last"', "  ]", "}"]
-    assert len(lines_5426) == 5426
-    raw_json_5426.write_text("\n".join(lines_5426) + "\n", encoding="utf-8")
-
-    base_bad_text = (
+    base_no_ev = (
         repo_root
         / "tests"
         / "fixtures"
@@ -257,21 +302,54 @@ def test_workflow_rag_counts_actual_raw_json_lines_when_present(
         / "bad_missing_raw_evidence_disclosure.md"
     ).read_text(encoding="utf-8")
 
-    doc_verified = fake_root / "spec_verified.md"
-    doc_verified.write_text(
-        base_bad_text + "\n- 原始 JSON：`@raw-rag/ah05_5427.json:1-5427`\n",
-        encoding="utf-8",
-    )
-    res_verified = workflow_rag.check(doc_path=doc_verified, repo_root=fake_root)
-    assert res_verified["ok"] is True, res_verified["errors"]
-    assert res_verified["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    # 1. Valid 5,427-line JSON with exact provenance passes
+    (fake_root / ev_rel).write_text(_make_padded_rag_json(target_lines=5427), encoding="utf-8")
+    doc_ok = fake_root / "spec_ok.md"
+    doc_ok.write_text(base_no_ev + f"\n- 原始 JSON：`{ev_rel}`\n", encoding="utf-8")
+    res_ok = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_ok["ok"] is True, res_ok["errors"]
+    assert res_ok["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
 
-    doc_wrong_lines = fake_root / "spec_wrong_lines.md"
-    doc_wrong_lines.write_text(
-        base_bad_text + "\n- 原始 JSON：`@raw-rag/ah05_5426.json:1-5426`\n",
+    # 2. Off-by-one 5,426-line JSON fails even with valid provenance
+    (fake_root / ev_rel).write_text(_make_padded_rag_json(target_lines=5426), encoding="utf-8")
+    res_5426 = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_5426["ok"] is False
+    assert res_5426["raw_rag_json_evidence"] == "INVALID_RAW_FILE"
+    assert any("5426" in err and "5427" in err for err in res_5426["errors"])
+
+    # 3. 5,427-line JSON with wrong query.limit fails (anti-S1)
+    (fake_root / ev_rel).write_text(
+        _make_padded_rag_json(target_lines=5427, limit=10), encoding="utf-8"
+    )
+    res_limit = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_limit["ok"] is False
+    assert any("query.limit" in err for err in res_limit["errors"])
+
+    # 4. 5,427-line JSON with wrong hits count fails (anti-S1)
+    (fake_root / ev_rel).write_text(
+        _make_padded_rag_json(target_lines=5427, hits_count=4), encoding="utf-8"
+    )
+    res_hits = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_hits["ok"] is False
+    assert any("hits length" in err for err in res_hits["errors"])
+
+    # 5. 5,427-line JSON with wrong index.schema_version fails (anti-S1)
+    (fake_root / ev_rel).write_text(
+        _make_padded_rag_json(target_lines=5427, schema_version=2), encoding="utf-8"
+    )
+    res_schema = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_schema["ok"] is False
+    assert any("schema_version" in err for err in res_schema["errors"])
+
+    # 6. External @alias/*.json (even 5,427 lines with valid payload) cannot spoof repo-local evidence
+    (ext_dir / "spoof_5427.json").write_text(
+        _make_padded_rag_json(target_lines=5427), encoding="utf-8"
+    )
+    doc_spoof = fake_root / "spec_spoof.md"
+    doc_spoof.write_text(
+        base_no_ev + "\n- 外部 JSON：`@ext-spoof/spoof_5427.json:1-5427`\n",
         encoding="utf-8",
     )
-    res_wrong = workflow_rag.check(doc_path=doc_wrong_lines, repo_root=fake_root)
-    assert res_wrong["ok"] is False
-    assert res_wrong["raw_rag_json_evidence"] == "UNAVAILABLE_UNDISCLOSED"
-    assert any("RAW_EVIDENCE_UNAVAILABLE" in err for err in res_wrong["errors"])
+    res_spoof = workflow_rag.check(doc_path=doc_spoof, repo_root=fake_root)
+    assert res_spoof["ok"] is False
+    assert res_spoof["raw_rag_json_evidence"] == "MISSING_RAW_EVIDENCE"
