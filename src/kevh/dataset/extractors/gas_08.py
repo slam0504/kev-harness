@@ -134,9 +134,9 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
     excerpt = str(state.get("source_excerpt", ""))
     combined = f"{fn_title}\n{excerpt}"
 
-    retry_hits = keyword_hits(combined, RETRY_OR_FAILURE_SIGNALS)
-    write_hits = keyword_hits(combined, WRITE_CALL_SIGNALS)
-    guard_hits = keyword_hits(combined, SAFE_GUARD_SIGNALS)
+    retry_hits = keyword_hits(combined, RETRY_OR_FAILURE_SIGNALS, split_identifiers=True)
+    write_hits = keyword_hits(combined, WRITE_CALL_SIGNALS, split_identifiers=True)
+    guard_hits = keyword_hits(combined, SAFE_GUARD_SIGNALS, split_identifiers=True)
 
     if retry_hits and write_hits and not guard_hits:
         return "true", "positive", "GAS08_R1_REPLAY_OR_MASKING_RISK"
@@ -149,9 +149,9 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
     """Build a single GAS-08 candidate purely from a real M09 frontend code block."""
     combined = f"{unit.title}\n{unit.text}"
-    retry_hits = keyword_hits(combined, RETRY_OR_FAILURE_SIGNALS)
-    write_hits = keyword_hits(combined, WRITE_CALL_SIGNALS)
-    guard_hits = keyword_hits(combined, SAFE_GUARD_SIGNALS)
+    retry_hits = keyword_hits(combined, RETRY_OR_FAILURE_SIGNALS, split_identifiers=True)
+    write_hits = keyword_hits(combined, WRITE_CALL_SIGNALS, split_identifiers=True)
+    guard_hits = keyword_hits(combined, SAFE_GUARD_SIGNALS, split_identifiers=True)
     state: dict[str, Any] = {
         "node_task": "M09 前端撞票重試掩蓋風險預篩（GAS-08）",
         "l0_ruling_status": "m09-R001 (draft, approved=0)",

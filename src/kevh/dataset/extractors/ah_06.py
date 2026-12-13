@@ -31,10 +31,12 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
-先排除含有字面答案洩漏字樣（`Finding A/B/C`、`A/B/C 類`、`分類 A/B/C`、`review_impact: C` 等）之原始段落，
+先排除含有字面答案洩漏字樣（`Finding A/B/C`、`A/B/C 類`、`分類 A/B/C`、`review_impact: C` 等）
+以及純表格索引說明／純出處引文（無實際技術或操作變動內容之段落）之原始單元，
 再僅對待分類正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
-避免章節背景詞如「審查流程」誤把技術／文件摘要標成操作變動 Finding B）執行純確定性判定（與序號或 split 無關）：
-- `AH06_R1_DRAFT_CONFLICT_NO_C`: 命中 >= 1 個 draft 裁示／鎖定／衝突訊號（`m09-r`、`m08-r`、`draft`、
+並對英文訊號詞強制套用 ASCII 詞界，避免 `builds` 誤中 `ui` 或 `confirmed` 誤中 `confirm`）
+執行純確定性判定（與序號或 split 無關）：
+- `AH06_R1_DRAFT_CONFLICT_NO_C`: 命中 >= 1 個 draft 裁示／鎖定／衝突訊號（`m09-R###`、`m08-R###`、`draft`、
   `ruling`、`裁示`、`fence`、`請款鎖`、`鎖定`、`取代`、`supersedes`、`衝突`、`待核准`、`未核准`、
   `權威來源`、`不可刪`）→ 因 `approved = 0` 嚴禁輸出 `C`，一律標為 `label = "draft_conflict"`
   （同時命中操作變動訊號時標 `boundary`，否則標 `positive`）。
@@ -48,6 +50,7 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Sequence
 
 from kevh import secrets
@@ -108,8 +111,6 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
 }
 
 DRAFT_RULING_SIGNALS: tuple[str, ...] = (
-    "m09-r",
-    "m08-r",
     "draft",
     "ruling",
     "裁示",
@@ -123,6 +124,14 @@ DRAFT_RULING_SIGNALS: tuple[str, ...] = (
     "未核准",
     "權威來源",
     "不可刪",
+)
+
+RULING_ID_RE = re.compile(r"(?<![a-z0-9_])m0[89]-r\d+(?![a-z0-9_])", re.IGNORECASE)
+
+# Pure table cross-reference notes or quote attributions carry no review-finding semantics.
+_NON_FINDING_INDEX_RE = re.compile(
+    r"已寫在上表|見上表|見下表|^\s*[（(]出處[：:]",
+    re.MULTILINE,
 )
 
 UX_CHANGE_SIGNALS: tuple[str, ...] = (
@@ -149,11 +158,19 @@ UX_CHANGE_SIGNALS: tuple[str, ...] = (
 )
 
 
+def _draft_signal_hits(body: str) -> list[str]:
+    """Detect draft-ruling signals including full ASCII-bounded m08-R### / m09-R### IDs."""
+    hits = set(keyword_hits(body, DRAFT_RULING_SIGNALS))
+    for match in RULING_ID_RE.finditer(body):
+        hits.add(match.group(0)[:5].lower())
+    return sorted(hits)
+
+
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
     """Pure deterministic AH-06 classifier depending solely on finding excerpt body in `state` (zero Finding C)."""
     body = strip_metadata_headers(str(state.get("source_excerpt", "")))
 
-    draft_hits = keyword_hits(body, DRAFT_RULING_SIGNALS)
+    draft_hits = _draft_signal_hits(body)
     ux_hits = keyword_hits(body, UX_CHANGE_SIGNALS)
 
     if draft_hits:
@@ -165,9 +182,11 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample | None:
-    """Build a single AH-06 candidate from a real source unit, skipping any unit with literal answer leaks."""
+    """Build a single AH-06 candidate from a real source unit, skipping answer leaks and pure index notes."""
     body = strip_metadata_headers(unit.text)
-    draft_hits = keyword_hits(body, DRAFT_RULING_SIGNALS)
+    if _NON_FINDING_INDEX_RE.search(body):
+        return None
+    draft_hits = _draft_signal_hits(body)
     ux_hits = keyword_hits(body, UX_CHANGE_SIGNALS)
     state: dict[str, Any] = {
         "node_task": "審查發現語意預分類與 draft 裁示狀態鎖（AH-06）",

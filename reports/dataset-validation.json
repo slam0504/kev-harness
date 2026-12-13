@@ -21,7 +21,7 @@
     },
     "near_duplicate": {
       "exact_match_count": 0,
-      "max_cross_split_similarity": 0.6163,
+      "max_cross_split_similarity": 0.6707,
       "near_duplicate_count": 0,
       "ok": true,
       "pairs": [],
@@ -81,9 +81,9 @@
   "per_node": {
     "AH-04": {
       "case_kind_distribution": {
-        "boundary": 34,
+        "boundary": 33,
         "negative": 11,
-        "positive": 40
+        "positive": 41
       },
       "distinct_scenario_groups": 85,
       "distinct_source_files": 11,
@@ -91,10 +91,10 @@
       "golden_min_met": true,
       "label_distribution": {
         "harness-maintenance": 11,
-        "investigate-bug": 17,
-        "query-ruling": 22,
-        "review-pr": 21,
-        "spec-workflow": 14
+        "investigate-bug": 18,
+        "query-ruling": 21,
+        "review-pr": 22,
+        "spec-workflow": 13
       },
       "primitive": "choice",
       "source_refs": [
@@ -160,18 +160,18 @@
     },
     "AH-06": {
       "case_kind_distribution": {
-        "boundary": 21,
-        "negative": 21,
-        "positive": 42
+        "boundary": 18,
+        "negative": 22,
+        "positive": 44
       },
       "distinct_scenario_groups": 84,
       "distinct_source_files": 10,
       "distinct_source_sha256": 10,
       "golden_min_met": true,
       "label_distribution": {
-        "A": 21,
-        "B": 21,
-        "draft_conflict": 42
+        "A": 22,
+        "B": 22,
+        "draft_conflict": 40
       },
       "primitive": "choice",
       "source_refs": [
@@ -236,17 +236,17 @@
     },
     "GAS-08": {
       "case_kind_distribution": {
-        "boundary": 38,
-        "negative": 21,
-        "positive": 21
+        "boundary": 34,
+        "negative": 24,
+        "positive": 22
       },
       "distinct_scenario_groups": 80,
       "distinct_source_files": 8,
       "distinct_source_sha256": 8,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 42,
-        "true": 38
+        "false": 45,
+        "true": 35
       },
       "primitive": "noul",
       "source_refs": [
@@ -254,8 +254,8 @@
         "@gas-modules-private/m09/CreditNote_JS.html",
         "@gas-modules-private/m09/PreReview_JS.html",
         "@gas-modules-private/m09/Sign_JS.html",
+        "@gas-modules-private/m09/VendorAdvance_JS.html",
         "@gas-modules-private/m09/VendorClaim_JS.html",
-        "@gas-modules-private/m09/WFStamp_JS.html",
         "@gas-modules-private/m09/admin_JS.html",
         "@gas-modules-private/m09/index.html"
       ],
@@ -311,17 +311,17 @@
     "WF-01": {
       "case_kind_distribution": {
         "boundary": 25,
-        "negative": 17,
-        "positive": 38
+        "negative": 18,
+        "positive": 37
       },
       "distinct_scenario_groups": 80,
       "distinct_source_files": 9,
       "distinct_source_sha256": 9,
       "golden_min_met": true,
       "label_distribution": {
-        "complex": 38,
+        "complex": 37,
         "medium": 25,
-        "simple": 17
+        "simple": 18
       },
       "primitive": "choice",
       "source_refs": [
@@ -348,17 +348,17 @@
     },
     "WF-03": {
       "case_kind_distribution": {
-        "boundary": 27,
-        "negative": 27,
-        "positive": 26
+        "boundary": 26,
+        "negative": 36,
+        "positive": 18
       },
       "distinct_scenario_groups": 80,
       "distinct_source_files": 7,
       "distinct_source_sha256": 7,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 27,
-        "true": 53
+        "false": 36,
+        "true": 44
       },
       "primitive": "noul",
       "source_refs": [
@@ -419,17 +419,17 @@
     },
     "WF-12": {
       "case_kind_distribution": {
-        "boundary": 25,
-        "negative": 27,
-        "positive": 28
+        "boundary": 23,
+        "negative": 28,
+        "positive": 29
       },
       "distinct_scenario_groups": 80,
       "distinct_source_files": 8,
       "distinct_source_sha256": 8,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 27,
-        "true": 53
+        "false": 28,
+        "true": 52
       },
       "primitive": "noul",
       "source_refs": [
@@ -456,8 +456,8 @@
     "WF-15": {
       "case_kind_distribution": {
         "boundary": 20,
-        "negative": 22,
-        "positive": 38
+        "negative": 23,
+        "positive": 37
       },
       "distinct_scenario_groups": 80,
       "distinct_source_files": 11,
@@ -465,9 +465,9 @@
       "golden_min_met": true,
       "label_distribution": {
         "full_branch_workflow": 40,
-        "high_risk_split": 18,
-        "readonly_exempt": 19,
-        "skip_review_candidate": 3
+        "high_risk_split": 17,
+        "readonly_exempt": 18,
+        "skip_review_candidate": 5
       },
       "primitive": "choice",
       "source_refs": [

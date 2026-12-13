@@ -236,7 +236,7 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
     fn_title = str(state.get("function_or_block", ""))
     excerpt = str(state.get("source_excerpt", ""))
     terms = MODULE_RULE_TERMS.get(target_mod, ())
-    hits = keyword_hits(f"{fn_title}\n{excerpt}", terms)
+    hits = keyword_hits(f"{fn_title}\n{excerpt}", terms, split_identifiers=True)
     same_mod = target_mod == code_mod
 
     if target_mod == "unrelated" or (not same_mod and len(hits) == 0):
@@ -255,7 +255,7 @@ def classify_pair(unit: TextUnit, target_item: Mapping[str, str]) -> tuple[dict[
     doc_mod = infer_gas_module(unit.source_ref)
     target_mod = str(target_item["module"])
     terms = MODULE_RULE_TERMS.get(target_mod, ())
-    hits = keyword_hits(f"{unit.title}\n{unit.text}", terms)
+    hits = keyword_hits(f"{unit.title}\n{unit.text}", terms, split_identifiers=True)
     state: dict[str, Any] = {
         "node_task": "列印快照阻擋語意與 PR-to-BDD 相關度評分（GAS-09）",
         "l0_ruling_status": "m09-R002 / m09-R014 (draft, approved=0)",

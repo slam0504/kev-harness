@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import re
 from typing import Any, Callable, Mapping, Sequence
@@ -57,10 +58,92 @@ def strip_metadata_headers(text: str) -> str:
     return "\n".join(kept).strip()
 
 
-def keyword_hits(text: str, keywords: Sequence[str]) -> list[str]:
-    """Return deterministically sorted keywords found (case-insensitive) in text."""
-    lower = text.lower()
-    return sorted({kw for kw in keywords if kw.lower() in lower})
+_ASCII_WORD_CHAR_RE = re.compile(r"[a-z0-9_]")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_IDENT_RUN_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def expand_code_identifiers(text: str) -> str:
+    """Append camelCase/snake_case sub-word tokens beside multi-part code identifiers.
+
+    Single lowercase English words (e.g., ``builds``, ``pattern``, ``block``) remain untouched
+    so ASCII word-boundary matching never falsely triggers on internal substrings (e.g., ``ui``
+    inside ``builds`` or ``att`` inside ``pattern``), while JS identifiers such as ``saveClaim``
+    or ``_m09BusyRetryLockKey_`` expose whole sub-words (``save``, ``claim``, ``busy``, ``retry``,
+    ``lock``) alongside the original full identifier (``lockKey``).
+    """
+
+    def _expand(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        parts: list[str] = []
+        for seg in tok.split("_"):
+            if not seg:
+                continue
+            parts.extend(_CAMEL_SPLIT_RE.sub(" ", seg).split())
+        if len(parts) > 1 or (len(parts) == 1 and parts[0] != tok):
+            return f"{tok} {' '.join(parts)}"
+        return tok
+
+    return _IDENT_RUN_RE.sub(_expand, text)
+
+
+@lru_cache(maxsize=512)
+def _compile_keyword_pattern(kw_lower: str) -> re.Pattern[str] | None:
+    """Compile a boundary-aware regex for keywords touching ASCII word/symbol characters.
+
+    - Pure ASCII words or phrases starting/ending with ``[a-z0-9_]`` require ASCII word
+      boundaries ``(?<![a-z0-9_])`` / ``(?![a-z0-9_])``, allowing adjacent CJK characters
+      (e.g., ``修改UI按鈕`` matches ``ui``) while blocking intra-word substrings (e.g.,
+      ``builds`` never matches ``ui``).
+    - Intentional underscore-terminated prefixes (e.g., ``M09_CWR2_``) enforce only the
+      left boundary ``(?<![a-z0-9_])``.
+    - CLI flags starting with ``-`` (e.g., ``--mode``) enforce ``(?<![a-z0-9_-])`` on the
+      left and ``(?![a-z0-9_-])`` on the right when ending with an ASCII word char.
+    - File extensions starting with ``.`` (e.g., ``.md``) enforce ``(?![a-z0-9_])`` on the
+      right so ``.md`` matches ``README.md`` but not ``README.mdx``.
+    - Pure CJK/non-ASCII keywords return ``None`` for direct substring lookup.
+    """
+    if not kw_lower:
+        return None
+    starts_word = bool(_ASCII_WORD_CHAR_RE.match(kw_lower[0]))
+    ends_word = bool(_ASCII_WORD_CHAR_RE.match(kw_lower[-1]))
+
+    if kw_lower.endswith("_") and starts_word:
+        return re.compile(r"(?<![a-z0-9_])" + re.escape(kw_lower))
+    if kw_lower.startswith("-"):
+        right = r"(?![a-z0-9_-])" if ends_word else ""
+        return re.compile(r"(?<![a-z0-9_-])" + re.escape(kw_lower) + right)
+    if kw_lower.startswith("."):
+        right = r"(?![a-z0-9_])" if ends_word else ""
+        return re.compile(re.escape(kw_lower) + right)
+    if starts_word or ends_word:
+        left = r"(?<![a-z0-9_])" if starts_word else ""
+        right = r"(?![a-z0-9_])" if ends_word else ""
+        return re.compile(left + re.escape(kw_lower) + right)
+    return None
+
+
+def keyword_hits(
+    text: str,
+    keywords: Sequence[str],
+    *,
+    split_identifiers: bool = False,
+) -> list[str]:
+    """Return deterministically sorted keywords found (case-insensitive, ASCII-word-bounded) in text."""
+    target = expand_code_identifiers(text) if split_identifiers else text
+    lower = target.lower()
+    hits: set[str] = set()
+    for kw in keywords:
+        kl = kw.lower()
+        if not kl:
+            continue
+        pat = _compile_keyword_pattern(kl)
+        if pat is None:
+            if kl in lower:
+                hits.add(kw)
+        elif pat.search(lower):
+            hits.add(kw)
+    return sorted(hits)
 
 
 def regex_any(text: str, patterns: Sequence[str]) -> bool:

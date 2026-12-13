@@ -28,7 +28,12 @@ from kevh.dataset.extractors import (
     wf_12,
     wf_15,
 )
-from kevh.dataset.extractors._common import make_scenario_group_id
+from kevh.dataset.extractors._common import (
+    expand_code_identifiers,
+    keyword_hits,
+    make_scenario_group_id,
+    strip_metadata_headers,
+)
 from kevh.dataset.leakage import (
     check_all_leakage,
     check_decision_core_leakage,
@@ -355,10 +360,41 @@ def test_b1_score_classifiers_pure_deterministic_and_zero_rule_violations(repo_r
 
     # Independent verification of documented AH-05 and GAS-09 scoring rules (not calling classify_state)
     def _independent_score(
-        query_mod: str, doc_mod: str, text: str, terms: tuple[str, ...]
+        query_mod: str,
+        doc_mod: str,
+        text: str,
+        terms: tuple[str, ...],
+        *,
+        split_identifiers: bool = False,
     ) -> str:
-        lower = text.lower()
-        hits = {kw for kw in terms if kw.lower() in lower}
+        target = text
+        if split_identifiers:
+            camel_re = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+            target = re.sub(
+                r"[A-Za-z0-9_]+",
+                lambda m: (
+                    m.group(0)
+                    + " "
+                    + " ".join(
+                        sub
+                        for seg in m.group(0).split("_")
+                        if seg
+                        for sub in camel_re.sub(" ", seg).split()
+                    )
+                ),
+                text,
+            )
+        lower = target.lower()
+        hits: set[str] = set()
+        for kw in terms:
+            kl = kw.lower()
+            if re.match(r"^[a-z0-9_]", kl) or re.search(r"[a-z0-9_]$", kl):
+                pre = r"(?<![a-z0-9_])" if re.match(r"[a-z0-9_]", kl[0]) else ""
+                post = r"(?![a-z0-9_])" if re.search(r"[a-z0-9_]$", kl) else ""
+                if re.search(pre + re.escape(kl) + post, lower):
+                    hits.add(kw)
+            elif kl in lower:
+                hits.add(kw)
         same = query_mod == doc_mod
         if query_mod == "unrelated" or (not same and len(hits) == 0):
             return "0"
@@ -377,6 +413,7 @@ def test_b1_score_classifiers_pure_deterministic_and_zero_rule_violations(repo_r
             st["chunk_module"],
             f"{st['section_heading']}\n{st['source_excerpt']}",
             ah_05.MODULE_RULE_TERMS[st["query_module"]],
+            split_identifiers=False,
         )
         assert sample["label"] == expected, f"AH-05 rule violation on {sample['sample_id']}"
 
@@ -387,6 +424,7 @@ def test_b1_score_classifiers_pure_deterministic_and_zero_rule_violations(repo_r
             st["code_module"],
             f"{st['function_or_block']}\n{st['source_excerpt']}",
             gas_09.MODULE_RULE_TERMS[st["target_module"]],
+            split_identifiers=True,
         )
         assert sample["label"] == expected, f"GAS-09 rule violation on {sample['sample_id']}"
 
@@ -751,6 +789,118 @@ def test_b4_wf01_excludes_heading_noise_and_simple_definitions_stay_simple(repo_
                     "WF01_R2_SIMPLE_DOC",
                 ), f"Live unit {unit.source_ref}:L{unit.start_line} misclassified as {cand.label!r}"
     assert live_simple_defs >= 2, f"Expected >= 2 canonical simple-task units in WF-01 sources, found {live_simple_defs}"
+
+
+def test_b5_ascii_word_boundary_prevents_substring_false_hits(repo_root: Path) -> None:
+    """Regression test for B5: ASCII keywords enforce word boundaries so 'builds' never falsely matches 'ui'."""
+    # 1. Exact B5 keyword_hits contract: 'builds' MUST NOT match 'ui'; CJK-adjacent '修改UI按鈕行為' MUST match 'ui'
+    r399_text = "候選的 Scenario 對應已寫在上表。N1 批新增的範圍外線索只有上一段 R012 的 builds 適用性。"
+    assert keyword_hits(r399_text, ("ui",)) == []
+    assert keyword_hits("N1 批新增的範圍外線索只有上一段 R012 的 builds 適用性", ("ui",)) == []
+    assert keyword_hits("修改UI按鈕行為", ("ui",)) == ["ui"]
+    assert keyword_hits("調整 ui/ux 排版", ("ui", "ux")) == ["ui", "ux"]
+
+    # 2. Prefix / CLI flag / file extension and cross-extractor substring false-hit guards
+    assert keyword_hits("使用 M09_CWR2_LOCK 保護請款", ("M09_CWR2_",)) == ["M09_CWR2_"]
+    assert keyword_hits("XM09_CWR2_LOCK", ("M09_CWR2_",)) == []
+    assert keyword_hits("執行 --mode fast", ("--mode",)) == ["--mode"]
+    assert keyword_hits("執行 --mode-extra 與 foo--mode", ("--mode",)) == []
+    assert keyword_hits("更新 README.md 文件", (".md",)) == [".md"]
+    assert keyword_hits("更新 README.mdx 與 checksum.md5", (".md",)) == []
+
+    assert keyword_hits("證據等級五態 Confirmed / Rejected", ("confirm",)) == []
+    assert keyword_hits("approved print output", ("pr",)) == []
+    assert keyword_hits("檢核 PR #17 的變更", ("pr",)) == ["pr"]
+    assert keyword_hits("呼叫 wf-dispatch.sh 分派", ("patch",)) == []
+    assert keyword_hits("def tokenize_glob(x): pass", ("token",)) == []
+    assert keyword_hits("[TARGET_SKILL] 路由說明", ("skill",)) == []
+    assert keyword_hits("block pattern attribute position", ("lock", "att", "post"), split_identifiers=True) == []
+    assert keyword_hits("AttReport_JS.html saveClaim loadSnapshot", ("att", "save", "snapshot"), split_identifiers=True) == [
+        "att",
+        "save",
+        "snapshot",
+    ]
+
+    # 3. Exact m09/rulings.md:399 text MUST NEVER be classified as Finding B by ah_06.classify_state
+    r399_state = {
+        "section_heading": "N1 批候選對應總表",
+        "source_excerpt": r399_text,
+    }
+    label_399, _, _ = ah_06.classify_state(r399_state)
+    assert label_399 != "B", f"m09/rulings.md:399 must never be labeled B, got {label_399!r}"
+
+    # Pure table-index cross-reference note is also excluded from AH-06 dataset candidates
+    r399_unit = TextUnit(
+        title="N1 批候選對應總表",
+        start_line=399,
+        end_line=399,
+        text=r399_text,
+        source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
+        source_sha256="e" * 64,
+        split="golden",
+    )
+    assert ah_06.build_candidate(r399_unit, "golden") is None
+
+    # Genuine UI change still -> B, and m09-R001 ruling ID still -> draft_conflict
+    assert ah_06.classify_state({"section_heading": "按鈕調整", "source_excerpt": "修改UI按鈕行為"}) == (
+        "B",
+        "positive",
+        "AH06_R2_FINDING_B_UX_CHANGE",
+    )
+    assert ah_06.classify_state({"section_heading": "裁示對照", "source_excerpt": "本案涉及 m09-R001 邊界"}) == (
+        "draft_conflict",
+        "positive",
+        "AH06_R1_DRAFT_CONFLICT_NO_C",
+    )
+
+    # 4. Exhaustive check across ALL committed samples (all 11 nodes, golden/train/val):
+    #    - Zero m09/rulings.md:399 pure-index rows in AH-06
+    #    - Zero substring-only ASCII keyword signals anywhere in l0_* fields
+    all_samples = _load_all_committed_samples(repo_root)
+    for sample in all_samples:
+        nid = sample["node_id"]
+        st = sample["state"]
+        if nid == "AH-06":
+            assert "R012 的 builds" not in st["source_excerpt"], (
+                f"{sample['sample_id']} still includes m09/rulings.md:399 index note"
+            )
+            assert "ui" not in st["l0_ux_change_signals"] or re.search(
+                r"(?<![a-z0-9_])ui(?![a-z0-9_])",
+                strip_metadata_headers(st["source_excerpt"]).lower(),
+            ), f"{sample['sample_id']} has substring-only 'ui' hit"
+
+        if nid in ("WF-01", "WF-03", "AH-06"):
+            text = strip_metadata_headers(st["source_excerpt"])
+        elif nid in ("GAS-08", "GAS-09"):
+            text = f"{st['function_or_block']}\n{st['source_excerpt']}"
+        else:
+            text = f"{st.get('section_heading', '')}\n{st.get('source_excerpt', '')}"
+        target = (expand_code_identifiers(text) if nid in ("GAS-08", "GAS-09") else text).lower()
+
+        l0_signals: list[str] = []
+        for k, v in st.items():
+            if not k.startswith("l0_"):
+                continue
+            if isinstance(v, list):
+                l0_signals.extend(x for x in v if isinstance(x, str))
+            elif isinstance(v, dict):
+                for vv in v.values():
+                    if isinstance(vv, list):
+                        l0_signals.extend(x for x in vv if isinstance(x, str))
+
+        for kw in l0_signals:
+            if nid == "AH-06" and kw in ("m09-r", "m08-r"):
+                assert re.search(r"(?<![a-z0-9_])" + re.escape(kw) + r"\d+(?![a-z0-9_])", target), (
+                    f"{sample['sample_id']} invalid ruling prefix signal {kw!r}"
+                )
+                continue
+            kl = kw.lower()
+            if re.match(r"^[a-z0-9_]", kl) or re.search(r"[a-z0-9_]$", kl):
+                pre = r"(?<![a-z0-9_])" if re.match(r"[a-z0-9_]", kl[0]) else ""
+                post = r"(?![a-z0-9_])" if re.search(r"[a-z0-9_]$", kl) else ""
+                assert re.search(pre + re.escape(kl) + post, target), (
+                    f"{sample['sample_id']} ({nid}) substring-only ASCII signal {kw!r}"
+                )
 
 
 def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root: Path) -> None:
