@@ -473,11 +473,16 @@ def test_smoke_audit_loopback_only_fails_closed_on_lsof_errors(repo_root: Path, 
     assert rc2_res.returncode != 0
     assert "exit code 2" in rc2_res.stderr
 
-    # 4. Non-existent PID -> fail-closed
+    # 4. Empty PID -> fail-closed (exit 1)
     ok_bin = tmp_path / "ok_bin"
     _write_fake_lsof(ok_bin, "exit 1")
+    unset_res = _run_smoke_fn(repo_root, 'audit_loopback_only "" "test-unset-pid"', path_prefix=str(ok_bin))
+    assert unset_res.returncode == 1
+    assert "unset" in unset_res.stderr
+
+    # 5. Non-existent PID before lsof -> exit 3 (process already exited, distinct from violation exit 1)
     dead_res = _run_smoke_fn(repo_root, 'audit_loopback_only "999999999" "test-dead-pid"', path_prefix=str(ok_bin))
-    assert dead_res.returncode != 0
+    assert dead_res.returncode == 3
     assert "not running" in dead_res.stderr
 
 
@@ -495,10 +500,10 @@ OUT
 exit 0""",
     )
     ext_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-ext-remote"', path_prefix=str(ext_bin))
-    assert ext_res.returncode != 0
+    assert ext_res.returncode == 1
     assert "non-loopback" in ext_res.stderr
 
-    # Wildcard listen *:* -> must fail-closed
+    # Wildcard listen *:* -> must fail-closed (exit 1)
     wild_bin = tmp_path / "wild_bin"
     _write_fake_lsof(
         wild_bin,
@@ -509,8 +514,34 @@ OUT
 exit 0""",
     )
     wild_res = _run_smoke_fn(repo_root, 'audit_loopback_only "$$" "test-wildcard"', path_prefix=str(wild_bin))
-    assert wild_res.returncode != 0
+    assert wild_res.returncode == 1
     assert "non-loopback" in wild_res.stderr
+
+    # Violation detected by lsof when target process exits during/after lsof -> MUST still return 1 (never 3)
+    race_bin = tmp_path / "race_bin"
+    _write_fake_lsof(
+        race_bin,
+        """if [ -n "${RACE_TARGET_PID:-}" ]; then
+  kill -TERM "${RACE_TARGET_PID}" 2>/dev/null || true
+fi
+cat <<'OUT'
+COMMAND   PID  USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+node    12345 user    4u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:54321->93.184.216.34:443 (ESTABLISHED)
+OUT
+exit 0""",
+    )
+    race_body = """
+sleep 10 &
+target_pid=$!
+export RACE_TARGET_PID="${target_pid}"
+rc=0
+audit_loopback_only "${target_pid}" "test-violation-after-exit" || rc=$?
+wait "${target_pid}" 2>/dev/null || true
+exit "${rc}"
+"""
+    race_res = _run_smoke_fn(repo_root, race_body, path_prefix=str(race_bin))
+    assert race_res.returncode == 1
+    assert "non-loopback" in race_res.stderr
 
 
 def test_smoke_audit_loopback_only_allows_strictly_loopback_and_zero_sockets(
@@ -545,6 +576,107 @@ def test_laya_fallback_without_sandbox_and_without_lsof_fails_closed(repo_root: 
     res = _run_smoke_fn(repo_root, "SANDBOX_STRICT_OK=0\nrun_laya_smoke")
     assert res.returncode != 0
     assert "fail-closed" in res.stderr
+
+
+def test_laya_fallback_audit_failure_after_target_exit_fails_closed(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    """B1 regression: check 1 returns 0, check 2 returns 1 after target exits -> MUST fail-closed."""
+    fake_bin = tmp_path / "bin"
+    _write_fake_lsof(fake_bin, "exit 1")
+
+    payload_file = tmp_path / "payload.json"
+    payload_file.write_text("{}", encoding="utf-8")
+
+    # Scenario A: 1st audit passes (0), 2nd audit detects violation (1) after target exits cleanly (exit 0).
+    # Must fail-closed (rc == 1), must NOT report passed, and must NOT enter validate_smoke_response.
+    release_fail = tmp_path / "release_fail"
+    count_fail = tmp_path / "count_fail"
+    count_fail.write_text("0\n", encoding="utf-8")
+    exited_marker = tmp_path / "target_exited_before_return"
+    fail_body = f"""
+SANDBOX_STRICT_OK=0
+SCRATCH_DIR='{tmp_path}'
+PAYLOAD_FILE='{payload_file}'
+node() {{
+  while [ ! -f '{release_fail}' ]; do
+    sleep 0.01
+  done
+  echo '{{}}'
+  return 0
+}}
+audit_loopback_only() {{
+  local pid="$1"
+  local c
+  c="$(cat '{count_fail}')"
+  c=$((c + 1))
+  echo "${{c}}" > '{count_fail}'
+  if [ "${{c}}" -eq 1 ]; then
+    return 0
+  fi
+  : > '{release_fail}'
+  local i=0
+  while [ "$i" -lt 100 ] && kill -0 "${{pid}}" 2>/dev/null; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+  if ! kill -0 "${{pid}}" 2>/dev/null; then
+    echo "exited" > '{exited_marker}'
+  fi
+  echo "AUDIT: external socket detected; returning 1 after target exit" >&2
+  return 1
+}}
+validate_smoke_response() {{
+  echo "VALIDATOR_REACHED"
+}}
+run_laya_smoke
+"""
+    fail_res = _run_smoke_fn(repo_root, fail_body, path_prefix=str(fake_bin))
+    assert fail_res.returncode == 1, f"expected fail-closed exit 1, got {fail_res.returncode}\nstdout={fail_res.stdout}\nstderr={fail_res.stderr}"
+    assert count_fail.read_text(encoding="utf-8").strip() == "2"
+    assert exited_marker.is_file(), "target process should have exited before audit_loopback_only returned 1"
+    assert "AUDIT: external socket detected" in fail_res.stderr
+    assert "Fallback live network audit passed" not in fail_res.stderr
+    assert "VALIDATOR_REACHED" not in fail_res.stdout
+
+    # Scenario B: 1st audit passes (0), 2nd audit observes natural process exit before lsof (3).
+    # Must pass and reach validate_smoke_response.
+    release_ok = tmp_path / "release_ok"
+    count_ok = tmp_path / "count_ok"
+    count_ok.write_text("0\n", encoding="utf-8")
+    ok_body = f"""
+SANDBOX_STRICT_OK=0
+SCRATCH_DIR='{tmp_path}'
+PAYLOAD_FILE='{payload_file}'
+node() {{
+  while [ ! -f '{release_ok}' ]; do
+    sleep 0.01
+  done
+  echo '{{}}'
+  return 0
+}}
+audit_loopback_only() {{
+  local pid="$1"
+  local c
+  c="$(cat '{count_ok}')"
+  c=$((c + 1))
+  echo "${{c}}" > '{count_ok}'
+  if [ "${{c}}" -eq 1 ]; then
+    return 0
+  fi
+  : > '{release_ok}'
+  return 3
+}}
+validate_smoke_response() {{
+  echo "VALIDATOR_REACHED"
+}}
+run_laya_smoke
+"""
+    ok_res = _run_smoke_fn(repo_root, ok_body, path_prefix=str(fake_bin))
+    assert ok_res.returncode == 0, f"expected exit 0 on natural exit (rc=3), got {ok_res.returncode}\nstderr={ok_res.stderr}"
+    assert count_ok.read_text(encoding="utf-8").strip() == "2"
+    assert "Fallback live network audit passed (1 checks)." in ok_res.stderr
+    assert "VALIDATOR_REACHED" in ok_res.stdout
 
 
 def test_kev_checkpoint_revisions_pinned_and_shared(repo_root: Path) -> None:

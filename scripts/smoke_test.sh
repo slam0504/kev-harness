@@ -144,6 +144,10 @@ if bad_lines:
 PY
 }
 
+# Exit codes for audit_loopback_only:
+#   0: target process is alive and all IP sockets (local & remote) are loopback (or 0 IP sockets, no lsof errors)
+#   3: ONLY when ! kill -0 "$root_pid" is confirmed BEFORE running lsof (process already exited naturally)
+#   1: any security violation (non-loopback/wildcard/unparseable socket) or tool/audit error (never returns 3 after lsof)
 audit_loopback_only() {
   local root_pid="${1:-}"
   local label="${2:-audit}"
@@ -153,9 +157,15 @@ audit_loopback_only() {
     kevh_log_error "[${label}] lsof unavailable; cannot audit network sockets (fail-closed)."
     return 1
   fi
-  if [ -z "${root_pid}" ] || ! kill -0 "${root_pid}" 2>/dev/null; then
-    kevh_log_error "[${label}] Target process (pid=${root_pid:-unset}) is not running; cannot audit sockets (fail-closed)."
+  if [ -z "${root_pid}" ]; then
+    kevh_log_error "[${label}] Target process PID is unset; cannot audit sockets (fail-closed)."
     return 1
+  fi
+  if ! kill -0 "${root_pid}" 2>/dev/null; then
+    if [ "${quiet}" -eq 0 ]; then
+      kevh_log_error "[${label}] Target process (pid=${root_pid}) is not running; cannot audit sockets."
+    fi
+    return 3
   fi
 
   local pids
@@ -182,16 +192,21 @@ audit_loopback_only() {
     rm -f "${stdout_file}" "${stderr_file}"
     return 1
   fi
-  if [ "${lsof_rc}" -eq 1 ] && [ ! -s "${stdout_file}" ]; then
+  if [ "${lsof_rc}" -eq 1 ]; then
+    if [ ! -s "${stdout_file}" ]; then
+      rm -f "${stdout_file}" "${stderr_file}"
+      if ! kill -0 "${root_pid}" 2>/dev/null; then
+        kevh_log_error "[${label}] Target process (pid=${root_pid}) exited before/during socket audit (fail-closed)."
+        return 1
+      fi
+      if [ "${quiet}" -eq 0 ]; then
+        kevh_log_info "[${label}] Network audit: 0 open IP sockets."
+      fi
+      return 0
+    fi
+    kevh_log_error "[${label}] lsof exited 1 with non-empty stdout (fail-closed)."
     rm -f "${stdout_file}" "${stderr_file}"
-    if ! kill -0 "${root_pid}" 2>/dev/null; then
-      kevh_log_error "[${label}] Target process (pid=${root_pid}) exited before/during socket audit (fail-closed)."
-      return 1
-    fi
-    if [ "${quiet}" -eq 0 ]; then
-      kevh_log_info "[${label}] Network audit: 0 open IP sockets."
-    fi
-    return 0
+    return 1
   fi
 
   if ! _parse_lsof_loopback "${stdout_file}"; then
@@ -208,6 +223,7 @@ audit_loopback_only() {
   if [ "${quiet}" -eq 0 ]; then
     kevh_log_info "[${label}] Network audit passed: all sockets strictly loopback (127.0.0.1/::1/localhost)."
   fi
+  return 0
 }
 
 validate_smoke_response() {
@@ -323,31 +339,37 @@ run_laya_smoke() {
     fi
     node "${runner}" --input "${PAYLOAD_FILE}" >"${out_file}" &
     local laya_pid="$!"
-    local audit_count=0
+    local audit_checks=0
+    local audit_failed=0
+    local rc=0
     local laya_rc=0
     while kill -0 "${laya_pid}" 2>/dev/null; do
-      if audit_loopback_only "${laya_pid}" "${label}" 1; then
-        audit_count=$((audit_count + 1))
+      rc=0
+      audit_loopback_only "${laya_pid}" "${label}" 1 || rc=$?
+      if [ "${rc}" -eq 0 ]; then
+        audit_checks=$((audit_checks + 1))
+      elif [ "${rc}" -eq 3 ]; then
+        break
       else
-        if kill -0 "${laya_pid}" 2>/dev/null; then
-          kevh_log_error "[${label}] Live network audit failed during Laya fallback execution (fail-closed)."
-          kill -TERM "${laya_pid}" 2>/dev/null || true
-          wait "${laya_pid}" 2>/dev/null || true
-          return 1
-        fi
+        audit_failed=1
+        kevh_log_error "[${label}] Live network audit failed during Laya fallback execution (rc=${rc}, fail-closed)."
+        kill -TERM "${laya_pid}" 2>/dev/null || true
         break
       fi
       sleep 0.05
     done
     wait "${laya_pid}" || laya_rc=$?
+    if [ "${audit_failed}" -ne 0 ]; then
+      return 1
+    fi
     if [ "${laya_rc}" -ne 0 ]; then
       return "${laya_rc}"
     fi
-    if [ "${audit_count}" -lt 1 ]; then
+    if [ "${audit_checks}" -lt 1 ]; then
       kevh_log_error "[${label}] No live network audit completed while Laya was running without sandbox-exec (fail-closed)."
       return 1
     fi
-    kevh_log_info "[${label}] Fallback live network audit passed (${audit_count} checks)."
+    kevh_log_info "[${label}] Fallback live network audit passed (${audit_checks} checks)."
   fi
 
   validate_smoke_response "${label}" "laya_onnx_batch" "${out_file}"

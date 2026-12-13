@@ -119,9 +119,26 @@ PY="$(_kevh_python)"
 LAYA_PROBE_JSON="$(
   HF_HUB_OFFLINE=1 node --input-type=module - "${REPO_ROOT}" "${TARGET_DIR}" <<'MJS'
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+
+async function sha256File(filePath) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) {
+    hash.update(chunk);
+  }
+  return hash.digest("hex");
+}
+
+const BUNDLE_FILES = [
+  "laya.onnx",
+  "laya.onnx.data",
+  "laya_config.json",
+  "tokenizer/tokenizer.json",
+  "tokenizer/tokenizer_config.json",
+];
 
 const [repoRoot, targetDir] = process.argv.slice(2);
 const layaPkg = JSON.parse(
@@ -135,8 +152,12 @@ const layaMod = await import(
 );
 const { Laya } = layaMod;
 
+const bundleSha256 = {};
+for (const rel of BUNDLE_FILES) {
+  bundleSha256[rel] = await sha256File(path.join(targetDir, rel));
+}
 const configRaw = await readFile(path.join(targetDir, "laya_config.json"));
-const configSha256 = createHash("sha256").update(configRaw).digest("hex");
+const configSha256 = bundleSha256["laya_config.json"];
 const configObj = JSON.parse(configRaw.toString("utf8"));
 const onnxSize = (await stat(path.join(targetDir, "laya.onnx"))).size;
 const dataSize = (await stat(path.join(targetDir, "laya.onnx.data"))).size;
@@ -190,6 +211,7 @@ process.stdout.write(
     has_answer_confidence_all_primitives: hasAnswerConfidence,
     score_separate_from_answer_confidence: scoreSeparateFromConfidence,
     laya_config_sha256: configSha256,
+    bundle_sha256: bundleSha256,
     max_len: configObj.max_len ?? null,
     head_max_len: configObj.head_max_len ?? null,
     bundle_bytes: {
@@ -244,6 +266,7 @@ manifest["laya"] = {
     "model_source": f"hf:{laya_repo}/{laya_subfolder}@{laya_revision}",
     "local_model_dir_rel": ".models/laya-multilingual",
     "laya_config_sha256": probe["laya_config_sha256"],
+    "bundle_sha256": probe["bundle_sha256"],
     "max_len": probe["max_len"],
     "head_max_len": probe["head_max_len"],
     "bundle_bytes": probe["bundle_bytes"],
