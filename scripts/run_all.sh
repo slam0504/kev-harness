@@ -63,18 +63,6 @@ Exit codes:
 EOF
 }
 
-_kevh_canon_path() {
-  local target="$1"
-  local dir base
-  dir="$(dirname "${target}")"
-  base="$(basename "${target}")"
-  if [ -d "${dir}" ]; then
-    (cd "${dir}" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "${base}") || printf '%s\n' "${target}"
-  else
-    printf '%s\n' "${target}"
-  fi
-}
-
 BASELINE_RAW="${DEFAULT_BASELINE}"
 SKIP_SMOKE=0
 
@@ -111,22 +99,28 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ -L "${SCRATCH_DIR}" ]; then
+  kevh_die 2 "Scratch directory must not be a symlink: ${SCRATCH_DIR}"
+fi
+if [ -e "${SCRATCH_DIR}" ] && [ ! -d "${SCRATCH_DIR}" ]; then
+  kevh_die 2 "Scratch path exists and is not a directory: ${SCRATCH_DIR}"
+fi
 mkdir -p "${SCRATCH_DIR}"
+
+if [ -L "${RUN_START_SNAPSHOT}" ]; then
+  kevh_die 2 "Run-start snapshot path must not be a symlink: ${RUN_START_SNAPSHOT}"
+fi
+if [ -e "${RUN_START_SNAPSHOT}" ] && [ ! -f "${RUN_START_SNAPSHOT}" ]; then
+  kevh_die 2 "Run-start snapshot path exists and is not a regular file: ${RUN_START_SNAPSHOT}"
+fi
 
 case "${BASELINE_RAW}" in
   /*) BASELINE_CANDIDATE="${BASELINE_RAW}" ;;
   *)  BASELINE_CANDIDATE="${REPO_ROOT}/${BASELINE_RAW}" ;;
 esac
 
-BASELINE_PATH="$(_kevh_canon_path "${BASELINE_CANDIDATE}")"
-RUN_START_CANON="$(_kevh_canon_path "${RUN_START_SNAPSHOT}")"
-
-if [ "${BASELINE_PATH}" = "${RUN_START_CANON}" ]; then
-  kevh_die 2 "--baseline must not point to .scratch/ro-run-start.json: ${BASELINE_RAW}"
-fi
-
-if [ ! -f "${BASELINE_PATH}" ]; then
-  kevh_die 2 "Baseline file does not exist or is not a regular file: ${BASELINE_PATH}"
+if [ ! -f "${BASELINE_CANDIDATE}" ]; then
+  kevh_die 2 "Baseline file does not exist or is not a regular file: ${BASELINE_CANDIDATE}"
 fi
 
 PYTEST_BIN="${KEVH_RUN_ALL_PYTEST_BIN:-${REPO_ROOT}/.venv/bin/pytest}"
@@ -136,14 +130,62 @@ VERIFY_SPECS_SCRIPT="${KEVH_RUN_ALL_VERIFY_SPECS_SCRIPT:-${REPO_ROOT}/scripts/ve
 SECRET_SCAN_SCRIPT="${KEVH_RUN_ALL_SECRET_SCAN_SCRIPT:-${REPO_ROOT}/scripts/secret_scan.py}"
 CHECK_READONLY_SCRIPT="${KEVH_RUN_ALL_CHECK_READONLY_SCRIPT:-${REPO_ROOT}/scripts/check_readonly.sh}"
 
-if [ -n "${KEVH_RUN_ALL_PYTHON_BIN:-}" ]; then
-  PYTHON_BIN="${KEVH_RUN_ALL_PYTHON_BIN}"
-elif [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
+if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
   PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
 elif command -v python3 >/dev/null 2>&1; then
   PYTHON_BIN="$(command -v python3)"
 else
   kevh_die 1 "python3 interpreter not found."
+fi
+VERIFY_PYTHON_BIN="${KEVH_RUN_ALL_PYTHON_BIN:-${PYTHON_BIN}}"
+
+guard_rc=0
+BASELINE_PATH="$("${PYTHON_BIN}" - "${BASELINE_CANDIDATE}" "${RUN_START_SNAPSHOT}" "${SCRATCH_DIR}" <<'PY'
+import os
+import sys
+
+baseline_path = sys.argv[1]
+run_start_path = sys.argv[2]
+scratch_dir = sys.argv[3]
+
+if os.path.islink(scratch_dir):
+    print(f"[ERROR] Scratch directory must not be a symlink: {scratch_dir}", file=sys.stderr)
+    sys.exit(2)
+
+if os.path.islink(run_start_path):
+    print(f"[ERROR] Run-start snapshot path must not be a symlink: {run_start_path}", file=sys.stderr)
+    sys.exit(2)
+
+baseline_real = os.path.realpath(baseline_path)
+run_start_real = os.path.realpath(run_start_path)
+
+if baseline_real == run_start_real:
+    print(
+        f"[ERROR] --baseline must not resolve to .scratch/ro-run-start.json ({run_start_real}): {baseline_path}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if os.path.exists(run_start_path) and os.path.samefile(baseline_path, run_start_path):
+    print(
+        f"[ERROR] --baseline and .scratch/ro-run-start.json refer to the same file: {baseline_path}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if not os.path.isfile(baseline_real):
+    print(f"[ERROR] Baseline file does not exist or is not a regular file: {baseline_real}", file=sys.stderr)
+    sys.exit(2)
+
+print(baseline_real)
+PY
+)" || guard_rc=$?
+
+if [ "${guard_rc}" -ne 0 ]; then
+  if [ "${guard_rc}" -eq 2 ]; then
+    exit 2
+  fi
+  kevh_die 2 "Baseline/snapshot path validation failed (exit=${guard_rc})."
 fi
 
 STEP_NAMES=()
@@ -225,7 +267,7 @@ fi
 # 4. verify_benchmark
 run_step_banner 4 "verify_benchmark"
 step_rc=0
-"${PYTHON_BIN}" "${VERIFY_BENCH_SCRIPT}" "${REPO_ROOT}/reports/phase1-ece-benchmark.json" || step_rc=$?
+"${VERIFY_PYTHON_BIN}" "${VERIFY_BENCH_SCRIPT}" "${REPO_ROOT}/reports/phase1-ece-benchmark.json" || step_rc=$?
 if [ "${step_rc}" -eq 0 ]; then
   record_step "verify_benchmark" "PASS" "${step_rc}"
 else
@@ -236,7 +278,7 @@ fi
 # 5. verify_spec_workflow_rag
 run_step_banner 5 "verify_spec_workflow_rag"
 step_rc=0
-"${PYTHON_BIN}" "${VERIFY_SPECS_SCRIPT}" --spec workflow-rag || step_rc=$?
+"${VERIFY_PYTHON_BIN}" "${VERIFY_SPECS_SCRIPT}" --spec workflow-rag || step_rc=$?
 if [ "${step_rc}" -eq 0 ]; then
   record_step "verify_spec_workflow_rag" "PASS" "${step_rc}"
 else
@@ -247,7 +289,7 @@ fi
 # 6. verify_spec_gas_review_pr
 run_step_banner 6 "verify_spec_gas_review_pr"
 step_rc=0
-"${PYTHON_BIN}" "${VERIFY_SPECS_SCRIPT}" --spec gas-review-pr || step_rc=$?
+"${VERIFY_PYTHON_BIN}" "${VERIFY_SPECS_SCRIPT}" --spec gas-review-pr || step_rc=$?
 if [ "${step_rc}" -eq 0 ]; then
   record_step "verify_spec_gas_review_pr" "PASS" "${step_rc}"
 else
@@ -262,7 +304,7 @@ if [ ! -f "${URL_ALLOWLIST_PATH}" ]; then
   kevh_log_error "URL allowlist file does not exist or is not a regular file: ${URL_ALLOWLIST_PATH}"
   step_rc=2
 else
-  "${PYTHON_BIN}" "${SECRET_SCAN_SCRIPT}" \
+  "${VERIFY_PYTHON_BIN}" "${SECRET_SCAN_SCRIPT}" \
     --root "${REPO_ROOT}" \
     --exclude "vendor,.models,node_modules,.scratch,.venv,.agent,.remember" \
     --url-allowlist "${URL_ALLOWLIST_PATH}" || step_rc=$?

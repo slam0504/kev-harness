@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -9,6 +11,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+from typing import Iterator
 
 import pytest
 
@@ -157,6 +160,26 @@ def _read_calls(log_file: Path) -> list[str]:
     if not log_file.is_file():
         return []
     return [line.strip() for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@contextlib.contextmanager
+def _preserve_run_start_snapshot(repo_root: Path) -> Iterator[Path]:
+    """Back up any existing .scratch/ro-run-start.json and restore it on exit."""
+    scratch_dir = repo_root / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    run_start = scratch_dir / "ro-run-start.json"
+    had_symlink = run_start.is_symlink()
+    orig_link_target = os.readlink(run_start) if had_symlink else None
+    orig_bytes = run_start.read_bytes() if (not had_symlink and run_start.is_file()) else None
+    try:
+        yield run_start
+    finally:
+        if run_start.is_symlink() or run_start.exists():
+            run_start.unlink()
+        if had_symlink and orig_link_target is not None:
+            os.symlink(orig_link_target, run_start)
+        elif orig_bytes is not None:
+            run_start.write_bytes(orig_bytes)
 
 
 def test_run_all_shell_syntax_and_executable(repo_root: Path) -> None:
@@ -317,6 +340,120 @@ def test_run_all_rejects_baseline_pointing_to_ro_run_start(
     res = _run_all(repo_root, ["--baseline", ".scratch/ro-run-start.json"], env)
     assert res.returncode == 2
     assert _read_calls(log_file) == []
+
+
+def test_run_all_rejects_baseline_symlink_pointing_to_ro_run_start(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    with _preserve_run_start_snapshot(repo_root) as run_start:
+        if run_start.is_symlink() or run_start.exists():
+            run_start.unlink()
+        run_start.write_text(
+            json.dumps({"schema_version": 2, "repos": {"sentinel": "run_start"}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        before_bytes = run_start.read_bytes()
+        before_sha256 = hashlib.sha256(before_bytes).hexdigest()
+
+        symlink_baseline = tmp_path / "baseline-to-run-start.json"
+        os.symlink(run_start, symlink_baseline)
+        env, log_file, _ = _setup_stubs(tmp_path, repo_root, baseline_path=symlink_baseline)
+
+        res = _run_all(repo_root, ["--baseline", str(symlink_baseline)], env)
+        assert res.returncode == 2
+        calls = _read_calls(log_file)
+        assert calls == []
+        assert not any("check_readonly:snapshot" in c for c in calls)
+        after_bytes = run_start.read_bytes()
+        assert after_bytes == before_bytes
+        assert hashlib.sha256(after_bytes).hexdigest() == before_sha256
+
+
+def test_run_all_rejects_ro_run_start_symlink_pointing_to_baseline(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    env, log_file, baseline_path = _setup_stubs(tmp_path, repo_root)
+    before_bytes = baseline_path.read_bytes()
+    before_sha256 = hashlib.sha256(before_bytes).hexdigest()
+
+    with _preserve_run_start_snapshot(repo_root) as run_start:
+        if run_start.is_symlink() or run_start.exists():
+            run_start.unlink()
+        os.symlink(baseline_path, run_start)
+
+        res = _run_all(repo_root, ["--baseline", str(baseline_path)], env)
+        assert res.returncode == 2
+        calls = _read_calls(log_file)
+        assert calls == []
+        assert not any("check_readonly:snapshot" in c for c in calls)
+        after_bytes = baseline_path.read_bytes()
+        assert after_bytes == before_bytes
+        assert hashlib.sha256(after_bytes).hexdigest() == before_sha256
+
+
+def test_run_all_rejects_ro_run_start_hardlink_to_baseline(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    with _preserve_run_start_snapshot(repo_root) as run_start:
+        if run_start.is_symlink() or run_start.exists():
+            run_start.unlink()
+
+        fallback_baseline = repo_root / ".scratch" / "test-hardlink-baseline.json"
+        env, log_file, baseline_path = _setup_stubs(tmp_path, repo_root)
+        try:
+            try:
+                os.link(baseline_path, run_start)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                fallback_baseline.write_bytes(baseline_path.read_bytes())
+                baseline_path = fallback_baseline
+                os.link(baseline_path, run_start)
+
+            assert os.path.samefile(baseline_path, run_start)
+            before_bytes = baseline_path.read_bytes()
+            before_sha256 = hashlib.sha256(before_bytes).hexdigest()
+
+            res = _run_all(repo_root, ["--baseline", str(baseline_path)], env)
+            assert res.returncode == 2
+            calls = _read_calls(log_file)
+            assert calls == []
+            assert not any("check_readonly:snapshot" in c for c in calls)
+            after_bytes = baseline_path.read_bytes()
+            assert after_bytes == before_bytes
+            assert hashlib.sha256(after_bytes).hexdigest() == before_sha256
+        finally:
+            if fallback_baseline.exists():
+                fallback_baseline.unlink()
+
+
+def test_run_all_readonly_snapshot_failure_with_stale_file_exits_1(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    env, log_file, baseline_path = _setup_stubs(tmp_path, repo_root)
+    env["KEVH_STUB_RC_SNAPSHOT"] = "1"
+
+    with _preserve_run_start_snapshot(repo_root) as run_start:
+        if run_start.is_symlink() or run_start.exists():
+            run_start.unlink()
+        run_start.write_text(
+            json.dumps({"schema_version": 2, "stale": True}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        res = _run_all(repo_root, ["--baseline", str(baseline_path)], env)
+        assert res.returncode == 1
+        combined = res.stdout + "\n" + res.stderr
+        assert "[FAIL] readonly_snapshot" in combined
+        assert "readonly_snapshot" in combined
+
+        calls = _read_calls(log_file)
+        assert len(calls) == 9
+        assert calls[0].startswith("check_readonly:snapshot ")
 
 
 def test_run_all_unknown_arg_exits_2_and_help_exits_0(
