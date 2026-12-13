@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import ast
 import hashlib
 import json
 import re
@@ -115,6 +116,43 @@ _SECONDARY_SPIKE06_SOURCES: tuple[str, ...] = (
     "REPORT.md",
     "docs/05-routing.md",
 )
+
+_TW_ADAPTER_ALIAS = "rag-harness"
+_TW_ADAPTER_REL = "setup/rag-lib/teamwork/tw_adapter.py"
+_EXPECTED_TW_ROLES: tuple[str, ...] = (
+    "explorer",
+    "planner",
+    "builder",
+    "auditor",
+    "sentinel",
+)
+_EXPECTED_PAYLOAD_KEY_TYPES: dict[str, str] = {
+    "query": "object",
+    "result": "string",
+    "index": "object",
+    "hits": "array",
+    "constraints": "array",
+    "excluded": "array",
+    "warnings": "array",
+    "checked": "array",
+    "failures": "array",
+    "citations": "array",
+    "profile": "string",
+    "violations": "array",
+    "violation_codes": "array",
+}
+_EXPECTED_PAYLOAD_ARRAY_ITEM_TYPES: dict[str, str] = {
+    "hits": "object",
+    "constraints": "object",
+    "excluded": "object",
+    "warnings": "object",
+    "checked": "object",
+    "failures": "object",
+    "citations": "string",
+    "violations": "object",
+    "violation_codes": "string",
+}
+_FENCE_OPEN_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 
 def _validate_ah05_json_file(
@@ -357,6 +395,369 @@ def _verify_ah05_raw_evidence(
     return ("MISSING_RAW_EVIDENCE", primary_meta, errors)
 
 
+def _extract_tw_adapter_role_payloads(tw_adapter_path: Path) -> dict[str, tuple[str, ...]]:
+    """Extract emitted payload keys per role from tw_adapter.py via Python AST."""
+    source = tw_adapter_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(tw_adapter_path))
+
+    role_payloads: dict[str, tuple[str, ...]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        is_emit_call = (
+            isinstance(node.func, ast.Name) and node.func.id == "_emit_role_result"
+        ) or (
+            isinstance(node.func, ast.Attribute) and node.func.attr == "_emit_role_result"
+        )
+        if not is_emit_call:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        role_node = node.args[0] if len(node.args) >= 1 else kw_map.get("role")
+        payload_node = node.args[2] if len(node.args) >= 3 else kw_map.get("payload")
+
+        if not (isinstance(role_node, ast.Constant) and isinstance(role_node.value, str)):
+            raise ValueError(
+                f"Non-literal role argument in _emit_role_result() at {tw_adapter_path}:{node.lineno}"
+            )
+        role_name = role_node.value
+        if not isinstance(payload_node, ast.Dict):
+            raise ValueError(
+                f"Non-dict payload literal for role {role_name!r} at {tw_adapter_path}:{node.lineno}"
+            )
+
+        keys: list[str] = []
+        for key_node in payload_node.keys:
+            if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)):
+                raise ValueError(
+                    f"Non-literal dict key in _emit_role_result({role_name!r}) at "
+                    f"{tw_adapter_path}:{node.lineno}"
+                )
+            keys.append(key_node.value)
+
+        if role_name in role_payloads:
+            raise ValueError(
+                f"Duplicate _emit_role_result({role_name!r}) call at {tw_adapter_path}:{node.lineno}"
+            )
+        role_payloads[role_name] = tuple(dict.fromkeys(keys))
+
+    missing_roles = [r for r in _EXPECTED_TW_ROLES if r not in role_payloads]
+    if missing_roles:
+        raise ValueError(
+            f"Missing _emit_role_result() call(s) in {tw_adapter_path}: {', '.join(missing_roles)}"
+        )
+    return role_payloads
+
+
+def _extract_adapter_output_schemas(
+    text: str,
+) -> tuple[list[tuple[int, dict[str, Any]]], list[str]]:
+    """Extract ```json fenced blocks defining Adapter Output Schema ('role' + 'payload')."""
+    schemas: list[tuple[int, dict[str, Any]]] = []
+    errors: list[str] = []
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_info = ""
+    start_line = 0
+    buf: list[str] = []
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        fence_match = _FENCE_OPEN_CLOSE_RE.match(raw_line)
+        if fence_match:
+            marker = fence_match.group(1)
+            rest = fence_match.group(2).strip()
+            ch = marker[0]
+            mlen = len(marker)
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+                fence_len = mlen
+                fence_info = rest.split()[0].lower() if rest else ""
+                start_line = line_no
+                buf = []
+                continue
+            if ch == fence_char and mlen >= fence_len and not rest:
+                in_fence = False
+                if fence_info == "json":
+                    block_text = "\n".join(buf)
+                    try:
+                        parsed = json.loads(block_text)
+                    except json.JSONDecodeError as exc:
+                        if '"payload"' in block_text and '"role"' in block_text:
+                            errors.append(
+                                f"Invalid JSON in Adapter Output Schema block at line {start_line}: {exc}"
+                            )
+                    else:
+                        if isinstance(parsed, dict) and isinstance(
+                            parsed.get("properties"), dict
+                        ):
+                            props = parsed["properties"]
+                            if "payload" in props and "role" in props:
+                                schemas.append((start_line, parsed))
+                fence_char = ""
+                fence_len = 0
+                fence_info = ""
+                buf = []
+                continue
+        if in_fence:
+            buf.append(raw_line)
+
+    return (schemas, errors)
+
+
+def _validate_payload_prop_types(
+    props: dict[str, Any],
+    context_label: str,
+) -> list[str]:
+    """Validate known upstream payload property types and array item types."""
+    errors: list[str] = []
+    for key, prop_def in props.items():
+        if key not in _EXPECTED_PAYLOAD_KEY_TYPES:
+            continue
+        expected_type = _EXPECTED_PAYLOAD_KEY_TYPES[key]
+        actual_type = prop_def.get("type") if isinstance(prop_def, dict) else None
+        if actual_type != expected_type:
+            errors.append(
+                f"{context_label} field {key!r} has type {actual_type!r}, expected {expected_type!r}."
+            )
+        if expected_type == "array":
+            expected_item_type = _EXPECTED_PAYLOAD_ARRAY_ITEM_TYPES[key]
+            items_def = prop_def.get("items") if isinstance(prop_def, dict) else None
+            if not isinstance(items_def, dict):
+                errors.append(
+                    f"{context_label} array field {key!r} must define an 'items' object "
+                    f"with type {expected_item_type!r}."
+                )
+            else:
+                actual_item_type = items_def.get("type")
+                if actual_item_type != expected_item_type:
+                    errors.append(
+                        f"{context_label} array field {key!r} items.type is {actual_item_type!r}, "
+                        f"expected {expected_item_type!r}."
+                    )
+        if key == "result" and isinstance(prop_def, dict) and "enum" in prop_def:
+            enum_vals = prop_def.get("enum")
+            if not isinstance(enum_vals, list) or not {"HITS", "NO_HITS"}.issubset(
+                set(enum_vals)
+            ):
+                errors.append(
+                    f"{context_label} field 'result' enum {enum_vals!r} must include 'HITS' and 'NO_HITS'."
+                )
+    return errors
+
+
+def _validate_single_adapter_schema(
+    schema: dict[str, Any],
+    role_payloads: dict[str, tuple[str, ...]],
+) -> list[str]:
+    """Validate one Adapter Output JSON Schema against tw_adapter.py role payloads."""
+    errors: list[str] = []
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return ["Adapter Output Schema must define a 'properties' object."]
+
+    role_schema = props.get("role")
+    role_enum = role_schema.get("enum") if isinstance(role_schema, dict) else None
+    if not isinstance(role_enum, list):
+        errors.append("Adapter Output Schema properties.role must define an 'enum' list.")
+    else:
+        missing_enum_roles = [r for r in role_payloads if r not in role_enum]
+        if missing_enum_roles:
+            errors.append(
+                "Adapter Output Schema properties.role.enum missing upstream role(s): "
+                + ", ".join(missing_enum_roles)
+            )
+
+    payload_schema = props.get("payload")
+    if not isinstance(payload_schema, dict):
+        errors.append("Adapter Output Schema properties.payload must be an object schema.")
+        return errors
+
+    payload_props = payload_schema.get("properties")
+    if not isinstance(payload_props, dict):
+        errors.append("Adapter Output Schema properties.payload must define a 'properties' object.")
+    else:
+        if payload_schema.get("additionalProperties") is False:
+            for role_name in _EXPECTED_TW_ROLES:
+                upstream_keys = role_payloads.get(role_name, ())
+                missing_keys = [k for k in upstream_keys if k not in payload_props]
+                if missing_keys:
+                    errors.append(
+                        f"Adapter Output Schema properties.payload sets additionalProperties: false "
+                        f"but omits upstream {role_name!r} field(s): {', '.join(missing_keys)}"
+                    )
+        errors.extend(
+            _validate_payload_prop_types(payload_props, "Adapter Output Schema properties.payload")
+        )
+
+    if "allOf" not in schema:
+        errors.append(
+            "Adapter Output Schema must define top-level 'allOf' covering all upstream roles."
+        )
+        return errors
+
+    all_of = schema.get("allOf")
+    if not isinstance(all_of, list):
+        errors.append("Adapter Output Schema 'allOf' must be a list.")
+        return errors
+
+    role_branches: dict[str, dict[str, Any]] = {}
+    for idx, branch in enumerate(all_of):
+        if not isinstance(branch, dict):
+            continue
+        if_obj = branch.get("if")
+        if_props = if_obj.get("properties") if isinstance(if_obj, dict) else None
+        if_role = if_props.get("role") if isinstance(if_props, dict) else None
+        if not isinstance(if_role, dict) or "const" not in if_role:
+            continue
+
+        role_const = if_role.get("const")
+        if not isinstance(role_const, str):
+            errors.append(f"Adapter Output Schema allOf[{idx}] role.const must be a string.")
+            continue
+        if role_const not in role_payloads:
+            errors.append(
+                f"Adapter Output Schema allOf[{idx}] references unknown role {role_const!r}."
+            )
+            continue
+        if role_const in role_branches:
+            errors.append(
+                f"Adapter Output Schema allOf has duplicate branch for role {role_const!r}."
+            )
+            continue
+        role_branches[role_const] = branch
+
+        then_obj = branch.get("then")
+        then_props = then_obj.get("properties") if isinstance(then_obj, dict) else None
+        then_payload = then_props.get("payload") if isinstance(then_props, dict) else None
+        if not isinstance(then_payload, dict):
+            errors.append(
+                f"Adapter Output Schema allOf branch for role {role_const!r} must define "
+                "then.properties.payload."
+            )
+            continue
+
+        upstream_keys = role_payloads[role_const]
+        upstream_set = set(upstream_keys)
+        branch_props = then_payload.get("properties")
+        if then_payload.get("additionalProperties") is False:
+            if not isinstance(branch_props, dict):
+                errors.append(
+                    f"Adapter Output Schema allOf branch for role {role_const!r} sets "
+                    "additionalProperties: false without properties."
+                )
+            else:
+                missing_branch = [k for k in upstream_keys if k not in branch_props]
+                if missing_branch:
+                    errors.append(
+                        f"Adapter Output Schema allOf branch for role {role_const!r} sets "
+                        f"additionalProperties: false but omits upstream field(s): "
+                        f"{', '.join(missing_branch)}"
+                    )
+                extra_branch = sorted(set(branch_props.keys()) - upstream_set)
+                if extra_branch:
+                    errors.append(
+                        f"Adapter Output Schema allOf branch for role {role_const!r} defines "
+                        f"non-upstream field(s) in properties: {', '.join(extra_branch)}"
+                    )
+
+        if isinstance(branch_props, dict):
+            errors.extend(
+                _validate_payload_prop_types(
+                    branch_props,
+                    f"Adapter Output Schema allOf[{role_const}]",
+                )
+            )
+
+        branch_req = then_payload.get("required")
+        if branch_req is None:
+            errors.append(
+                f"Adapter Output Schema allOf branch for role {role_const!r} "
+                "must declare 'required' matching upstream field(s)."
+            )
+        elif not isinstance(branch_req, list) or not all(
+            isinstance(x, str) for x in branch_req
+        ):
+            errors.append(
+                f"Adapter Output Schema allOf branch for role {role_const!r} "
+                "'required' must be a list of strings."
+            )
+        else:
+            req_set = set(branch_req)
+            missing_req = [k for k in upstream_keys if k not in req_set]
+            if missing_req:
+                errors.append(
+                    f"Adapter Output Schema allOf branch for role {role_const!r} "
+                    f"'required' omits upstream field(s): {', '.join(missing_req)}"
+                )
+            extra_req = sorted(req_set - upstream_set)
+            if extra_req:
+                errors.append(
+                    f"Adapter Output Schema allOf branch for role {role_const!r} "
+                    f"'required' includes non-upstream field(s): {', '.join(extra_req)}"
+                )
+
+    missing_allof_roles = [r for r in _EXPECTED_TW_ROLES if r not in role_branches]
+    if missing_allof_roles:
+        errors.append(
+            "Adapter Output Schema allOf missing branch(es) for upstream role(s): "
+            + ", ".join(missing_allof_roles)
+        )
+
+    return errors
+
+
+def _check_adapter_payload_schema_compat(
+    text: str,
+    *,
+    repo_root: Path,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Verify Adapter Output JSON Schema in spec matches tw_adapter.py AST role payloads."""
+    errors: list[str] = []
+    roles_summary: dict[str, list[str]] = {}
+
+    try:
+        tw_adapter_path = _common.resolve_alias_file(
+            _TW_ADAPTER_ALIAS,
+            _TW_ADAPTER_REL,
+            repo_root=repo_root,
+        )
+    except (OSError, KeyError, ValueError) as exc:
+        errors.append(f"Failed to resolve @{_TW_ADAPTER_ALIAS}/{_TW_ADAPTER_REL}: {exc}")
+        return (roles_summary, errors)
+
+    if tw_adapter_path is None:
+        errors.append(
+            f"Upstream adapter file @{_TW_ADAPTER_ALIAS}/{_TW_ADAPTER_REL} does not exist."
+        )
+        return (roles_summary, errors)
+
+    try:
+        role_payloads = _extract_tw_adapter_role_payloads(tw_adapter_path)
+    except (OSError, SyntaxError, ValueError) as exc:
+        errors.append(f"Failed to parse upstream role payloads from {tw_adapter_path.name}: {exc}")
+        return (roles_summary, errors)
+
+    roles_summary = {role: list(keys) for role, keys in role_payloads.items()}
+
+    schemas, parse_errors = _extract_adapter_output_schemas(text)
+    errors.extend(parse_errors)
+    if not schemas:
+        if not parse_errors:
+            errors.append(
+                "Missing Adapter Output JSON Schema fenced block "
+                "(```json defining properties 'role' and 'payload')."
+            )
+        return (roles_summary, errors)
+
+    for _start_line, schema in schemas:
+        errors.extend(_validate_single_adapter_schema(schema, role_payloads))
+
+    return (roles_summary, errors)
+
+
 def check(
     doc_path: Path | str | None = None,
     *,
@@ -448,12 +849,19 @@ def check(
         if t_val not in text:
             errors.append(f"Missing required threshold value {t_val!r} from config/thresholds.json")
 
+    # 7. AST-driven upstream tw_adapter.py role payload compatibility check
+    adapter_roles_checked, adapter_compat_errors = _check_adapter_payload_schema_compat(
+        text, repo_root=base_root
+    )
+    errors.extend(adapter_compat_errors)
+
     return {
         "ok": len(errors) == 0,
         "spec": SPEC_NAME,
         "doc_path": str(target_doc),
         "refs_checked": len(refs),
         "nodes_checked": len(node_ids),
+        "adapter_roles_checked": adapter_roles_checked,
         "raw_rag_json_evidence": raw_rag_json_evidence,
         "raw_rag_json_path": raw_evidence_meta["path"],
         "raw_rag_json_lines": raw_evidence_meta["line_count"],
