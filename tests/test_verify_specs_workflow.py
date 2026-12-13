@@ -1,0 +1,388 @@
+"""Tests for scripts/verify_specs.py and scripts/spec_checks/workflow_rag.py."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import uuid
+
+import pytest
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from spec_checks import _common, workflow_rag  # noqa: E402
+
+
+@pytest.fixture()
+def scratch_dir(repo_root: Path) -> Path:
+    base = repo_root / ".scratch" / f"test-verify-specs-{uuid.uuid4().hex[:8]}"
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        yield base
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _run_verify_specs(
+    repo_root: Path,
+    *args: str,
+    python_exe: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    script = repo_root / "scripts" / "verify_specs.py"
+    exe = python_exe or sys.executable
+    return subprocess.run(
+        [exe, str(script), *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_real_workflow_rag_spec_passes_both_pythons(repo_root: Path) -> None:
+    proc_venv = _run_verify_specs(repo_root, "--spec", "workflow-rag", "--json")
+    assert proc_venv.returncode == 0, proc_venv.stderr
+    payload = json.loads(proc_venv.stdout)
+    assert payload["ok"] is True
+    assert payload["refs_checked"] > 0
+    assert payload["nodes_checked"] >= 18
+    assert payload["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    assert payload["raw_rag_json_lines"] == 5427
+    assert (
+        payload["raw_rag_json_path"]
+        == "tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json"
+    )
+    expected_sha = hashlib.sha256(
+        (repo_root / payload["raw_rag_json_path"]).read_bytes()
+    ).hexdigest()
+    assert payload["raw_rag_json_sha256"] == expected_sha
+    assert (
+        payload["raw_rag_json_index_fingerprint"]
+        == "894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c"
+    )
+
+    py3 = shutil.which("python3")
+    if py3:
+        proc_sys = _run_verify_specs(
+            repo_root, "--spec", "workflow-rag", python_exe=py3
+        )
+        assert proc_sys.returncode == 0, proc_sys.stderr
+
+
+def test_valid_fixture_passes(repo_root: Path) -> None:
+    fixture = (
+        repo_root / "tests" / "fixtures" / "specs" / "workflow_rag" / "valid_spec.md"
+    )
+    proc = _run_verify_specs(repo_root, "--spec", "workflow-rag", "--doc", str(fixture))
+    assert proc.returncode == 0, proc.stderr
+    assert "[OK]" in proc.stdout
+
+    proc_json = _run_verify_specs(
+        repo_root, "--spec", "workflow-rag", "--doc", str(fixture), "--json"
+    )
+    assert proc_json.returncode == 0, proc_json.stderr
+    payload = json.loads(proc_json.stdout)
+    assert payload["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    assert payload["raw_rag_json_lines"] == 5427
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "expected_fragment"),
+    [
+        ("bad_missing_path.md", "does not exist"),
+        ("bad_missing_chinese_path.md", "不存在.sh"),
+        ("bad_unknown_node.md", "WF-99"),
+        ("bad_missing_rollback.md", "Shadow Mode"),
+        ("bad_out_of_bounds_line.md", "out of bounds"),
+        ("bad_out_of_bounds_chinese_line.md", "out of bounds"),
+        ("bad_missing_raw_evidence_disclosure.md", "Missing required AH-05 raw RAG JSON"),
+        ("bad_raw_evidence_unavailable_rejected.md", "RAW_EVIDENCE_UNAVAILABLE"),
+        ("bad_ah05_wrong_lines.md", "expected 5427"),
+        ("bad_ah05_forged_5427_wrong_query.md", "query.text"),
+        ("bad_ah05_forged_zero_fingerprint.md", "non-zero 64-hex"),
+        ("bad_ah05_mismatched_sha256.md", "SHA-256"),
+        ("bad_ah05_mismatched_fingerprint.md", "index.fingerprint"),
+    ],
+)
+def test_bad_fixtures_fail_with_exit_1(
+    repo_root: Path,
+    fixture_name: str,
+    expected_fragment: str,
+) -> None:
+    fixture = (
+        repo_root / "tests" / "fixtures" / "specs" / "workflow_rag" / fixture_name
+    )
+    proc = _run_verify_specs(repo_root, "--spec", "workflow-rag", "--doc", str(fixture))
+    assert proc.returncode == 1
+    assert expected_fragment in proc.stderr
+
+
+def test_abs_user_path_in_spec_fails_with_exit_1(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    valid_text = (
+        repo_root / "tests" / "fixtures" / "specs" / "workflow_rag" / "valid_spec.md"
+    ).read_text(encoding="utf-8")
+    synthetic_abs_path = "/" + "Users/alice/playground/workflow"
+    bad_doc = scratch_dir / "bad_abs_path.md"
+    bad_doc.write_text(
+        valid_text + f"\n- 違規本機路徑：`{synthetic_abs_path}`\n",
+        encoding="utf-8",
+    )
+
+    proc = _run_verify_specs(repo_root, "--spec", "workflow-rag", "--doc", str(bad_doc))
+    assert proc.returncode == 1
+    assert "SEC004" in proc.stderr or "absolute" in proc.stderr.lower()
+
+
+def test_missing_required_heading_fails_with_exit_1(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    valid_text = (
+        repo_root / "tests" / "fixtures" / "specs" / "workflow_rag" / "valid_spec.md"
+    ).read_text(encoding="utf-8")
+    stripped_text = valid_text.replace("## 待驗證假設", "待驗證項目")
+    bad_doc = scratch_dir / "bad_missing_heading.md"
+    bad_doc.write_text(stripped_text, encoding="utf-8")
+
+    proc = _run_verify_specs(repo_root, "--spec", "workflow-rag", "--doc", str(bad_doc))
+    assert proc.returncode == 1
+    assert "待驗證假設" in proc.stderr
+
+
+@pytest.mark.parametrize("bad_spec", ["nope", "../escape", "_common"])
+def test_unknown_or_invalid_spec_returns_exit_2(
+    repo_root: Path,
+    bad_spec: str,
+) -> None:
+    proc = _run_verify_specs(repo_root, "--spec", bad_spec)
+    assert proc.returncode == 2
+
+
+def test_missing_doc_override_returns_exit_2(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    missing_doc = scratch_dir / "missing.md"
+    proc = _run_verify_specs(
+        repo_root, "--spec", "workflow-rag", "--doc", str(missing_doc)
+    )
+    assert proc.returncode == 2
+
+
+def test_common_extract_and_validate_helpers(repo_root: Path) -> None:
+    sample = (
+        "引用 `@workflow/lib/wf-dispatch.sh:108-229` 與 "
+        "`@spike06/docs/05-routing.md:62` 及節點 WF-01、AH-05、GAS-09。\n"
+    )
+    refs = _common.extract_alias_refs(sample)
+    assert len(refs) == 2
+    assert refs[0].alias == "workflow"
+    assert refs[0].rel_path == "lib/wf-dispatch.sh"
+    assert refs[0].start_line == 108
+    assert refs[0].end_line == 229
+    assert _common.validate_alias_refs(refs, repo_root=repo_root) == []
+
+    nodes = _common.extract_node_ids(sample)
+    assert nodes == ["AH-05", "GAS-09", "WF-01"]
+    assert _common.validate_node_ids(nodes, nodes_path=repo_root / "config" / "nodes.json") == []
+
+
+def test_common_unicode_chinese_alias_refs(repo_root: Path) -> None:
+    sample = (
+        "（`@gas-modules-private/m09/程式碼.js:23816-23857`）、"
+        "「@workflow/lib/不存在.sh」，以及"
+        "<@gas-modules-private/m09/程式碼.js:999999>。\n"
+    )
+    refs = _common.extract_alias_refs(sample)
+    assert len(refs) == 3
+
+    assert refs[0].alias == "gas-modules-private"
+    assert refs[0].rel_path == "m09/程式碼.js"
+    assert refs[0].start_line == 23816
+    assert refs[0].end_line == 23857
+    assert _common.validate_alias_refs([refs[0]], repo_root=repo_root) == []
+
+    assert refs[1].alias == "workflow"
+    assert refs[1].rel_path == "lib/不存在.sh"
+    missing_errors = _common.validate_alias_refs([refs[1]], repo_root=repo_root)
+    assert len(missing_errors) == 1
+    assert "不存在.sh" in missing_errors[0]
+    assert "does not exist" in missing_errors[0]
+
+    assert refs[2].alias == "gas-modules-private"
+    assert refs[2].rel_path == "m09/程式碼.js"
+    assert refs[2].start_line == 999999
+    oob_errors = _common.validate_alias_refs([refs[2]], repo_root=repo_root)
+    assert len(oob_errors) == 1
+    assert "out of bounds" in oob_errors[0]
+
+
+def test_workflow_rag_direct_check_reports_stats(repo_root: Path) -> None:
+    result = workflow_rag.check(repo_root=repo_root)
+    assert result["ok"] is True
+    assert result["errors"] == []
+    assert result["refs_checked"] > 10
+    assert result["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    assert result["raw_rag_json_lines"] == 5427
+
+
+def _make_padded_rag_json(
+    *,
+    target_lines: int,
+    query_text: str = "M09 鎖 fence 裁示",
+    limit: int = 5,
+    hits_count: int = 5,
+    schema_version: int = 1,
+    fingerprint: str = "894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c",
+    result: str = "HITS",
+) -> str:
+    hits: list[dict[str, object]] = [{"rank": 1, "padding": []}] + [
+        {"rank": i} for i in range(2, hits_count + 1)
+    ]
+    obj: dict[str, object] = {
+        "hits": hits,
+        "index": {
+            "fingerprint": fingerprint,
+            "projects": ["gas"],
+            "schema_version": schema_version,
+        },
+        "query": {
+            "limit": limit,
+            "text": query_text,
+        },
+        "result": result,
+        "warnings": [],
+    }
+    base_lines = len((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").splitlines())
+    needed = target_lines - base_lines - 1
+    assert needed >= 1
+    hits[0]["padding"] = [0] * needed
+    rendered = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    assert len(rendered.splitlines()) == target_lines
+    return rendered
+
+
+def test_workflow_rag_ah05_evidence_edge_cases(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    fake_root = scratch_dir / "fake-repo"
+    (fake_root / "config").mkdir(parents=True)
+    shutil.copy2(repo_root / "config" / "nodes.json", fake_root / "config" / "nodes.json")
+    shutil.copy2(
+        repo_root / "config" / "thresholds.json", fake_root / "config" / "thresholds.json"
+    )
+
+    real_roots = json.loads((repo_root / "config" / "roots.json").read_text(encoding="utf-8"))
+    resolved_roots = {
+        alias: os.path.relpath((repo_root / rel).resolve(), fake_root)
+        for alias, rel in real_roots.items()
+    }
+    ext_dir = scratch_dir / "ext-spoof"
+    ext_dir.mkdir(parents=True)
+    resolved_roots["ext-spoof"] = os.path.relpath(ext_dir, fake_root)
+    (fake_root / "config" / "roots.json").write_text(
+        json.dumps(resolved_roots, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    ev_dir = fake_root / "tests" / "fixtures" / "specs" / "workflow_rag"
+    ev_dir.mkdir(parents=True)
+    ev_rel = "tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json"
+
+    base_no_ev = (
+        repo_root
+        / "tests"
+        / "fixtures"
+        / "specs"
+        / "workflow_rag"
+        / "bad_missing_raw_evidence_disclosure.md"
+    ).read_text(encoding="utf-8")
+
+    # 1. Valid 5,427-line JSON with exact provenance, SHA-256, and fingerprint passes
+    raw_ok = _make_padded_rag_json(target_lines=5427)
+    (fake_root / ev_rel).write_text(raw_ok, encoding="utf-8")
+    ok_sha = hashlib.sha256(raw_ok.encode("utf-8")).hexdigest()
+    ok_fp = "894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c"
+    doc_ok = fake_root / "spec_ok.md"
+    doc_ok.write_text(
+        base_no_ev
+        + f"\n- 原始 JSON：`{ev_rel}`（SHA-256 `{ok_sha}`、`index.fingerprint` `{ok_fp}`）\n",
+        encoding="utf-8",
+    )
+    res_ok = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_ok["ok"] is True, res_ok["errors"]
+    assert res_ok["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    assert res_ok["raw_rag_json_sha256"] == ok_sha
+    assert res_ok["raw_rag_json_index_fingerprint"] == ok_fp
+
+    # 2. Off-by-one 5,426-line JSON fails even with valid provenance
+    (fake_root / ev_rel).write_text(_make_padded_rag_json(target_lines=5426), encoding="utf-8")
+    res_5426 = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_5426["ok"] is False
+    assert res_5426["raw_rag_json_evidence"] == "INVALID_RAW_FILE"
+    assert any("5426" in err and "5427" in err for err in res_5426["errors"])
+
+    # 3. 5,427-line JSON with wrong query.limit fails (anti-S1)
+    (fake_root / ev_rel).write_text(
+        _make_padded_rag_json(target_lines=5427, limit=10), encoding="utf-8"
+    )
+    res_limit = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_limit["ok"] is False
+    assert any("query.limit" in err for err in res_limit["errors"])
+
+    # 4. 5,427-line JSON with wrong hits count fails (anti-S1)
+    (fake_root / ev_rel).write_text(
+        _make_padded_rag_json(target_lines=5427, hits_count=4), encoding="utf-8"
+    )
+    res_hits = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_hits["ok"] is False
+    assert any("hits length" in err for err in res_hits["errors"])
+
+    # 5. 5,427-line JSON with wrong index.schema_version fails (anti-S1)
+    (fake_root / ev_rel).write_text(
+        _make_padded_rag_json(target_lines=5427, schema_version=2), encoding="utf-8"
+    )
+    res_schema = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_schema["ok"] is False
+    assert any("schema_version" in err for err in res_schema["errors"])
+
+    # 6. Forged all-zero index.fingerprint fails (anti-S1)
+    (fake_root / ev_rel).write_text(
+        _make_padded_rag_json(target_lines=5427, fingerprint="0" * 64), encoding="utf-8"
+    )
+    res_zero_fp = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_zero_fp["ok"] is False
+    assert any("non-zero 64-hex" in err for err in res_zero_fp["errors"])
+
+    # 7. Valid JSON whose SHA-256 or fingerprint does not match spec declaration fails (anti-S1)
+    other_fp = "a" * 64
+    raw_other_fp = _make_padded_rag_json(target_lines=5427, fingerprint=other_fp)
+    (fake_root / ev_rel).write_text(raw_other_fp, encoding="utf-8")
+    res_mismatch = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_mismatch["ok"] is False
+    assert any("SHA-256" in err for err in res_mismatch["errors"])
+    assert any("index.fingerprint" in err for err in res_mismatch["errors"])
+
+    # 8. External @alias/*.json (even 5,427 lines with valid payload) cannot spoof repo-local evidence
+    (ext_dir / "spoof_5427.json").write_text(
+        _make_padded_rag_json(target_lines=5427), encoding="utf-8"
+    )
+    doc_spoof = fake_root / "spec_spoof.md"
+    doc_spoof.write_text(
+        base_no_ev + "\n- 外部 JSON：`@ext-spoof/spoof_5427.json:1-5427`\n",
+        encoding="utf-8",
+    )
+    res_spoof = workflow_rag.check(doc_path=doc_spoof, repo_root=fake_root)
+    assert res_spoof["ok"] is False
+    assert res_spoof["raw_rag_json_evidence"] == "MISSING_RAW_EVIDENCE"

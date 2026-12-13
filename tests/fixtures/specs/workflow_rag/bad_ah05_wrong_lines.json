@@ -1,0 +1,32 @@
+{
+  "hits": [
+    {
+      "rank": 1
+    },
+    {
+      "rank": 2
+    },
+    {
+      "rank": 3
+    },
+    {
+      "rank": 4
+    },
+    {
+      "rank": 5
+    }
+  ],
+  "index": {
+    "fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+    "projects": [
+      "gas"
+    ],
+    "schema_version": 1
+  },
+  "query": {
+    "limit": 5,
+    "text": "M09 鎖 fence 裁示"
+  },
+  "result": "HITS",
+  "warnings": []
+}
