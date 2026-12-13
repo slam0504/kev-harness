@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
 import math
 from typing import Any, Mapping, Sequence
 
@@ -41,18 +42,65 @@ def _bin_index(confidence: Decimal, n_bins: int) -> int:
     return idx
 
 
+def exact_ece_fraction_from_bins(
+    bins: Sequence[Mapping[str, Any]],
+    total_count: int,
+) -> Fraction:
+    """Compute exact rational ECE from bin `confidence_sum` and `correct_count` with zero division error."""
+    if not isinstance(total_count, int) or isinstance(total_count, bool) or total_count <= 0:
+        raise ValueError(f"total_count must be a positive integer, got {total_count!r}.")
+    if not bins:
+        raise ValueError("Cannot compute exact ECE from empty bins.")
+
+    weighted_gap_sum = Fraction(0)
+    for idx, b in enumerate(bins):
+        if not isinstance(b, Mapping):
+            raise ValueError(f"Bin {idx} must be a mapping, got {type(b).__name__}.")
+        if "confidence_sum" not in b:
+            raise KeyError(f"Bin {idx} missing required key 'confidence_sum'.")
+        if "correct_count" not in b:
+            raise KeyError(f"Bin {idx} missing required key 'correct_count'.")
+
+        raw_conf_sum = b["confidence_sum"]
+        if isinstance(raw_conf_sum, bool) or not isinstance(raw_conf_sum, (str, int, float, Decimal)):
+            raise ValueError(f"Bin {idx} invalid confidence_sum: {raw_conf_sum!r}.")
+        if isinstance(raw_conf_sum, float) and not math.isfinite(raw_conf_sum):
+            raise ValueError(f"Bin {idx} non-finite confidence_sum: {raw_conf_sum!r}.")
+        try:
+            conf_sum_dec = (
+                raw_conf_sum
+                if isinstance(raw_conf_sum, Decimal)
+                else Decimal(str(raw_conf_sum).strip())
+            )
+        except InvalidOperation as exc:
+            raise ValueError(f"Bin {idx} unparseable confidence_sum: {raw_conf_sum!r}.") from exc
+        if not conf_sum_dec.is_finite():
+            raise ValueError(f"Bin {idx} non-finite confidence_sum: {raw_conf_sum!r}.")
+
+        raw_corr = b["correct_count"]
+        if not isinstance(raw_corr, int) or isinstance(raw_corr, bool) or raw_corr < 0:
+            raise ValueError(f"Bin {idx} invalid correct_count: {raw_corr!r}.")
+
+        conf_sum_frac = Fraction(conf_sum_dec)
+        corr_frac = Fraction(raw_corr)
+        weighted_gap_sum += abs(conf_sum_frac - corr_frac)
+
+    return weighted_gap_sum / Fraction(total_count)
+
+
 def compute_ece(
     confidences: Sequence[float | Decimal],
     corrects: Sequence[bool | int | float],
     *,
     n_bins: int = 10,
 ) -> dict[str, Any]:
-    """Compute equal-width Expected Calibration Error (default 10 bins) using Decimal precision.
+    """Compute equal-width Expected Calibration Error (default 10 bins) using exact rational arithmetic.
 
     Bins cover [0.0, 0.1), [0.1, 0.2), ..., [0.9, 1.0] (1.0 inclusive in the last bin).
-    Empty bins are handled safely with count=0, correct_count=0, avg_confidence=None,
-    accuracy=None, gap=0.0. Metrics are returned at full unrounded float precision so
-    downstream hard-gate comparisons never lose tail digits.
+    Empty bins are handled safely with count=0, correct_count=0, confidence_sum="0",
+    avg_confidence=None, accuracy=None, gap=0.0. Each bin retains lossless `confidence_sum`
+    (fixed-point decimal string) and integer `correct_count` so downstream producers and
+    verifiers can recompute the exact rational ECE via `exact_ece_fraction_from_bins()`.
     """
     if n_bins < 1:
         raise ValueError(f"n_bins must be >= 1, got {n_bins!r}.")
@@ -70,19 +118,21 @@ def compute_ece(
 
     total_conf_dec = Decimal(0)
     total_corr_cnt = 0
-    for raw_conf, raw_corr in zip(confidences, corrects):
-        conf_dec = _validate_confidence(raw_conf)
-        corr_i = 1 if bool(raw_corr) else 0
-        idx = _bin_index(conf_dec, n_bins)
-        bin_counts[idx] += 1
-        bin_correct_counts[idx] += corr_i
-        bin_conf_sums[idx] += conf_dec
-        total_conf_dec += conf_dec
-        total_corr_cnt += corr_i
+    with localcontext() as ctx:
+        if ctx.prec < 50:
+            ctx.prec = 50
+        for raw_conf, raw_corr in zip(confidences, corrects):
+            conf_dec = _validate_confidence(raw_conf)
+            corr_i = 1 if bool(raw_corr) else 0
+            idx = _bin_index(conf_dec, n_bins)
+            bin_counts[idx] += 1
+            bin_correct_counts[idx] += corr_i
+            bin_conf_sums[idx] += conf_dec
+            total_conf_dec += conf_dec
+            total_corr_cnt += corr_i
 
-    total_dec = Decimal(total)
-    weighted_gap_sum = Decimal(0)
-    mce_dec = Decimal(0)
+    weighted_gap_sum_frac = Fraction(0)
+    mce_frac = Fraction(0)
     bins_out: list[dict[str, Any]] = []
     for i in range(n_bins):
         lower = round(i / n_bins, 6)
@@ -97,6 +147,7 @@ def compute_ece(
                     "upper": upper,
                     "count": 0,
                     "correct_count": 0,
+                    "confidence_sum": "0",
                     "avg_confidence": None,
                     "accuracy": None,
                     "gap": 0.0,
@@ -104,13 +155,16 @@ def compute_ece(
             )
             continue
 
-        cnt_dec = Decimal(count)
-        avg_conf_dec = bin_conf_sums[i] / cnt_dec
-        acc_dec = Decimal(correct_count) / cnt_dec
-        gap_dec = abs(acc_dec - avg_conf_dec)
-        weighted_gap_sum += cnt_dec * gap_dec
-        if gap_dec > mce_dec:
-            mce_dec = gap_dec
+        conf_sum_dec = bin_conf_sums[i]
+        conf_sum_frac = Fraction(conf_sum_dec)
+        corr_frac = Fraction(correct_count)
+        cnt_frac = Fraction(count)
+        avg_conf_frac = conf_sum_frac / cnt_frac
+        acc_frac = corr_frac / cnt_frac
+        gap_frac = abs(conf_sum_frac - corr_frac) / cnt_frac
+        weighted_gap_sum_frac += abs(conf_sum_frac - corr_frac)
+        if gap_frac > mce_frac:
+            mce_frac = gap_frac
         bins_out.append(
             {
                 "index": i,
@@ -118,23 +172,25 @@ def compute_ece(
                 "upper": upper,
                 "count": count,
                 "correct_count": correct_count,
-                "avg_confidence": float(avg_conf_dec),
-                "accuracy": float(acc_dec),
-                "gap": float(gap_dec),
+                "confidence_sum": format(conf_sum_dec, "f"),
+                "avg_confidence": float(avg_conf_frac),
+                "accuracy": float(acc_frac),
+                "gap": float(gap_frac),
             }
         )
 
-    ece_dec = weighted_gap_sum / total_dec
-    accuracy_dec = Decimal(total_corr_cnt) / total_dec
-    avg_confidence_dec = total_conf_dec / total_dec
+    total_frac = Fraction(total)
+    ece_frac = weighted_gap_sum_frac / total_frac
+    accuracy_frac = Fraction(total_corr_cnt, total)
+    avg_confidence_frac = Fraction(total_conf_dec) / total_frac
 
     return {
-        "ece": float(ece_dec),
-        "mce": float(mce_dec),
+        "ece": float(ece_frac),
+        "mce": float(mce_frac),
         "n_bins": n_bins,
         "total_count": total,
-        "accuracy": float(accuracy_dec),
-        "avg_confidence": float(avg_confidence_dec),
+        "accuracy": float(accuracy_frac),
+        "avg_confidence": float(avg_confidence_frac),
         "bins": bins_out,
     }
 

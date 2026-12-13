@@ -11,7 +11,11 @@ from kevh.bench.abstain import (
     is_false_negative,
     is_high_risk_positive,
 )
-from kevh.bench.ece import compute_ece, compute_ece_from_records
+from kevh.bench.ece import (
+    compute_ece,
+    compute_ece_from_records,
+    exact_ece_fraction_from_bins,
+)
 from kevh.bench.memory import (
     UNIFIED_MEMORY_LIMITATION_NOTE,
     ProcessRSSMonitor,
@@ -50,6 +54,7 @@ __all__ = [
     "evaluate_lora_trigger",
     "evaluate_model_verdict",
     "evaluate_overall_verdict",
+    "exact_ece_fraction_from_bins",
     "fit_temperature",
     "fit_temperature_from_distributions",
     "get_children_maxrss_mb",

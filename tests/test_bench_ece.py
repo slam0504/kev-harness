@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
+import json
 import math
 import pytest
 
-from kevh.bench.ece import compute_ece, compute_ece_from_records
+from kevh.bench.ece import compute_ece, compute_ece_from_records, exact_ece_fraction_from_bins
 
 
 def test_perfect_calibration_zero_ece() -> None:
@@ -113,3 +115,40 @@ def test_b6_unrounded_decimal_precision_and_correct_count() -> None:
     exact_ieee = compute_ece([0.90] * 1000, [True] * 850 + [False] * 150)
     assert exact_ieee["ece"] == 0.05
     assert exact_ieee["bins"][9]["correct_count"] == 850
+
+
+def test_b7_exact_confidence_sum_and_fraction_roundtrip_on_497_boundary() -> None:
+    # Codex B7 exact legal boundary: 496 * 0.9051 + 0.9204 = 449.85, 425 correct -> (449.85 - 425)/497 == 0.05
+    confs = [0.9051] * 496 + [0.9204]
+    corrs = [True] * 425 + [False] * 72
+    res = compute_ece(confs, corrs, n_bins=10)
+
+    assert res["ece"] == 0.05
+    assert res["bins"][9]["count"] == 497
+    assert res["bins"][9]["correct_count"] == 425
+    assert res["bins"][9]["confidence_sum"] == "449.8500"
+    for idx in range(9):
+        assert res["bins"][idx]["count"] == 0
+        assert res["bins"][idx]["correct_count"] == 0
+        assert res["bins"][idx]["confidence_sum"] == "0"
+
+    # Exact Fraction must survive JSON serialization roundtrip without any division drift
+    rt = json.loads(json.dumps(res))
+    exact_frac = exact_ece_fraction_from_bins(rt["bins"], rt["total_count"])
+    assert exact_frac == Fraction(1, 20)
+    assert float(exact_frac) == 0.05
+
+    # Slightly below 0.05 (496 * 0.9051 + 0.9203 = 449.8499 -> 24.8499/497 < 0.05)
+    under = compute_ece([0.9051] * 496 + [0.9203], corrs, n_bins=10)
+    assert exact_ece_fraction_from_bins(under["bins"], 497) < Fraction(1, 20)
+    assert under["ece"] < 0.05
+
+    # Slightly above 0.05 (496 * 0.9051 + 0.9205 = 449.8501 -> 24.8501/497 > 0.05)
+    over = compute_ece([0.9051] * 496 + [0.9205], corrs, n_bins=10)
+    assert exact_ece_fraction_from_bins(over["bins"], 497) > Fraction(1, 20)
+    assert over["ece"] > 0.05
+
+    # B6 counterexample remains strictly > Fraction(1, 20)
+    b6 = compute_ece([0.955433] * 497, [True] * 450 + [False] * 47, n_bins=10)
+    assert exact_ece_fraction_from_bins(b6["bins"], 497) == Fraction(24850201, 497000000)
+    assert exact_ece_fraction_from_bins(b6["bins"], 497) > Fraction(1, 20)

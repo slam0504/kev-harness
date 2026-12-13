@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+from fractions import Fraction
 import json
 import math
 import os
@@ -26,7 +27,7 @@ from kevh.bench.abstain import (
     compute_abstain_curve,
     evaluate_abstain_point,
 )
-from kevh.bench.ece import compute_ece_from_records
+from kevh.bench.ece import compute_ece_from_records, exact_ece_fraction_from_bins
 from kevh.bench.memory import (
     UNIFIED_MEMORY_LIMITATION_NOTE,
     ProcessRSSMonitor,
@@ -1070,10 +1071,18 @@ def evaluate_model_results(
     lat_summary = summarize_latencies(golden_latencies)
     lat_all_summary = summarize_latencies(all_latencies)
 
+    exact_ece_cal = exact_ece_fraction_from_bins(golden_ece_cal["bins"], len(golden_records))
+    exact_abstain_rate = Fraction(int(op_point["abstained_count"]), int(op_point["total_count"]))
+    exact_fn_rate = (
+        Fraction(int(op_point["fn_count"]), int(op_point["high_risk_positive_count"]))
+        if int(op_point["high_risk_positive_count"]) > 0
+        else Fraction(0)
+    )
+
     verdict_info = evaluate_model_verdict(
-        ece_calibrated=golden_ece_cal["ece"],
-        abstain_rate=abstain_rate,
-        false_negative_rate=fn_rate,
+        ece_calibrated=exact_ece_cal,
+        abstain_rate=exact_abstain_rate,
+        false_negative_rate=exact_fn_rate,
         l2_baseline_fn_rate=l2_baseline_fn_rate,
         thresholds=thresholds,
     )

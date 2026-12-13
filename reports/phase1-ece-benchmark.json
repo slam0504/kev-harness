@@ -47,7 +47,7 @@
     "python_version": "3.13.18",
     "total_memory_gb": 64.0
   },
-  "generated_at_utc": "2026-12-13T16:26:15Z",
+  "generated_at_utc": "2026-12-13T16:52:09Z",
   "lora_trigger": {
     "any_model_exceeds_ece": true,
     "ece_max": 0.05,
@@ -229,6 +229,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -239,6 +240,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -249,6 +251,7 @@
         {
           "accuracy": 0.23684210526315788,
           "avg_confidence": 0.2836780657894737,
+          "confidence_sum": "21.559533",
           "correct_count": 18,
           "count": 76,
           "gap": 0.04683596052631579,
@@ -259,6 +262,7 @@
         {
           "accuracy": 0.2903225806451613,
           "avg_confidence": 0.3421250241935484,
+          "confidence_sum": "42.423503",
           "correct_count": 36,
           "count": 124,
           "gap": 0.051802443548387096,
@@ -269,6 +273,7 @@
         {
           "accuracy": 0.20930232558139536,
           "avg_confidence": 0.4420180465116279,
+          "confidence_sum": "19.006776",
           "correct_count": 9,
           "count": 43,
           "gap": 0.23271572093023254,
@@ -279,6 +284,7 @@
         {
           "accuracy": 0.51010101010101,
           "avg_confidence": 0.5470771060606061,
+          "confidence_sum": "108.321267",
           "correct_count": 101,
           "count": 198,
           "gap": 0.03697609595959596,
@@ -289,6 +295,7 @@
         {
           "accuracy": 0.8571428571428571,
           "avg_confidence": 0.6233454285714286,
+          "confidence_sum": "34.907344",
           "correct_count": 48,
           "count": 56,
           "gap": 0.23379742857142857,
@@ -299,6 +306,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -309,6 +317,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -319,6 +328,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -332,6 +342,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -342,6 +353,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -352,6 +364,7 @@
         {
           "accuracy": 0.16666666666666666,
           "avg_confidence": 0.28697388888888886,
+          "confidence_sum": "5.165530",
           "correct_count": 3,
           "count": 18,
           "gap": 0.12030722222222222,
@@ -362,6 +375,7 @@
         {
           "accuracy": 0.2621359223300971,
           "avg_confidence": 0.34636633980582526,
+          "confidence_sum": "35.675733",
           "correct_count": 27,
           "count": 103,
           "gap": 0.08423041747572815,
@@ -372,6 +386,7 @@
         {
           "accuracy": 0.30952380952380953,
           "avg_confidence": 0.4401165476190476,
+          "confidence_sum": "36.969790",
           "correct_count": 26,
           "count": 84,
           "gap": 0.1305927380952381,
@@ -382,6 +397,7 @@
         {
           "accuracy": 0.4462809917355372,
           "avg_confidence": 0.5547108347107438,
+          "confidence_sum": "67.120011",
           "correct_count": 54,
           "count": 121,
           "gap": 0.10842984297520661,
@@ -392,6 +408,7 @@
         {
           "accuracy": 0.45132743362831856,
           "avg_confidence": 0.6441351504424778,
+          "confidence_sum": "72.787272",
           "correct_count": 51,
           "count": 113,
           "gap": 0.19280771681415929,
@@ -402,6 +419,7 @@
         {
           "accuracy": 0.8666666666666667,
           "avg_confidence": 0.7316654888888889,
+          "confidence_sum": "32.924947",
           "correct_count": 39,
           "count": 45,
           "gap": 0.1350011777777778,
@@ -412,6 +430,7 @@
         {
           "accuracy": 0.9166666666666666,
           "avg_confidence": 0.8208168333333333,
+          "confidence_sum": "9.849802",
           "correct_count": 11,
           "count": 12,
           "gap": 0.09584983333333333,
@@ -422,6 +441,7 @@
         {
           "accuracy": 1.0,
           "avg_confidence": 0.9017,
+          "confidence_sum": "0.9017",
           "correct_count": 1,
           "count": 1,
           "gap": 0.0983,
@@ -434,32 +454,32 @@
       "isolation_mode": "one_question_per_request",
       "l2_baseline_fn_rate": null,
       "latency_all_splits_ms": {
-        "max": 196.396,
-        "mean": 105.112,
-        "min": 68.548,
-        "p50": 101.498,
-        "p95": 150.781
+        "max": 198.623,
+        "mean": 106.795,
+        "min": 68.991,
+        "p50": 103.184,
+        "p95": 153.527
       },
       "latency_ms": {
-        "max": 196.396,
-        "mean": 106.13,
-        "min": 68.869,
-        "p50": 101.485,
-        "p95": 151.993
+        "max": 198.623,
+        "mean": 107.832,
+        "min": 68.991,
+        "p50": 103.04,
+        "p95": 154.745
       },
       "mce_calibrated": 0.23379742857142857,
       "mce_raw": 0.19280771681415929,
       "memory_measurement": {
         "limitation_note": "量測對象為本機推論子程序樹之常駐記憶體峰值 RSS（MB），透過 macOS `ps -o rss=` 以 100ms 週期輪詢整個程序樹加總並取峰值，輔以 `resource.getrusage(RUSAGE_CHILDREN)` 作為對照。限制說明：在 Apple Silicon 統一記憶體（Unified Memory）架構下，MLX / Metal GPU 配置之 wired/IOSurface 緩衝區不一定完整計入 CPU process RSS，因此本數值屬保守下界參考，不等同系統層 Metal 實體記憶體總占用。",
         "method": "ps_tree_rss_polling_plus_rusage_children",
-        "peak_rss_mb": 2820.89,
+        "peak_rss_mb": 3053.2,
         "poll_interval_s": 0.1,
-        "poll_samples": 367,
-        "rusage_children_maxrss_mb": 3152.44
+        "poll_samples": 376,
+        "rusage_children_maxrss_mb": 3152.3
       },
       "model": "kev-0.8b",
       "operating_threshold": 0.8,
-      "peak_unified_memory_mb": 2820.89,
+      "peak_unified_memory_mb": 3053.2,
       "per_node": {
         "AH-04": {
           "abstain_rate_at_node_threshold": 1.0,
@@ -469,8 +489,8 @@
           "ece_calibrated": 0.08673928888888889,
           "ece_raw": 0.16365442222222223,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 95.572,
-          "latency_p95_ms": 118.821,
+          "latency_p50_ms": 97.083,
+          "latency_p95_ms": 119.611,
           "node_threshold": 0.75,
           "primitive": "choice"
         },
@@ -482,8 +502,8 @@
           "ece_calibrated": 0.10348504166666667,
           "ece_raw": 0.1129124375,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 116.638,
-          "latency_p95_ms": 146.816,
+          "latency_p50_ms": 118.713,
+          "latency_p95_ms": 150.368,
           "node_threshold": 0.75,
           "primitive": "score",
           "score_semantics_check": {
@@ -503,8 +523,8 @@
           "ece_calibrated": 0.3462117708333333,
           "ece_raw": 0.43778629166666666,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 125.733,
-          "latency_p95_ms": 174.644,
+          "latency_p50_ms": 128.347,
+          "latency_p95_ms": 178.533,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -516,8 +536,8 @@
           "ece_calibrated": 0.23270620454545454,
           "ece_raw": 0.22379545454545455,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 145.072,
-          "latency_p95_ms": 176.238,
+          "latency_p50_ms": 148.031,
+          "latency_p95_ms": 180.008,
           "node_threshold": 0.8,
           "primitive": "noul"
         },
@@ -529,8 +549,8 @@
           "ece_calibrated": 0.055839181818181816,
           "ece_raw": 0.17317272727272728,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 101.208,
-          "latency_p95_ms": 111.291,
+          "latency_p50_ms": 103.1,
+          "latency_p95_ms": 112.014,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -542,8 +562,8 @@
           "ece_calibrated": 0.09346422916666666,
           "ece_raw": 0.13743766666666668,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 115.657,
-          "latency_p95_ms": 127.676,
+          "latency_p50_ms": 117.785,
+          "latency_p95_ms": 128.472,
           "node_threshold": 0.85,
           "primitive": "score",
           "score_semantics_check": {
@@ -563,8 +583,8 @@
           "ece_calibrated": 0.25867588636363636,
           "ece_raw": 0.2849665681818182,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 90.293,
-          "latency_p95_ms": 114.24,
+          "latency_p50_ms": 91.925,
+          "latency_p95_ms": 116.52,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -576,8 +596,8 @@
           "ece_calibrated": 0.1279255681818182,
           "ece_raw": 0.10069772727272727,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 90.191,
-          "latency_p95_ms": 103.852,
+          "latency_p50_ms": 91.436,
+          "latency_p95_ms": 104.632,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -589,8 +609,8 @@
           "ece_calibrated": 0.09748879545454546,
           "ece_raw": 0.14077272727272727,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 89.165,
-          "latency_p95_ms": 99.003,
+          "latency_p50_ms": 90.684,
+          "latency_p95_ms": 100.189,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -602,8 +622,8 @@
           "ece_calibrated": 0.07207484090909091,
           "ece_raw": 0.09946363636363637,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 80.74,
-          "latency_p95_ms": 91.891,
+          "latency_p50_ms": 81.8,
+          "latency_p95_ms": 93.848,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -615,8 +635,8 @@
           "ece_calibrated": 0.059107818181818185,
           "ece_raw": 0.08065536363636364,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 92.876,
-          "latency_p95_ms": 119.254,
+          "latency_p50_ms": 94.29,
+          "latency_p95_ms": 120.463,
           "node_threshold": 0.85,
           "primitive": "choice"
         }
@@ -802,6 +822,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -812,6 +833,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -822,6 +844,7 @@
         {
           "accuracy": 0.1111111111111111,
           "avg_confidence": 0.28891744444444445,
+          "confidence_sum": "2.600257",
           "correct_count": 1,
           "count": 9,
           "gap": 0.17780633333333334,
@@ -832,6 +855,7 @@
         {
           "accuracy": 0.36363636363636365,
           "avg_confidence": 0.35525992207792206,
+          "confidence_sum": "27.355014",
           "correct_count": 28,
           "count": 77,
           "gap": 0.008376441558441559,
@@ -842,6 +866,7 @@
         {
           "accuracy": 0.3698630136986301,
           "avg_confidence": 0.44414916438356167,
+          "confidence_sum": "32.422889",
           "correct_count": 27,
           "count": 73,
           "gap": 0.07428615068493151,
@@ -852,6 +877,7 @@
         {
           "accuracy": 0.5576923076923077,
           "avg_confidence": 0.5473591153846153,
+          "confidence_sum": "56.925348",
           "correct_count": 58,
           "count": 104,
           "gap": 0.010333192307692307,
@@ -862,6 +888,7 @@
         {
           "accuracy": 0.5283018867924528,
           "avg_confidence": 0.6509548962264151,
+          "confidence_sum": "69.001219",
           "correct_count": 56,
           "count": 106,
           "gap": 0.12265300943396226,
@@ -872,6 +899,7 @@
         {
           "accuracy": 0.75,
           "avg_confidence": 0.743481859375,
+          "confidence_sum": "47.582839",
           "correct_count": 48,
           "count": 64,
           "gap": 0.006518140625,
@@ -882,6 +910,7 @@
         {
           "accuracy": 0.9375,
           "avg_confidence": 0.8506918125,
+          "confidence_sum": "27.222138",
           "correct_count": 30,
           "count": 32,
           "gap": 0.0868081875,
@@ -892,6 +921,7 @@
         {
           "accuracy": 1.0,
           "avg_confidence": 0.94492609375,
+          "confidence_sum": "30.237635",
           "correct_count": 32,
           "count": 32,
           "gap": 0.05507390625,
@@ -905,6 +935,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -915,6 +946,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -925,6 +957,7 @@
         {
           "accuracy": 0.1111111111111111,
           "avg_confidence": 0.28869344444444445,
+          "confidence_sum": "2.598241",
           "correct_count": 1,
           "count": 9,
           "gap": 0.17758233333333334,
@@ -935,6 +968,7 @@
         {
           "accuracy": 0.36363636363636365,
           "avg_confidence": 0.3547311948051948,
+          "confidence_sum": "27.314302",
           "correct_count": 28,
           "count": 77,
           "gap": 0.008905168831168831,
@@ -945,6 +979,7 @@
         {
           "accuracy": 0.3698630136986301,
           "avg_confidence": 0.443277,
+          "confidence_sum": "32.359221",
           "correct_count": 27,
           "count": 73,
           "gap": 0.07341398630136986,
@@ -955,6 +990,7 @@
         {
           "accuracy": 0.5619047619047619,
           "avg_confidence": 0.5471092285714285,
+          "confidence_sum": "57.446469",
           "correct_count": 59,
           "count": 105,
           "gap": 0.014795533333333333,
@@ -965,6 +1001,7 @@
         {
           "accuracy": 0.514018691588785,
           "avg_confidence": 0.6513012242990655,
+          "confidence_sum": "69.689231",
           "correct_count": 55,
           "count": 107,
           "gap": 0.13728253271028037,
@@ -975,6 +1012,7 @@
         {
           "accuracy": 0.7741935483870968,
           "avg_confidence": 0.7436044193548387,
+          "confidence_sum": "46.103474",
           "correct_count": 48,
           "count": 62,
           "gap": 0.030589129032258064,
@@ -985,6 +1023,7 @@
         {
           "accuracy": 0.9375,
           "avg_confidence": 0.84929,
+          "confidence_sum": "27.177280",
           "correct_count": 30,
           "count": 32,
           "gap": 0.08821,
@@ -995,6 +1034,7 @@
         {
           "accuracy": 1.0,
           "avg_confidence": 0.94410275,
+          "confidence_sum": "30.211288",
           "correct_count": 32,
           "count": 32,
           "gap": 0.05589725,
@@ -1007,32 +1047,32 @@
       "isolation_mode": "one_question_per_request",
       "l2_baseline_fn_rate": null,
       "latency_all_splits_ms": {
-        "max": 1180.612,
-        "mean": 559.299,
-        "min": 310.679,
-        "p50": 516.72,
-        "p95": 896.672
+        "max": 1187.104,
+        "mean": 567.701,
+        "min": 314.282,
+        "p50": 521.907,
+        "p95": 906.639
       },
       "latency_ms": {
-        "max": 1180.612,
-        "mean": 573.463,
-        "min": 313.428,
-        "p50": 533.535,
-        "p95": 905.269
+        "max": 1187.104,
+        "mean": 582.894,
+        "min": 318.171,
+        "p50": 541.316,
+        "p95": 915.756
       },
       "mce_calibrated": 0.17780633333333334,
       "mce_raw": 0.17758233333333334,
       "memory_measurement": {
         "limitation_note": "量測對象為本機推論子程序樹之常駐記憶體峰值 RSS（MB），透過 macOS `ps -o rss=` 以 100ms 週期輪詢整個程序樹加總並取峰值，輔以 `resource.getrusage(RUSAGE_CHILDREN)` 作為對照。限制說明：在 Apple Silicon 統一記憶體（Unified Memory）架構下，MLX / Metal GPU 配置之 wired/IOSurface 緩衝區不一定完整計入 CPU process RSS，因此本數值屬保守下界參考，不等同系統層 Metal 實體記憶體總占用。",
         "method": "ps_tree_rss_polling_plus_rusage_children",
-        "peak_rss_mb": 14855.97,
+        "peak_rss_mb": 13917.92,
         "poll_interval_s": 0.1,
-        "poll_samples": 1816,
-        "rusage_children_maxrss_mb": 14851.03
+        "poll_samples": 1856,
+        "rusage_children_maxrss_mb": 14189.33
       },
       "model": "kev-4b",
       "operating_threshold": 0.8,
-      "peak_unified_memory_mb": 14855.97,
+      "peak_unified_memory_mb": 13917.92,
       "per_node": {
         "AH-04": {
           "abstain_rate_at_node_threshold": 0.8666666666666667,
@@ -1042,8 +1082,8 @@
           "ece_calibrated": 0.14783606666666665,
           "ece_raw": 0.14928617777777778,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 510.089,
-          "latency_p95_ms": 654.704,
+          "latency_p50_ms": 517.121,
+          "latency_p95_ms": 665.664,
           "node_threshold": 0.75,
           "primitive": "choice"
         },
@@ -1055,8 +1095,8 @@
           "ece_calibrated": 0.1419785,
           "ece_raw": 0.14115604166666668,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 643.522,
-          "latency_p95_ms": 821.257,
+          "latency_p50_ms": 676.886,
+          "latency_p95_ms": 856.906,
           "node_threshold": 0.75,
           "primitive": "score",
           "score_semantics_check": {
@@ -1076,8 +1116,8 @@
           "ece_calibrated": 0.13141733333333333,
           "ece_raw": 0.13217704166666666,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 726.699,
-          "latency_p95_ms": 1048.436,
+          "latency_p50_ms": 753.24,
+          "latency_p95_ms": 1053.963,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -1089,8 +1129,8 @@
           "ece_calibrated": 0.11545345454545454,
           "ece_raw": 0.08724772727272727,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 867.604,
-          "latency_p95_ms": 1046.891,
+          "latency_p50_ms": 893.958,
+          "latency_p95_ms": 1055.148,
           "node_threshold": 0.8,
           "primitive": "noul"
         },
@@ -1102,8 +1142,8 @@
           "ece_calibrated": 0.07276109090909091,
           "ece_raw": 0.07340227272727273,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 576.683,
-          "latency_p95_ms": 649.959,
+          "latency_p50_ms": 579.65,
+          "latency_p95_ms": 647.549,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1115,8 +1155,8 @@
           "ece_calibrated": 0.14788564583333333,
           "ece_raw": 0.1476189375,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 691.96,
-          "latency_p95_ms": 756.449,
+          "latency_p50_ms": 691.694,
+          "latency_p95_ms": 752.239,
           "node_threshold": 0.85,
           "primitive": "score",
           "score_semantics_check": {
@@ -1136,8 +1176,8 @@
           "ece_calibrated": 0.13878172727272728,
           "ece_raw": 0.13805018181818182,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 435.06,
-          "latency_p95_ms": 584.001,
+          "latency_p50_ms": 440.316,
+          "latency_p95_ms": 589.118,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -1149,8 +1189,8 @@
           "ece_calibrated": 0.18191188636363637,
           "ece_raw": 0.19886136363636364,
           "false_negative_rate_at_node_threshold": 0.03333333333333333,
-          "latency_p50_ms": 443.782,
-          "latency_p95_ms": 532.198,
+          "latency_p50_ms": 445.617,
+          "latency_p95_ms": 535.132,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1162,8 +1202,8 @@
           "ece_calibrated": 0.11944493181818182,
           "ece_raw": 0.1193159090909091,
           "false_negative_rate_at_node_threshold": 0.03571428571428571,
-          "latency_p50_ms": 431.019,
-          "latency_p95_ms": 487.795,
+          "latency_p50_ms": 436.712,
+          "latency_p95_ms": 500.015,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1175,8 +1215,8 @@
           "ece_calibrated": 0.07516156818181818,
           "ece_raw": 0.07438636363636364,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 386.83,
-          "latency_p95_ms": 457.277,
+          "latency_p50_ms": 393.608,
+          "latency_p95_ms": 465.512,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1188,8 +1228,8 @@
           "ece_calibrated": 0.15952795454545454,
           "ece_raw": 0.15969075,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 466.219,
-          "latency_p95_ms": 624.339,
+          "latency_p50_ms": 474.142,
+          "latency_p95_ms": 638.243,
           "node_threshold": 0.85,
           "primitive": "choice"
         }
@@ -1375,6 +1415,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -1385,6 +1426,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -1395,6 +1437,7 @@
         {
           "accuracy": 0.272108843537415,
           "avg_confidence": 0.26515431972789116,
+          "confidence_sum": "38.977685",
           "correct_count": 40,
           "count": 147,
           "gap": 0.00695452380952381,
@@ -1405,6 +1448,7 @@
         {
           "accuracy": 0.3063063063063063,
           "avg_confidence": 0.35314247747747746,
+          "confidence_sum": "39.198815",
           "correct_count": 34,
           "count": 111,
           "gap": 0.04683617117117117,
@@ -1415,6 +1459,7 @@
         {
           "accuracy": 0.21052631578947367,
           "avg_confidence": 0.42075726315789475,
+          "confidence_sum": "7.994388",
           "correct_count": 4,
           "count": 19,
           "gap": 0.21023094736842105,
@@ -1425,6 +1470,7 @@
         {
           "accuracy": 0.6104651162790697,
           "avg_confidence": 0.5645955872093024,
+          "confidence_sum": "97.110441",
           "correct_count": 105,
           "count": 172,
           "gap": 0.04586952906976744,
@@ -1435,6 +1481,7 @@
         {
           "accuracy": 0.3541666666666667,
           "avg_confidence": 0.6113972708333333,
+          "confidence_sum": "29.347069",
           "correct_count": 17,
           "count": 48,
           "gap": 0.25723060416666665,
@@ -1445,6 +1492,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -1455,6 +1503,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -1465,6 +1514,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -1478,6 +1528,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -1488,6 +1539,7 @@
         {
           "accuracy": null,
           "avg_confidence": null,
+          "confidence_sum": "0",
           "correct_count": 0,
           "count": 0,
           "gap": 0.0,
@@ -1498,6 +1550,7 @@
         {
           "accuracy": 0.5,
           "avg_confidence": 0.26685,
+          "confidence_sum": "0.5337",
           "correct_count": 1,
           "count": 2,
           "gap": 0.23315,
@@ -1508,6 +1561,7 @@
         {
           "accuracy": 0.2222222222222222,
           "avg_confidence": 0.3713111111111111,
+          "confidence_sum": "6.6836",
           "correct_count": 4,
           "count": 18,
           "gap": 0.14908888888888888,
@@ -1518,6 +1572,7 @@
         {
           "accuracy": 0.234375,
           "avg_confidence": 0.45073125,
+          "confidence_sum": "28.8468",
           "correct_count": 15,
           "count": 64,
           "gap": 0.21635625,
@@ -1528,6 +1583,7 @@
         {
           "accuracy": 0.2191780821917808,
           "avg_confidence": 0.550968493150685,
+          "confidence_sum": "40.2207",
           "correct_count": 16,
           "count": 73,
           "gap": 0.3317904109589041,
@@ -1538,6 +1594,7 @@
         {
           "accuracy": 0.3111111111111111,
           "avg_confidence": 0.6458555555555555,
+          "confidence_sum": "29.0635",
           "correct_count": 14,
           "count": 45,
           "gap": 0.33474444444444446,
@@ -1548,6 +1605,7 @@
         {
           "accuracy": 0.475,
           "avg_confidence": 0.7559275,
+          "confidence_sum": "30.2371",
           "correct_count": 19,
           "count": 40,
           "gap": 0.2809275,
@@ -1558,6 +1616,7 @@
         {
           "accuracy": 0.5254237288135594,
           "avg_confidence": 0.8553915254237288,
+          "confidence_sum": "50.4681",
           "correct_count": 31,
           "count": 59,
           "gap": 0.3299677966101695,
@@ -1568,6 +1627,7 @@
         {
           "accuracy": 0.5102040816326531,
           "avg_confidence": 0.9616673469387755,
+          "confidence_sum": "188.4868",
           "correct_count": 100,
           "count": 196,
           "gap": 0.45146326530612246,
@@ -1580,32 +1640,32 @@
       "isolation_mode": "persistent_worker_via_laya_decide",
       "l2_baseline_fn_rate": null,
       "latency_all_splits_ms": {
-        "max": 958.61,
-        "mean": 363.356,
-        "min": 187.12,
-        "p50": 331.6,
-        "p95": 606.274
+        "max": 947.75,
+        "mean": 364.106,
+        "min": 188.95,
+        "p50": 333.755,
+        "p95": 608.492
       },
       "latency_ms": {
-        "max": 958.61,
-        "mean": 368.17,
-        "min": 188.27,
-        "p50": 327.87,
-        "p95": 635.91
+        "max": 947.75,
+        "mean": 368.627,
+        "min": 188.95,
+        "p50": 327.47,
+        "p95": 638.302
       },
       "mce_calibrated": 0.25723060416666665,
       "mce_raw": 0.45146326530612246,
       "memory_measurement": {
         "limitation_note": "量測對象為本機推論子程序樹之常駐記憶體峰值 RSS（MB），透過 macOS `ps -o rss=` 以 100ms 週期輪詢整個程序樹加總並取峰值，輔以 `resource.getrusage(RUSAGE_CHILDREN)` 作為對照。限制說明：在 Apple Silicon 統一記憶體（Unified Memory）架構下，MLX / Metal GPU 配置之 wired/IOSurface 緩衝區不一定完整計入 CPU process RSS，因此本數值屬保守下界參考，不等同系統層 Metal 實體記憶體總占用。",
         "method": "ps_tree_rss_polling_plus_rusage_children",
-        "peak_rss_mb": 1195.09,
+        "peak_rss_mb": 1194.75,
         "poll_interval_s": 0.1,
-        "poll_samples": 1673,
-        "rusage_children_maxrss_mb": 14851.03
+        "poll_samples": 1708,
+        "rusage_children_maxrss_mb": 14189.33
       },
       "model": "laya-multilingual",
       "operating_threshold": 0.8,
-      "peak_unified_memory_mb": 1195.09,
+      "peak_unified_memory_mb": 1194.75,
       "per_node": {
         "AH-04": {
           "abstain_rate_at_node_threshold": 1.0,
@@ -1615,8 +1675,8 @@
           "ece_calibrated": 0.23593282222222223,
           "ece_raw": 0.14374222222222222,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 312.12,
-          "latency_p95_ms": 425.474,
+          "latency_p50_ms": 311.47,
+          "latency_p95_ms": 424.318,
           "node_threshold": 0.75,
           "primitive": "choice"
         },
@@ -1628,8 +1688,8 @@
           "ece_calibrated": 0.08311835416666667,
           "ece_raw": 0.35046666666666665,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 427.26,
-          "latency_p95_ms": 610.062,
+          "latency_p50_ms": 425.75,
+          "latency_p95_ms": 616.126,
           "node_threshold": 0.75,
           "primitive": "score",
           "score_semantics_check": {
@@ -1649,8 +1709,8 @@
           "ece_calibrated": 0.06279072916666667,
           "ece_raw": 0.40465625,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 468.435,
-          "latency_p95_ms": 831.485,
+          "latency_p50_ms": 477.59,
+          "latency_p95_ms": 833.161,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -1662,8 +1722,8 @@
           "ece_calibrated": 0.2855133863636364,
           "ece_raw": 0.6554477272727273,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 542.8,
-          "latency_p95_ms": 739.11,
+          "latency_p50_ms": 539.63,
+          "latency_p95_ms": 742.212,
           "node_threshold": 0.8,
           "primitive": "noul"
         },
@@ -1675,8 +1735,8 @@
           "ece_calibrated": 0.1038568409090909,
           "ece_raw": 0.4730909090909091,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 326.35,
-          "latency_p95_ms": 373.04,
+          "latency_p50_ms": 325.15,
+          "latency_p95_ms": 363.589,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1688,8 +1748,8 @@
           "ece_calibrated": 0.11068627083333334,
           "ece_raw": 0.3117666666666667,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 464.235,
-          "latency_p95_ms": 508.363,
+          "latency_p50_ms": 461.845,
+          "latency_p95_ms": 509.06,
           "node_threshold": 0.85,
           "primitive": "score",
           "score_semantics_check": {
@@ -1709,8 +1769,8 @@
           "ece_calibrated": 0.11397563636363636,
           "ece_raw": 0.317925,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 250.19,
-          "latency_p95_ms": 367.669,
+          "latency_p50_ms": 248.44,
+          "latency_p95_ms": 372.328,
           "node_threshold": 0.85,
           "primitive": "choice"
         },
@@ -1722,8 +1782,8 @@
           "ece_calibrated": 0.11914709090909091,
           "ece_raw": 0.24890227272727272,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 280.67,
-          "latency_p95_ms": 364.263,
+          "latency_p50_ms": 283.02,
+          "latency_p95_ms": 366.306,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1735,8 +1795,8 @@
           "ece_calibrated": 0.05601763636363637,
           "ece_raw": 0.3195272727272727,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 246.815,
-          "latency_p95_ms": 294.992,
+          "latency_p50_ms": 246.84,
+          "latency_p95_ms": 305.046,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1748,8 +1808,8 @@
           "ece_calibrated": 0.1143195,
           "ece_raw": 0.1924909090909091,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 234.9,
-          "latency_p95_ms": 314.278,
+          "latency_p50_ms": 235.95,
+          "latency_p95_ms": 315.972,
           "node_threshold": 0.85,
           "primitive": "noul"
         },
@@ -1761,8 +1821,8 @@
           "ece_calibrated": 0.14996645454545454,
           "ece_raw": 0.6264931818181818,
           "false_negative_rate_at_node_threshold": 0.0,
-          "latency_p50_ms": 283.86,
-          "latency_p95_ms": 426.061,
+          "latency_p50_ms": 284.195,
+          "latency_p95_ms": 423.952,
           "node_threshold": 0.85,
           "primitive": "choice"
         }
@@ -1770,7 +1830,7 @@
       "sample_count": 497,
       "server_meta": {
         "api_method": "systemOne",
-        "load_latency_ms": 1540.02
+        "load_latency_ms": 1582.03
       },
       "temperature": 9.999964,
       "temperature_fit": {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from decimal import Decimal
+from fractions import Fraction
 import importlib.util
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ import sys
 import pytest
 
 from kevh import registry
-from kevh.bench.ece import compute_ece
+from kevh.bench.ece import compute_ece, exact_ece_fraction_from_bins
 from kevh.bench.runner import (
     ModelIdentityError,
     PortOccupiedError,
@@ -50,12 +51,16 @@ verify_report_dict = _VERIFY_MOD.verify_report_dict
 
 
 def _build_synthetic_ece_bins(total_count: int, target_ece: float, n_bins: int = 10) -> list[dict]:
-    """Build 10-bin ECE breakdown whose integer correct_count, gaps, and weighted ECE match target_ece exactly."""
+    """Build 10-bin ECE breakdown whose confidence_sum, correct_count, gaps, and weighted ECE match target_ece exactly."""
     ece_dec = Decimal(str(target_ece))
     correct_count = total_count
     acc_dec = Decimal(1)
     avg_conf_dec = max(Decimal(0), min(Decimal(1), acc_dec - ece_dec))
-    gap_dec = abs(acc_dec - avg_conf_dec)
+    conf_sum_dec = avg_conf_dec * Decimal(total_count)
+    conf_sum_frac = Fraction(conf_sum_dec)
+    corr_frac = Fraction(correct_count)
+    cnt_frac = Fraction(total_count)
+    gap_frac = abs(conf_sum_frac - corr_frac) / cnt_frac
     target_bin = min(n_bins - 1, max(0, int(avg_conf_dec * Decimal(n_bins))))
 
     bins_out: list[dict] = []
@@ -70,9 +75,10 @@ def _build_synthetic_ece_bins(total_count: int, target_ece: float, n_bins: int =
                     "upper": upper,
                     "count": total_count,
                     "correct_count": correct_count,
-                    "avg_confidence": float(avg_conf_dec),
-                    "accuracy": float(acc_dec),
-                    "gap": float(gap_dec),
+                    "confidence_sum": format(conf_sum_dec, "f"),
+                    "avg_confidence": float(conf_sum_frac / cnt_frac),
+                    "accuracy": float(corr_frac / cnt_frac),
+                    "gap": float(gap_frac),
                 }
             )
         else:
@@ -83,6 +89,7 @@ def _build_synthetic_ece_bins(total_count: int, target_ece: float, n_bins: int =
                     "upper": upper,
                     "count": 0,
                     "correct_count": 0,
+                    "confidence_sum": "0",
                     "avg_confidence": None,
                     "accuracy": None,
                     "gap": 0.0,
@@ -1227,3 +1234,162 @@ def test_b6_blocks_pre_gate_ece_rounding_and_enforces_correct_count(tmp_path: Pa
     errs_mismatch_cc = _verify_in_memory(rep_mismatch_cc)
     assert errs_mismatch_cc and any("correct_count/count" in e and "disagrees" in e for e in errs_mismatch_cc)
     assert _run_verify(tmp_path, rep_mismatch_cc).returncode == 1
+
+
+def test_b7_exact_497_boundary_go_and_confidence_sum_validation(tmp_path: Path) -> None:
+    thresholds = registry.load_thresholds()
+    verify_ece_bins = _VERIFY_MOD._verify_ece_bins
+
+    def _make_497_report(ece_res: dict, *, declared_ece: float, verdict: str) -> dict:
+        rep = _build_synthetic_report(
+            ece_cal=declared_ece,
+            abstain_rate=0.0,
+            fn_rate=0.0,
+            l2_baseline_fn_rate=0.05,
+            model_verdict=verdict,
+            top_verdict=verdict,
+            golden_count=497,
+        )
+        for m in rep["models"]:
+            m["ece_calibrated"] = declared_ece
+            m["ece_calibrated_bins"] = copy.deepcopy(ece_res["bins"])
+            m["accuracy_calibrated"] = ece_res["accuracy"]
+            for pt in m["abstain_curve"]:
+                pt.update(
+                    abstained_count=0,
+                    covered_count=497,
+                    abstain_rate=0.0,
+                    coverage=1.0,
+                    covered_accuracy=ece_res["accuracy"],
+                    fn_count=0,
+                    false_negative_rate=0.0,
+                )
+        return rep
+
+    # 1. Exact Codex B7 reproduction: 496*0.9051 + 0.9204 = 449.85, 425/497 -> exact ECE == 0.05 (Fraction(1, 20))
+    ece_exact_497 = compute_ece([0.9051] * 496 + [0.9204], [True] * 425 + [False] * 72)
+    assert ece_exact_497["ece"] == 0.05
+    model_roundtrip = json.loads(
+        json.dumps(
+            {
+                "ece_calibrated": ece_exact_497["ece"],
+                "ece_calibrated_bins": ece_exact_497["bins"],
+            }
+        )
+    )
+    bin_errors, exact_ece = verify_ece_bins(
+        "test", "ece_calibrated_bins", "ece_calibrated", model_roundtrip, 497
+    )
+    assert bin_errors == []
+    assert exact_ece == Fraction(1, 20)
+
+    v_producer = evaluate_model_verdict(
+        ece_calibrated=ece_exact_497["ece"],
+        abstain_rate=0,
+        false_negative_rate=0,
+        l2_baseline_fn_rate=0.05,
+        thresholds=thresholds,
+    )
+    v_verifier = evaluate_model_verdict(
+        ece_calibrated=exact_ece,
+        abstain_rate=0,
+        false_negative_rate=0,
+        l2_baseline_fn_rate=0.05,
+        thresholds=thresholds,
+    )
+    assert v_producer["verdict"] == "GO"
+    assert v_verifier["verdict"] == "GO"
+
+    rep_exact_497 = json.loads(
+        json.dumps(_make_497_report(ece_exact_497, declared_ece=ece_exact_497["ece"], verdict="GO"))
+    )
+    assert _verify_in_memory(rep_exact_497) == []
+    assert _run_verify(tmp_path, rep_exact_497).returncode == 0
+    lora_exact = evaluate_lora_trigger(rep_exact_497, thresholds=thresholds)
+    assert lora_exact["should_trigger_lora"] is False
+    assert lora_exact["overall_verdict"] == "GO"
+    assert len(lora_exact["passing_models"]) == 3
+
+    # 2. Control groups around 0.05 on 497 samples
+    # 2a. Slightly below 0.05 -> GO accepted
+    ece_slightly_under = compute_ece([0.9051] * 496 + [0.9203], [True] * 425 + [False] * 72)
+    assert exact_ece_fraction_from_bins(ece_slightly_under["bins"], 497) < Fraction(1, 20)
+    rep_slightly_under = json.loads(
+        json.dumps(_make_497_report(ece_slightly_under, declared_ece=ece_slightly_under["ece"], verdict="GO"))
+    )
+    assert _verify_in_memory(rep_slightly_under) == []
+    assert _run_verify(tmp_path, rep_slightly_under).returncode == 0
+
+    # 2b. Slightly above 0.05 -> GO rejected, honest TRIGGER_LORA accepted
+    ece_slightly_over = compute_ece([0.9051] * 496 + [0.9205], [True] * 425 + [False] * 72)
+    assert exact_ece_fraction_from_bins(ece_slightly_over["bins"], 497) > Fraction(1, 20)
+    rep_slightly_over_go = json.loads(
+        json.dumps(_make_497_report(ece_slightly_over, declared_ece=ece_slightly_over["ece"], verdict="GO"))
+    )
+    errs_over_go = _verify_in_memory(rep_slightly_over_go)
+    assert errs_over_go
+    assert any("ECE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_over_go)
+    assert any("Top-level verdict mismatch" in e and "ALL_MODELS_EXCEED_ECE" in e for e in errs_over_go)
+    assert _run_verify(tmp_path, rep_slightly_over_go).returncode == 1
+
+    rep_slightly_over_lora = json.loads(
+        json.dumps(
+            _make_497_report(ece_slightly_over, declared_ece=ece_slightly_over["ece"], verdict="TRIGGER_LORA")
+        )
+    )
+    assert _verify_in_memory(rep_slightly_over_lora) == []
+    assert _run_verify(tmp_path, rep_slightly_over_lora).returncode == 0
+
+    # 2c. B6 counterexample ([0.955433]*497, 450 correct) still rejected for GO (unmodified & 6-decimal tampered)
+    ece_b6 = compute_ece([0.955433] * 497, [True] * 450 + [False] * 47)
+    rep_b6_go = json.loads(
+        json.dumps(_make_497_report(ece_b6, declared_ece=ece_b6["ece"], verdict="GO"))
+    )
+    errs_b6_go = _verify_in_memory(rep_b6_go)
+    assert errs_b6_go and any("ECE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_b6_go)
+
+    rep_b6_tampered = copy.deepcopy(rep_b6_go)
+    for m in rep_b6_tampered["models"]:
+        m["ece_calibrated"] = 0.05
+        m["ece_calibrated_bins"][9]["accuracy"] = 0.905433
+        m["ece_calibrated_bins"][9]["gap"] = 0.05
+    errs_b6_tampered = _verify_in_memory(rep_b6_tampered)
+    assert errs_b6_tampered and any("ECE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_b6_tampered)
+    assert evaluate_lora_trigger(rep_b6_tampered, thresholds=thresholds)["overall_verdict"] == "TRIGGER_LORA"
+
+    # 3. Missing, non-numeric, non-zero-empty, or out-of-interval confidence_sum MUST be rejected
+    # 3a. Missing confidence_sum
+    rep_missing_cs = copy.deepcopy(rep_exact_497)
+    del rep_missing_cs["models"][0]["ece_calibrated_bins"][9]["confidence_sum"]
+    errs_missing_cs = _verify_in_memory(rep_missing_cs)
+    assert errs_missing_cs and any("confidence_sum" in e for e in errs_missing_cs)
+    assert _run_verify(tmp_path, rep_missing_cs).returncode == 1
+
+    # 3b. Non-numeric / non-finite confidence_sum
+    for bad_val in ("not-a-number", "NaN", "Infinity", True, None):
+        rep_bad_cs = copy.deepcopy(rep_exact_497)
+        rep_bad_cs["models"][0]["ece_calibrated_bins"][9]["confidence_sum"] = bad_val
+        errs_bad_cs, exact_bad = verify_ece_bins(
+            "kev-0.8b", "ece_calibrated_bins", "ece_calibrated", rep_bad_cs["models"][0], 497
+        )
+        assert errs_bad_cs and any("confidence_sum" in e for e in errs_bad_cs)
+        assert exact_bad is None
+
+    # 3c. Non-zero confidence_sum on empty bin
+    rep_empty_cs = copy.deepcopy(rep_exact_497)
+    rep_empty_cs["models"][0]["ece_calibrated_bins"][0]["confidence_sum"] = "0.1"
+    errs_empty_cs = _verify_in_memory(rep_empty_cs)
+    assert errs_empty_cs and any("count=0" in e and "confidence_sum" in e for e in errs_empty_cs)
+
+    # 3d. confidence_sum outside [lower*count, upper*count] (bin 9 is [0.9, 1.0], count=497 -> [447.3, 497.0])
+    rep_below_interval = copy.deepcopy(rep_exact_497)
+    rep_below_interval["models"][0]["ece_calibrated_bins"][9]["confidence_sum"] = "440.0"
+    errs_below_iv = _verify_in_memory(rep_below_interval)
+    assert errs_below_iv and any("outside bin interval" in e for e in errs_below_iv)
+    assert _run_verify(tmp_path, rep_below_interval).returncode == 1
+
+    rep_above_count = copy.deepcopy(rep_exact_497)
+    rep_above_count["models"][0]["ece_calibrated_bins"][9]["confidence_sum"] = "498.0"
+    errs_above_cnt = _verify_in_memory(rep_above_count)
+    assert errs_above_cnt and any("out of valid range" in e for e in errs_above_cnt)
+    assert _run_verify(tmp_path, rep_above_count).returncode == 1

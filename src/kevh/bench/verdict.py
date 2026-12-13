@@ -3,26 +3,57 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from fractions import Fraction
 import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from kevh import registry
+from kevh.bench.ece import exact_ece_fraction_from_bins
 
 REQUIRED_MODELS: tuple[str, ...] = ("kev-0.8b", "kev-4b", "laya-multilingual")
 VALID_VERDICTS: frozenset[str] = frozenset({"GO", "NO-GO", "TRIGGER_LORA"})
 
 
-def _to_decimal(value: int | float | Decimal) -> Decimal:
-    if isinstance(value, Decimal):
+def _to_fraction(value: int | float | Decimal | Fraction) -> Fraction:
+    if isinstance(value, Fraction):
         return value
-    return Decimal(str(value))
-
-
-def _coerce_metric(value: Any) -> float | Decimal:
     if isinstance(value, Decimal):
+        return Fraction(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return Fraction(value)
+    return Fraction(Decimal(str(value)))
+
+
+def _coerce_metric(value: Any) -> float | Decimal | Fraction:
+    if isinstance(value, (Fraction, Decimal)):
         return value
     return float(value)
+
+
+def _resolve_model_ece_fraction(entry: Mapping[str, Any]) -> Fraction:
+    raw_ece = entry["ece_calibrated"]
+    if isinstance(raw_ece, Fraction):
+        return raw_ece
+    bins = entry.get("ece_calibrated_bins")
+    sample_count = entry.get("sample_count")
+    if (
+        isinstance(bins, Sequence)
+        and not isinstance(bins, (str, bytes))
+        and bins
+        and isinstance(sample_count, int)
+        and not isinstance(sample_count, bool)
+        and sample_count > 0
+        and all(
+            isinstance(b, Mapping) and "confidence_sum" in b and "correct_count" in b
+            for b in bins
+        )
+    ):
+        try:
+            return exact_ece_fraction_from_bins(bins, sample_count)
+        except (KeyError, ValueError, TypeError):
+            pass
+    return _to_fraction(_coerce_metric(raw_ece))
 
 
 def probe_l2_baseline(repo_root: Path | str | None = None) -> dict[str, Any]:
@@ -67,13 +98,13 @@ def probe_l2_baseline(repo_root: Path | str | None = None) -> dict[str, Any]:
 
 def evaluate_model_verdict(
     *,
-    ece_calibrated: float | Decimal,
-    abstain_rate: float | Decimal,
-    false_negative_rate: float | Decimal,
-    l2_baseline_fn_rate: float | Decimal | None,
+    ece_calibrated: float | Decimal | Fraction,
+    abstain_rate: float | Decimal | Fraction,
+    false_negative_rate: float | Decimal | Fraction,
+    l2_baseline_fn_rate: float | Decimal | Fraction | None,
     thresholds: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Evaluate a single model against config/thresholds.json gates using exact Decimal comparisons.
+    """Evaluate a single model against config/thresholds.json gates using exact Fraction comparisons.
 
     Strict decision rules:
       1. ece_calibrated > ece_max (0.05) -> TRIGGER_LORA (ECE_EXCEEDED)
@@ -82,14 +113,14 @@ def evaluate_model_verdict(
       4. false_negative_rate > l2_baseline_fn_rate -> NO-GO (FN_RATE_EXCEEDED)
       5. All passed -> GO (ALL_GATES_PASSED)
     """
-    ece_max_dec = _to_decimal(thresholds["ece_max"])
-    abstain_max_dec = _to_decimal(thresholds["abstain_rate_max"])
+    ece_max_frac = _to_fraction(thresholds["ece_max"])
+    abstain_max_frac = _to_fraction(thresholds["abstain_rate_max"])
 
     reasons: list[str] = []
-    ece_ok = _to_decimal(ece_calibrated) <= ece_max_dec
-    abstain_ok = _to_decimal(abstain_rate) <= abstain_max_dec
+    ece_ok = _to_fraction(ece_calibrated) <= ece_max_frac
+    abstain_ok = _to_fraction(abstain_rate) <= abstain_max_frac
     l2_present = l2_baseline_fn_rate is not None
-    fn_ok = l2_present and _to_decimal(false_negative_rate) <= _to_decimal(l2_baseline_fn_rate)
+    fn_ok = l2_present and _to_fraction(false_negative_rate) <= _to_fraction(l2_baseline_fn_rate)
 
     if not ece_ok:
         reasons.append("ECE_EXCEEDED")
@@ -148,7 +179,7 @@ def evaluate_overall_verdict(
         name = str(entry.get("model") or entry.get("name"))
         l2_raw = entry.get("l2_baseline_fn_rate")
         res = evaluate_model_verdict(
-            ece_calibrated=_coerce_metric(entry["ece_calibrated"]),
+            ece_calibrated=_resolve_model_ece_fraction(entry),
             abstain_rate=_coerce_metric(entry["abstain_rate"]),
             false_negative_rate=_coerce_metric(entry["false_negative_rate"]),
             l2_baseline_fn_rate=None if l2_raw is None else _coerce_metric(l2_raw),
@@ -211,22 +242,21 @@ def evaluate_lora_trigger(
 
     overall = evaluate_overall_verdict(models, active_thresholds)
     ece_max = float(active_thresholds["ece_max"])
-    ece_max_dec = _to_decimal(active_thresholds["ece_max"])
+    ece_max_frac = _to_fraction(active_thresholds["ece_max"])
 
     triggered_models: list[dict[str, Any]] = []
     passing_models: list[dict[str, Any]] = []
     for entry in models:
         name = str(entry.get("model") or entry.get("name"))
-        ece_cal_raw = _coerce_metric(entry["ece_calibrated"])
-        ece_cal_dec = _to_decimal(ece_cal_raw)
+        ece_cal_frac = _resolve_model_ece_fraction(entry)
         item = {
             "model": name,
-            "ece_calibrated": float(ece_cal_raw),
+            "ece_calibrated": float(ece_cal_frac),
             "ece_max": ece_max,
             "verdict": overall["per_model"][name]["verdict"],
             "reason": overall["per_model"][name]["reason"],
         }
-        if ece_cal_dec > ece_max_dec:
+        if ece_cal_frac > ece_max_frac:
             triggered_models.append(item)
         else:
             passing_models.append(item)
