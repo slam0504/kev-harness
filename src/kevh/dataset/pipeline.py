@@ -44,16 +44,19 @@ SOURCE_ROLE_DISCLOSURE: dict[str, str] = {
     ),
     "paired_target_and_excerpt": (
         "真實唯讀來源摘錄與各 split 互斥之配對情境組合：AH-05／GAS-09 配對查詢與 BDD 目標情境"
-        "（相關度分數由純確定性規則計算）；AH-07 配對合成之 L0 查核／阻塞／升級分流情境"
-        "（SPLIT_TRIAGE_CONTEXTS，各 split 互斥）。所有 source_sha256 僅對應真實唯讀來源摘錄檔，"
-        "合成查核／查詢／BDD 目標敘述屬規則配對構造而非歷史事件記錄，且全程零序號依賴。"
+        "（相關度分數由純確定性規則計算）；AH-06 配對各 split 互斥之 PR 審查發現提案"
+        "（finding_proposal，golden 針對具 review_impact C/B 之真實裁示條文與真實 Build 異動條目，"
+        "train／val 採互斥 PR 發現提案，並由子句級雙條件合取與 UX 規則確定性分類）；AH-07 配對合成之"
+        " L0 查核／阻塞／升級分流情境（SPLIT_TRIAGE_CONTEXTS，各 split 互斥）。所有 source_sha256"
+        " 僅對應真實唯讀來源摘錄檔，合成配對之查詢、BDD 目標、PR 審查發現提案與查核／升級敘述屬規則"
+        "配對構造而非歷史事件記錄，且全程零序號依賴。"
     ),
 }
 
 PROVENANCE_DISCLOSURE: dict[str, Any] = {
     "source_sha256_scope": (
         "100% 樣本之 source_sha256 皆對應外部唯讀來源檔案的實算 SHA-256 雜湊值（涵蓋 source_excerpt），"
-        "不代表合成配對之查詢、BDD 目標或 AH-07 查核／升級敘述曾為實際發生之歷史事件記錄。"
+        "不代表合成配對之查詢、BDD 目標、AH-06 PR 審查發現提案或 AH-07 查核／升級敘述曾為實際發生之歷史事件記錄。"
     ),
     "paired_synthetic_contexts": {
         "AH-05": {
@@ -62,6 +65,16 @@ PROVENANCE_DISCLOSURE: dict[str, Any] = {
             "assumption": (
                 "以各 split 互斥之查詢庫（SPLIT_QUERY_BANKS）與真實規格摘錄配對，"
                 "相關度分數（0–3）由純確定性模組與詞彙規則計算。"
+            ),
+        },
+        "AH-06": {
+            "source_role": "paired_target_and_excerpt",
+            "synthetic_fields": ["finding_proposal"],
+            "assumption": (
+                "以各 split 互斥之 PR 審查發現提案（GOLDEN_RULING_FINDING_PROPOSALS／SPLIT_FINDING_PROPOSALS，"
+                "並含 build-changelog-127-triage 真實 Build 異動條目）與真實唯讀裁示／規格／變更紀錄摘錄配對"
+                "（排除 review_impact: none 純說明與術語表，並剝除 review_impact 字面避免洩漏）；"
+                "source_sha256 對應真實摘錄檔，配對之 finding_proposal 屬規則配對構造而非歷史 PR 事件記錄。"
             ),
         },
         "AH-07": {

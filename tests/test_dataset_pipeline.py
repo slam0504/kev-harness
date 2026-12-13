@@ -347,7 +347,7 @@ def test_b1_score_classifiers_pure_deterministic_and_zero_rule_violations(repo_r
         assert ah05_results_by_pos[pos] == ah05_results_by_pos[0]
         assert gas09_results_by_pos[pos] == gas09_results_by_pos[0]
 
-    # 3. Exhaustive row-by-row independent rule verification across ALL committed samples (0 violations)
+    # 3. 分類器與提交標籤一致性檢查（exhaustive classifier-to-committed-label consistency check, 0 mismatches）
     all_samples = _load_all_committed_samples(repo_root)
     for sample in all_samples:
         mod = EXTRACTORS_BY_NODE_ID[sample["node_id"]]
@@ -841,13 +841,13 @@ def test_b5_ascii_word_boundary_prevents_substring_false_hits(repo_root: Path) -
     )
     assert ah_06.build_candidate(r399_unit, "golden") is None
 
-    # Genuine UI change still -> B, and m09-R001 ruling ID still -> draft_conflict
+    # Genuine UI change still -> B, and explicit violation of m09-R001 ruling ID -> draft_conflict
     assert ah_06.classify_state({"section_heading": "按鈕調整", "source_excerpt": "修改UI按鈕行為"}) == (
         "B",
         "positive",
         "AH06_R2_FINDING_B_UX_CHANGE",
     )
-    assert ah_06.classify_state({"section_heading": "裁示對照", "source_excerpt": "本案涉及 m09-R001 邊界"}) == (
+    assert ah_06.classify_state({"section_heading": "裁示對照", "source_excerpt": "本案修法違反 m09-R001 裁示邊界"}) == (
         "draft_conflict",
         "positive",
         "AH06_R1_DRAFT_CONFLICT_NO_C",
@@ -864,12 +864,15 @@ def test_b5_ascii_word_boundary_prevents_substring_false_hits(repo_root: Path) -
             assert "R012 的 builds" not in st["source_excerpt"], (
                 f"{sample['sample_id']} still includes m09/rulings.md:399 index note"
             )
+            ah06_body = ah_06.extract_finding_body(st)
             assert "ui" not in st["l0_ux_change_signals"] or re.search(
                 r"(?<![a-z0-9_])ui(?![a-z0-9_])",
-                strip_metadata_headers(st["source_excerpt"]).lower(),
+                ah06_body.lower(),
             ), f"{sample['sample_id']} has substring-only 'ui' hit"
 
-        if nid in ("WF-01", "WF-03", "WF-08", "WF-12", "WF-15", "AH-06"):
+        if nid == "AH-06":
+            text = ah_06.extract_finding_body(st)
+        elif nid in ("WF-01", "WF-03", "WF-08", "WF-12", "WF-15"):
             text = strip_metadata_headers(st["source_excerpt"])
         elif nid in ("GAS-08", "GAS-09"):
             text = f"{st['function_or_block']}\n{st['source_excerpt']}"
@@ -1232,6 +1235,136 @@ def test_b9_ah06_clause_scoped_negation_preserves_explicit_conflict_and_ux_chang
         assert res_neg == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
 
 
+def test_b10_ah06_raw_draft_ruling_metadata_is_not_draft_conflict(repo_root: Path) -> None:
+    """Regression test for B10: raw draft-ruling metadata/explanations MUST NEVER trigger draft_conflict."""
+    # 1. Pure metadata tokens and bare ruling references must NOT exist in DRAFT_RULING_SIGNALS
+    for forbidden_meta in (
+        "status: draft",
+        "superseded_by",
+        "supersedes",
+        "m08-r",
+        "m09-r",
+        "draft ruling",
+        "draft 裁示",
+        "draft 條目",
+        "草稿裁示",
+        "待核准",
+        "未核准",
+        "請款鎖",
+        "寫入鎖",
+        "請款寫入守門",
+    ):
+        assert forbidden_meta not in ah_06.DRAFT_RULING_SIGNALS, (
+            f"Non-conflict metadata/reference token {forbidden_meta!r} must not be in ah_06.DRAFT_RULING_SIGNALS"
+        )
+
+    # 2. Exact verbatim m09/rulings.md:268 (three-layer data authority, status: draft, superseded_by: null,
+    #    review_impact: none) MUST NEVER be classified as draft_conflict (and build_candidate returns None)
+    m09_r268_raw = (
+        "id: m09-R008\n"
+        "statement: M09 本地資料層分工為三層：RAGIC 是正式請款業務資料的權威來源，"
+        "Google Sheets 是跨電腦共用的 projection cache，瀏覽器 IndexedDB 是各電腦本地讀取加速與操作恢復資料\n"
+        "scope:\n"
+        "  module: m09\n"
+        "  area: authority-layers\n"
+        'effective_date: "2026-08-20"\n'
+        "sources: [S16]\n"
+        "status: draft\n"
+        "superseded_by: null\n"
+        "review_impact: none"
+    )
+    res_r268 = ah_06.classify_state({"section_heading": "m09 有效裁示總表", "source_excerpt": m09_r268_raw})
+    assert res_r268[0] != "draft_conflict", f"Raw m09/rulings.md:268 mislabeled draft_conflict: {res_r268}"
+
+    # Verify live read-only m09/rulings.md:268 block directly from disk as well
+    ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+    m09_lines = (ai_harness_root / "knowledge" / "modules" / "m09" / "rulings.md").read_text(encoding="utf-8").splitlines()
+    live_r268 = "\n".join(m09_lines[267:277])
+    assert "review_impact: none" in live_r268 and "superseded_by: null" in live_r268
+    assert ah_06.classify_state({"section_heading": "m09 rulings", "source_excerpt": live_r268})[0] != "draft_conflict"
+
+    r268_unit = TextUnit(
+        title="m09 有效裁示總表",
+        start_line=268,
+        end_line=277,
+        text=live_r268,
+        source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
+        source_sha256="a" * 64,
+        split="golden",
+    )
+    assert ah_06.build_candidate(r268_unit, "golden") is None
+
+    # 3. Any metadata-only paragraph (status: draft + superseded_by: null + m09-R001 / m09-R011 without
+    #    contradiction/violation finding semantics) MUST NEVER trigger draft_conflict
+    for metadata_only in (
+        "id: m09-R011\nstatement: 三層資料分工說明。\nstatus: draft\nsuperseded_by: null\nreview_impact: none",
+        "id: m09-R001\nstatus: draft\nsuperseded_by: null\nstatement: 請款寫入守門與背景同步原則說明。",
+        "條目 m09-R001 目前狀態為 status: draft，superseded_by: null，尚無取代關係。",
+        "本案涉及 m09-R001 邊界，僅記錄相關裁示條文編號供後續查閱。",
+        "PR 僅重構快取函式並完全遵守 m09-R001 draft ruling 規範，未改變操作方式。",
+        "| 31.12 | 2449 | Uria 本人裁定 | m08-R002、m08-R010 | draft 條目 | 原則句對應 R002 |",
+    ):
+        lbl, _, _ = ah_06.classify_state({"section_heading": "裁示元資料", "source_excerpt": metadata_only})
+        assert lbl != "draft_conflict", f"Metadata-only text falsely labeled draft_conflict: {metadata_only!r}"
+
+    # 4. Explicit PR finding satisfying two-condition conjunction (ruling ref AND violation/conflict action)
+    #    MUST return draft_conflict (positive or boundary) and NEVER Finding C
+    explicit_conflict = ah_06.classify_state(
+        {
+            "finding_proposal": "PR 修法在未取得寫入鎖情況下直接拒絕送出，明確違反 m09-R001（draft 裁示），可能衝突，待核准。",
+            "section_heading": "請款寫入審查",
+            "source_excerpt": "裁示背景摘錄 m09-R001（m09/claim-write）：單筆寫入不得被系統擋下。",
+        }
+    )
+    assert explicit_conflict == ("draft_conflict", "positive", "AH06_R1_DRAFT_CONFLICT_NO_C")
+    assert explicit_conflict[0] != "C"
+
+    boundary_conflict = ah_06.classify_state(
+        {
+            "finding_proposal": "PR 擬於併發編輯時鎖定表單並跳出確認視窗，與草稿裁示 m09-R003 直接衝突，可能衝突，待核准。",
+            "section_heading": "併發編輯審查",
+            "source_excerpt": "裁示背景摘錄 m09-R003（m09/concurrent-edit）：併發編輯不鎖、不擋、不問。",
+        }
+    )
+    assert boundary_conflict == ("draft_conflict", "boundary", "AH06_R1_DRAFT_CONFLICT_NO_C")
+
+    # 5. Exhaustive check over ALL committed AH-06 samples (golden 48 + train 24 + val 12 = 84):
+    #    - Zero raw ruling YAML / review_impact: none / superseded_by: null / m09-R008 / m08-R013
+    #    - Every sample carries paired finding_proposal & zero cross-split finding_proposal near-duplicates
+    #    - Every draft_conflict sample has genuine conflict-action semantics (not metadata-only)
+    all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
+    assert len(all_ah06) == 84
+    raw_meta_re = re.compile(r"superseded_by\s*:|review_impact\s*:\s*none|status\s*:\s*draft", re.IGNORECASE)
+    for sample in all_ah06:
+        st = sample["state"]
+        assert sample["source_role"] == "paired_target_and_excerpt"
+        assert isinstance(st.get("finding_proposal"), str) and st["finding_proposal"].strip()
+        assert not raw_meta_re.search(st["source_excerpt"]), (
+            f"{sample['sample_id']} contains raw ruling YAML metadata in source_excerpt"
+        )
+        assert not raw_meta_re.search(st["finding_proposal"]), (
+            f"{sample['sample_id']} contains raw ruling YAML metadata in finding_proposal"
+        )
+        assert "m09-R008" not in st["source_excerpt"] and "m08-R013" not in st["source_excerpt"], (
+            f"{sample['sample_id']} includes review_impact: none ruling"
+        )
+        if sample["label"] == "draft_conflict":
+            prop = st["finding_proposal"]
+            assert any(
+                tok in prop
+                for tok in ("違反", "牴觸", "衝突", "背離", "繞過", "推翻", "覆寫", "未遵守", "不符", "落在鐵律禁止")
+            ), f"{sample['sample_id']} labeled draft_conflict without explicit conflict action: {prop!r}"
+
+    from kevh.dataset.leakage import _detect_cross_split_text_duplicates
+
+    prop_records = [
+        (s["sample_id"], s["node_id"], s["split"], "finding_proposal", s["state"]["finding_proposal"])
+        for s in all_ah06
+    ]
+    prop_leak = _detect_cross_split_text_duplicates(prop_records, threshold=0.80, shingle_k=5)
+    assert prop_leak["ok"] is True, f"Cross-split finding_proposal leakage detected: {prop_leak}"
+
+
 def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root: Path) -> None:
     """scenario_group_id must depend strictly on content (never split) so leakage.py independently catches reuse."""
     all_samples = _load_all_committed_samples(repo_root)
@@ -1333,10 +1466,16 @@ def test_validation_report_discloses_assumption_a3(repo_root: Path) -> None:
     assert "direct_decision_excerpt" in report["source_role_disclosure"]
     assert "paired_target_and_excerpt" in report["source_role_disclosure"]
     paired_desc = report["source_role_disclosure"]["paired_target_and_excerpt"]
+    assert "AH-06" in paired_desc
     assert "AH-07" in paired_desc
     assert "非歷史事件記錄" in paired_desc
     prov = report["provenance_disclosure"]
     assert "source_sha256" in prov["source_sha256_scope"]
+    assert "AH-06" in prov["paired_synthetic_contexts"]
+    ah06_prov = prov["paired_synthetic_contexts"]["AH-06"]
+    assert ah06_prov["source_role"] == "paired_target_and_excerpt"
+    assert ah06_prov["synthetic_fields"] == ["finding_proposal"]
+    assert "非歷史 PR 事件記錄" in ah06_prov["assumption"]
     assert "AH-07" in prov["paired_synthetic_contexts"]
     ah07_prov = prov["paired_synthetic_contexts"]["AH-07"]
     assert ah07_prov["source_role"] == "paired_target_and_excerpt"
