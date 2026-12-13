@@ -21,44 +21,53 @@ class _L0TermRule:
     pattern: Pattern[str]
 
 
+_ASCII_BOUNDARY_PREFIX = r"(?<![A-Za-z0-9_])"
+_ASCII_BOUNDARY_SUFFIX = r"(?![A-Za-z0-9_])"
+
+
+def _ascii_word(pattern: str, *, flags: int = 0) -> Pattern[str]:
+    """Compile an ASCII-word-bounded pattern so CJK-adjacent English terms still match."""
+    return re.compile(f"{_ASCII_BOUNDARY_PREFIX}(?:{pattern}){_ASCII_BOUNDARY_SUFFIX}", flags)
+
+
 _L0_TERM_RULES: tuple[_L0TermRule, ...] = (
     # Core L0 redline English keywords
-    _L0TermRule("permission", "permission", re.compile(r"\bpermissions?\b", re.IGNORECASE)),
-    _L0TermRule("payment", "payment", re.compile(r"\bpayments?\b", re.IGNORECASE)),
-    _L0TermRule("state", "state", re.compile(r"\bstate\b", re.IGNORECASE)),
-    _L0TermRule("lock", "lock", re.compile(r"\blocks?\b", re.IGNORECASE)),
-    _L0TermRule("hash", "hash", re.compile(r"\b(?:hash(?:es|ing)?|sha-?256)\b", re.IGNORECASE)),
-    _L0TermRule("approved", "approved", re.compile(r"\bapproved\b", re.IGNORECASE)),
+    _L0TermRule("permission", "permission", _ascii_word(r"permissions?", flags=re.IGNORECASE)),
+    _L0TermRule("payment", "payment", _ascii_word(r"payments?", flags=re.IGNORECASE)),
+    _L0TermRule("state", "state", _ascii_word(r"state", flags=re.IGNORECASE)),
+    _L0TermRule("lock", "lock", _ascii_word(r"locks?", flags=re.IGNORECASE)),
+    _L0TermRule("hash", "hash", _ascii_word(r"hash(?:es|ing)?|sha-?256", flags=re.IGNORECASE)),
+    _L0TermRule("approved", "approved", _ascii_word(r"approved", flags=re.IGNORECASE)),
     # GAS / deterministic code identifiers (L0 hard gates)
     _L0TermRule(
         "permission",
         "enforceActionPermission_",
-        re.compile(r"\benforceActionPermission_\b"),
+        _ascii_word(r"enforceActionPermission_"),
     ),
     _L0TermRule(
         "permission",
         "M8_ACTION_PERM_MAP",
-        re.compile(r"\bM8_ACTION_PERM_MAP\b"),
+        _ascii_word(r"M8_ACTION_PERM_MAP"),
     ),
     _L0TermRule(
         "lock",
         "M09_CWR2_",
-        re.compile(r"\bM09_CWR2_[A-Za-z0-9_]*"),
+        re.compile(rf"{_ASCII_BOUNDARY_PREFIX}M09_CWR2_[A-Za-z0-9_]*"),
     ),
     _L0TermRule(
         "lock",
         "_m09AcquireClaimWriteFence_",
-        re.compile(r"\b_m09AcquireClaimWriteFence_\b"),
+        _ascii_word(r"_m09AcquireClaimWriteFence_"),
     ),
     _L0TermRule(
         "destructive_data",
         "deleteDatabase",
-        re.compile(r"\bdeleteDatabase\b"),
+        _ascii_word(r"deleteDatabase"),
     ),
     _L0TermRule(
         "destructive_data",
         "objectStore.clear",
-        re.compile(r"\bobjectStore\.clear\s*\("),
+        re.compile(rf"{_ASCII_BOUNDARY_PREFIX}objectStore\.clear\s*\("),
     ),
     # High-risk Traditional Chinese keywords
     _L0TermRule("payment", "金流", re.compile(r"金流")),

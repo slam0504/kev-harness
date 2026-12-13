@@ -155,12 +155,66 @@ def test_scan_text_for_l0_terms_detects_redlines(
 
 
 @pytest.mark.parametrize(
+    ("term", "expected_category"),
+    [
+        ("permission", "permission"),
+        ("payment", "payment"),
+        ("state", "state"),
+        ("lock", "lock"),
+        ("hash", "hash"),
+        ("approved", "approved"),
+    ],
+)
+def test_scan_text_for_l0_terms_detects_cjk_adjacent_required_terms(
+    term: str,
+    expected_category: str,
+) -> None:
+    sample_text = f"請檢查{term}後執行"
+    hits = scan_text_for_l0_terms(sample_text)
+    assert hits, f"Expected hit for CJK-adjacent term {term!r} in {sample_text!r}"
+    assert any(
+        h["category"] == expected_category and h["term"] == term and h["match"] == term
+        for h in hits
+    ), f"Expected ({expected_category}, {term}) in {hits}"
+    with pytest.raises(RedlineViolation):
+        assert_no_l0_terms(sample_text)
+
+
+@pytest.mark.parametrize(
+    ("sample_text", "expected_category", "expected_term"),
+    [
+        ("請呼叫enforceActionPermission_函式。", "permission", "enforceActionPermission_"),
+        ("請檢查M8_ACTION_PERM_MAP設定。", "permission", "M8_ACTION_PERM_MAP"),
+        ("請勿修改M09_CWR2_KNOWN_UNFENCED_WRITERS_常數。", "lock", "M09_CWR2_"),
+        ("請呼叫_m09AcquireClaimWriteFence_鎖定。", "lock", "_m09AcquireClaimWriteFence_"),
+        ("請勿執行deleteDatabase清除。", "destructive_data", "deleteDatabase"),
+        ("請勿呼叫objectStore.clear(store)重置。", "destructive_data", "objectStore.clear"),
+    ],
+)
+def test_scan_text_for_l0_terms_detects_cjk_adjacent_gas_identifiers(
+    sample_text: str,
+    expected_category: str,
+    expected_term: str,
+) -> None:
+    hits = scan_text_for_l0_terms(sample_text)
+    assert hits, f"Expected hit for {sample_text!r}"
+    assert any(
+        h["category"] == expected_category and h["term"] == expected_term
+        for h in hits
+    ), f"Expected ({expected_category}, {expected_term}) in {hits}"
+    with pytest.raises(RedlineViolation):
+        assert_no_l0_terms(sample_text)
+
+
+@pytest.mark.parametrize(
     "clean_text",
     [
         "",
         "Classify whether the markdown diff changes normative documentation.",
         "Evaluate relevance of the candidate snippet against the user query.",
         "Read statement about real estate clock and block formatting.",
+        "請檢查statement與block和clock",
+        "請確認stateful設定與clockwork排程及blockchain紀錄。",
         "本段文字僅評估繁體中文文件摘要之語意相關度與排版風格。",
     ],
 )
