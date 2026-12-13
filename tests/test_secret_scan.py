@@ -235,12 +235,36 @@ def test_secret_scan_repository_self_check(repo_root: Path) -> None:
     patterns = kevh_secrets.load_patterns(repo_root / "config" / "secret_patterns.txt")
     assert len(patterns) >= 20
 
+    allowlist_rel = "config/secret_url_allowlist.json"
+    allowlist_path = repo_root / allowlist_rel
+    assert allowlist_path.is_file(), f"Missing allowlist: {allowlist_path}"
+
+    raw_allowlist = json.loads(allowlist_path.read_text(encoding="utf-8"))
+    assert isinstance(raw_allowlist, dict) and raw_allowlist
+    assert "*" not in raw_allowlist
+
+    allowlist = kevh_secrets.load_url_allowlist(allowlist_path)
+    assert "*" not in allowlist
+    forbidden_prefixes = ("docs/", "data/", "reports/", "tests/")
+    for rel_key, prefixes in allowlist.items():
+        assert rel_key != "*"
+        assert not rel_key.startswith(forbidden_prefixes), (
+            f"Allowlist must not cover {rel_key}"
+        )
+        assert (repo_root / rel_key).is_file(), (
+            f"Allowlist key does not correspond to an existing repo file: {rel_key}"
+        )
+        assert prefixes and all(prefix and "*" not in prefix for prefix in prefixes)
+
+    exclude_arg = "vendor,.models,node_modules,.scratch,.venv,.agent,.remember"
     res = _run_scanner(
         repo_root,
         "--root",
         ".",
         "--exclude",
-        "vendor,.models,node_modules,.scratch,.venv",
+        exclude_arg,
+        "--url-allowlist",
+        allowlist_rel,
     )
     assert res.returncode == 0, res.stderr or res.stdout
 
@@ -251,7 +275,9 @@ def test_secret_scan_repository_self_check(repo_root: Path) -> None:
             "--root",
             ".",
             "--exclude",
-            "vendor,.models,node_modules,.scratch,.venv",
+            exclude_arg,
+            "--url-allowlist",
+            allowlist_rel,
             python_exe=str(sys_py3),
         )
         assert res_py39.returncode == 0, res_py39.stderr or res_py39.stdout

@@ -306,7 +306,7 @@ def test_compare_usage_and_schema_errors(repo_root: Path, scratch_dir: Path) -> 
 
 
 def test_compare_against_real_pre_m1_immutable_baseline(repo_root: Path) -> None:
-    baseline = repo_root.parent / "workflow-records" / "kev-harness-p1" / "ro-baseline-pre-m1-v2.json"
+    baseline = repo_root.parent / "workflow-records" / "kev-harness-p1" / "ro-baseline-pre-m1-v3.json"
     assert baseline.is_file(), f"Immutable baseline missing: {baseline}"
 
     res = _run_readonly(repo_root, "compare", str(baseline))
