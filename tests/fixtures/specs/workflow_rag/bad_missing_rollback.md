@@ -2,7 +2,7 @@
 
 ## 本地零外部相依 Adapter 契約
 
-- 退出碼 `0` / `1` / `2` / `3` / `4` / `64`，`SCHEMA_VERSION = 1`，`additionalProperties: false`，`ALLOW` / `ASK` / `BLOCK`，`score` 與 `answer_confidence`。
+- 退出碼 `0` / `1` / `2` / `3` / `4` / `64`，`SCHEMA_VERSION = 1`，`additionalProperties: false`，`ALLOW` / `ASK` / `BLOCK`，`selected_choice`、`options`、`probability`、`decision`、`score`、`scale`、`answer_confidence`、`entropy_confidence`、`abstained`。
 
 ## 前後置 L0 護欄銜接
 
@@ -14,7 +14,7 @@
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線
 
-- 引述 `@spike06/docs/05-routing.md:58-85` 的 `5,427` 行實證。
+- 引述 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:58-85` 的 `5,427` 行實證（`RAW_EVIDENCE_UNAVAILABLE`）。
 - 門檻 `0.05`、`0.35`、`0.75`、`0.85`。
 
 ## Workflow QA 與中性規範合規

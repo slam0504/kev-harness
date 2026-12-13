@@ -22,10 +22,21 @@ class AliasRef:
     raw: str = ""
 
 
+# Terminate path segments only on whitespace, quotes/backticks, ASCII delimiters,
+# and CJK/fullwidth punctuation & brackets; preserve '.', '-', '_', '/', and Unicode/CJK.
+_PATH_SEG_CHAR = (
+    r"[^\s/`'\"<>()\[\]{},;:!?|\\*"
+    r"\u3001\uff0c\u3002\uff1b\uff1a\uff1f\uff01"
+    r"\uff08\uff09\u300c\u300d\u300e\u300f\u3010\u3011"
+    r"\u300a\u300b\u3008\u3009\u3014\u3015\uff3b\uff3d\uff5b\uff5d"
+    r"\uff0f\uff3c\uff5c\uff1c\uff1e\uff02\uff07"
+    r"\u2018\u2019\u201c\u201d\u2014\u2013\u2026\u00b7\u2027\uff5e#]"
+)
+
 _ALIAS_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])"
     r"@(?P<alias>[A-Za-z0-9][A-Za-z0-9_-]*)"
-    r"/(?P<rel_path>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/?)"
+    rf"/(?P<rel_path>{_PATH_SEG_CHAR}+(?:/{_PATH_SEG_CHAR}+)*/?)"
     r"(?::(?P<start>\d+)(?:-(?P<end>\d+))?|#[Ll](?P<hstart>\d+)(?:-[Ll]?(?P<hend>\d+))?)?"
 )
 
@@ -49,7 +60,12 @@ def extract_alias_refs(text: str) -> list[AliasRef]:
             rel_path = match.group("rel_path")
             start_str = match.group("start") or match.group("hstart")
             end_str = match.group("end") or match.group("hend")
-            if start_str is None and rel_path.endswith("."):
+            if (
+                start_str is None
+                and rel_path.endswith(".")
+                and not rel_path.endswith("..")
+                and not rel_path.endswith("/.")
+            ):
                 rel_path = rel_path.rstrip(".")
             if not rel_path:
                 continue
@@ -258,6 +274,22 @@ def check_no_secrets_or_abs_paths(
     return errors
 
 
+def resolve_alias_file(
+    alias: str,
+    rel_path: str,
+    *,
+    repo_root: Path | None = None,
+) -> Path | None:
+    """Resolve an @alias/rel/path safely and return it if it is an existing file."""
+    base_root = repo_root if repo_root is not None else registry.find_repo_root()
+    root_dir = registry.resolve_root(alias, repo_root=base_root)
+    target = (root_dir / rel_path).resolve()
+    target.relative_to(root_dir.resolve())
+    if not target.is_file():
+        return None
+    return target
+
+
 def source_file_contains(
     alias: str,
     rel_path: str,
@@ -266,10 +298,20 @@ def source_file_contains(
     repo_root: Path | None = None,
 ) -> bool:
     """Return True if the resolved external file contains needle."""
-    base_root = repo_root if repo_root is not None else registry.find_repo_root()
-    root_dir = registry.resolve_root(alias, repo_root=base_root)
-    target = (root_dir / rel_path).resolve()
-    target.relative_to(root_dir.resolve())
-    if not target.is_file():
+    target = resolve_alias_file(alias, rel_path, repo_root=repo_root)
+    if target is None:
         return False
     return needle in target.read_text(encoding="utf-8", errors="replace")
+
+
+def count_file_lines(
+    alias: str,
+    rel_path: str,
+    *,
+    repo_root: Path | None = None,
+) -> int | None:
+    """Return line count for a resolved @alias/rel/path file, or None if missing."""
+    target = resolve_alias_file(alias, rel_path, repo_root=repo_root)
+    if target is None:
+        return None
+    return _line_count(target)

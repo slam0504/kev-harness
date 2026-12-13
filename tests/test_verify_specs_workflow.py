@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -51,6 +52,7 @@ def test_real_workflow_rag_spec_passes_both_pythons(repo_root: Path) -> None:
     assert payload["ok"] is True
     assert payload["refs_checked"] > 0
     assert payload["nodes_checked"] >= 18
+    assert payload["raw_rag_json_evidence"] == "UNAVAILABLE_DISCLOSED"
 
     py3 = shutil.which("python3")
     if py3:
@@ -68,14 +70,24 @@ def test_valid_fixture_passes(repo_root: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert "[OK]" in proc.stdout
 
+    proc_json = _run_verify_specs(
+        repo_root, "--spec", "workflow-rag", "--doc", str(fixture), "--json"
+    )
+    assert proc_json.returncode == 0, proc_json.stderr
+    payload = json.loads(proc_json.stdout)
+    assert payload["raw_rag_json_evidence"] == "UNAVAILABLE_DISCLOSED"
+
 
 @pytest.mark.parametrize(
     ("fixture_name", "expected_fragment"),
     [
         ("bad_missing_path.md", "does not exist"),
+        ("bad_missing_chinese_path.md", "不存在.sh"),
         ("bad_unknown_node.md", "WF-99"),
         ("bad_missing_rollback.md", "Shadow Mode"),
         ("bad_out_of_bounds_line.md", "out of bounds"),
+        ("bad_out_of_bounds_chinese_line.md", "out of bounds"),
+        ("bad_missing_raw_evidence_disclosure.md", "RAW_EVIDENCE_UNAVAILABLE"),
     ],
 )
 def test_bad_fixtures_fail_with_exit_1(
@@ -164,8 +176,102 @@ def test_common_extract_and_validate_helpers(repo_root: Path) -> None:
     assert _common.validate_node_ids(nodes, nodes_path=repo_root / "config" / "nodes.json") == []
 
 
+def test_common_unicode_chinese_alias_refs(repo_root: Path) -> None:
+    sample = (
+        "（`@gas-modules-private/m09/程式碼.js:23816-23857`）、"
+        "「@workflow/lib/不存在.sh」，以及"
+        "<@gas-modules-private/m09/程式碼.js:999999>。\n"
+    )
+    refs = _common.extract_alias_refs(sample)
+    assert len(refs) == 3
+
+    assert refs[0].alias == "gas-modules-private"
+    assert refs[0].rel_path == "m09/程式碼.js"
+    assert refs[0].start_line == 23816
+    assert refs[0].end_line == 23857
+    assert _common.validate_alias_refs([refs[0]], repo_root=repo_root) == []
+
+    assert refs[1].alias == "workflow"
+    assert refs[1].rel_path == "lib/不存在.sh"
+    missing_errors = _common.validate_alias_refs([refs[1]], repo_root=repo_root)
+    assert len(missing_errors) == 1
+    assert "不存在.sh" in missing_errors[0]
+    assert "does not exist" in missing_errors[0]
+
+    assert refs[2].alias == "gas-modules-private"
+    assert refs[2].rel_path == "m09/程式碼.js"
+    assert refs[2].start_line == 999999
+    oob_errors = _common.validate_alias_refs([refs[2]], repo_root=repo_root)
+    assert len(oob_errors) == 1
+    assert "out of bounds" in oob_errors[0]
+
+
 def test_workflow_rag_direct_check_reports_stats(repo_root: Path) -> None:
     result = workflow_rag.check(repo_root=repo_root)
     assert result["ok"] is True
     assert result["errors"] == []
     assert result["refs_checked"] > 10
+    assert result["raw_rag_json_evidence"] == "UNAVAILABLE_DISCLOSED"
+
+
+def test_workflow_rag_counts_actual_raw_json_lines_when_present(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    fake_root = scratch_dir / "fake-repo"
+    (fake_root / "config").mkdir(parents=True)
+    shutil.copy2(repo_root / "config" / "nodes.json", fake_root / "config" / "nodes.json")
+    shutil.copy2(
+        repo_root / "config" / "thresholds.json", fake_root / "config" / "thresholds.json"
+    )
+
+    real_roots = json.loads((repo_root / "config" / "roots.json").read_text(encoding="utf-8"))
+    resolved_roots = {
+        alias: os.path.relpath((repo_root / rel).resolve(), fake_root)
+        for alias, rel in real_roots.items()
+    }
+    raw_dir = scratch_dir / "raw-rag"
+    raw_dir.mkdir(parents=True)
+    resolved_roots["raw-rag"] = os.path.relpath(raw_dir, fake_root)
+    (fake_root / "config" / "roots.json").write_text(
+        json.dumps(resolved_roots, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    raw_json_5427 = raw_dir / "ah05_5427.json"
+    lines_5427 = ["{", '  "hits": ['] + ['    "row",'] * 5422 + ['    "last"', "  ]", "}"]
+    assert len(lines_5427) == 5427
+    raw_json_5427.write_text("\n".join(lines_5427) + "\n", encoding="utf-8")
+
+    raw_json_5426 = raw_dir / "ah05_5426.json"
+    lines_5426 = ["{", '  "hits": ['] + ['    "row",'] * 5421 + ['    "last"', "  ]", "}"]
+    assert len(lines_5426) == 5426
+    raw_json_5426.write_text("\n".join(lines_5426) + "\n", encoding="utf-8")
+
+    base_bad_text = (
+        repo_root
+        / "tests"
+        / "fixtures"
+        / "specs"
+        / "workflow_rag"
+        / "bad_missing_raw_evidence_disclosure.md"
+    ).read_text(encoding="utf-8")
+
+    doc_verified = fake_root / "spec_verified.md"
+    doc_verified.write_text(
+        base_bad_text + "\n- 原始 JSON：`@raw-rag/ah05_5427.json:1-5427`\n",
+        encoding="utf-8",
+    )
+    res_verified = workflow_rag.check(doc_path=doc_verified, repo_root=fake_root)
+    assert res_verified["ok"] is True, res_verified["errors"]
+    assert res_verified["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+
+    doc_wrong_lines = fake_root / "spec_wrong_lines.md"
+    doc_wrong_lines.write_text(
+        base_bad_text + "\n- 原始 JSON：`@raw-rag/ah05_5426.json:1-5426`\n",
+        encoding="utf-8",
+    )
+    res_wrong = workflow_rag.check(doc_path=doc_wrong_lines, repo_root=fake_root)
+    assert res_wrong["ok"] is False
+    assert res_wrong["raw_rag_json_evidence"] == "UNAVAILABLE_UNDISCLOSED"
+    assert any("RAW_EVIDENCE_UNAVAILABLE" in err for err in res_wrong["errors"])

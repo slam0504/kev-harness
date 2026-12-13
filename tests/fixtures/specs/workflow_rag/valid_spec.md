@@ -4,7 +4,7 @@
 
 - 退出碼對齊 `tw_adapter.py`（`0`、`1`、`2`、`3`、`4`、`64`）。
 - 嚴守 `@rag-harness/setup/rag-lib/ragcore/contracts.py:16` 的 `SCHEMA_VERSION = 1` 與 `@rag-harness/setup/rag-lib/ragcore/mcp_server.py:38-122` `additionalProperties: false` 不改動。
-- 僅吸收 `ALLOW` / `ASK` / `BLOCK` 與預算帳本模式；分離 `score` 與 `answer_confidence`。
+- 僅吸收 `ALLOW` / `ASK` / `BLOCK` 與預算帳本模式；`l1_decision` 明確定義 `choice`（`selected_choice`、`options`）、`noul`（`probability`、`decision`）、`score`（`score`、`scale`）與共同欄位 `answer_confidence`、`entropy_confidence`、`abstained`。
 
 ## 前後置 L0 護欄銜接
 
@@ -14,11 +14,12 @@
 - `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`（`WF-11`、`WF-13`）
 - `@workflow-l0-p3/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710`（`WF-07`）
 - `@workflow-l0-integ/bdd-acceptance/tools/ac_trace.py:1180-1240`
+- `@gas-modules-private/m09/程式碼.js:23816-23857`（中文檔名有效路徑與行號回歸驗證）
 - L1 節點：`WF-01`、`WF-03`、`WF-08`、`WF-12`、`WF-15`；L2 節點：`WF-09`、`AH-10`。
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線
 
-- 引述 `@spike06/docs/05-routing.md:58-85` 的 `5,427` 行實證。
+- 引述二手來源 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:60` 記載之 `5,427` 行實證；原始 RAG JSON 未落盤，標記 `RAW_EVIDENCE_UNAVAILABLE`。
 - 在 `AH-01` 之後執行展平，再由 `AH-05` `score` 排序、`answer_confidence < 0.75` 退回 L2。
 
 ## Phase 2 Shadow Mode 與 5 分鐘回滾機制

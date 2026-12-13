@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from kevh import registry
 
@@ -63,8 +64,15 @@ _REQUIRED_TOKENS: tuple[str, ...] = (
     "shadow_only",
     "additionalProperties",
     "SCHEMA_VERSION",
+    "selected_choice",
+    "options",
+    "probability",
+    "decision",
     "score",
+    "scale",
     "answer_confidence",
+    "entropy_confidence",
+    "abstained",
     "ALLOW",
     "ASK",
     "BLOCK",
@@ -72,6 +80,82 @@ _REQUIRED_TOKENS: tuple[str, ...] = (
 )
 
 _LINE_5427_RE = re.compile(r"5,?427")
+_SECONDARY_SPIKE06_SOURCES: tuple[str, ...] = (
+    "REPORT.md",
+    "docs/05-routing.md",
+)
+
+
+def _verify_ah05_raw_evidence(
+    text: str,
+    refs: Sequence[_common.AliasRef],
+    *,
+    repo_root: Path,
+) -> tuple[str, list[str]]:
+    """Verify AH-05 5,427-line RAG JSON by actual file line count or honest disclosure."""
+    if not _LINE_5427_RE.search(text):
+        return (
+            "MISSING_REFERENCE",
+            ["Missing AH-05 5,427-line RAG JSON reference in spec."],
+        )
+
+    for ref in refs:
+        if not ref.rel_path.lower().endswith(".json"):
+            continue
+        try:
+            target = _common.resolve_alias_file(
+                ref.alias, ref.rel_path, repo_root=repo_root
+            )
+        except (OSError, ValueError, KeyError):
+            continue
+        if target is None:
+            continue
+        raw_text = target.read_text(encoding="utf-8", errors="replace")
+        line_count = len(raw_text.splitlines())
+        if line_count == 5427:
+            try:
+                json.loads(raw_text)
+            except json.JSONDecodeError:
+                continue
+            return ("VERIFIED_RAW_FILE", [])
+
+    errors: list[str] = []
+    has_disclosure = "RAW_EVIDENCE_UNAVAILABLE" in text
+    if not has_disclosure:
+        errors.append(
+            "AH-05 5,427-line raw RAG JSON is not verified on disk; spec must explicitly "
+            "disclose 'RAW_EVIDENCE_UNAVAILABLE' rather than treating text mention as raw line count verification."
+        )
+
+    spike_paths = {ref.rel_path for ref in refs if ref.alias == "spike06"}
+    secondary_ok = True
+    for sec_rel in _SECONDARY_SPIKE06_SOURCES:
+        if sec_rel not in spike_paths:
+            secondary_ok = False
+            errors.append(
+                f"AH-05 secondary source @spike06/{sec_rel} must be referenced when raw 5,427-line JSON is unavailable."
+            )
+            continue
+        try:
+            has_5427 = _common.source_file_contains(
+                "spike06", sec_rel, "5,427", repo_root=repo_root
+            ) or _common.source_file_contains(
+                "spike06", sec_rel, "5427", repo_root=repo_root
+            )
+        except (OSError, ValueError, KeyError):
+            has_5427 = False
+        if not has_5427:
+            secondary_ok = False
+            errors.append(
+                f"Referenced secondary source @spike06/{sec_rel} does not record 5,427-line AH-05 evidence."
+            )
+
+    status = (
+        "UNAVAILABLE_DISCLOSED"
+        if (has_disclosure and secondary_ok)
+        else "UNAVAILABLE_UNDISCLOSED"
+    )
+    return (status, errors)
 
 
 def check(
@@ -139,28 +223,12 @@ def check(
             if req_node not in seen_nodes:
                 errors.append(f"Spec missing required node coverage: {req_node}")
 
-    # 5. AH-05 5,427-line RAG JSON evidence consistency with @spike06
-    if not _LINE_5427_RE.search(text):
-        errors.append("Missing AH-05 5,427-line RAG JSON reference in spec.")
-    else:
-        spike_refs = [ref for ref in refs if ref.alias == "spike06"]
-        if spike_refs:
-            matched_spike_source = False
-            for sref in spike_refs:
-                try:
-                    if _common.source_file_contains(
-                        "spike06", sref.rel_path, "5,427", repo_root=base_root
-                    ) or _common.source_file_contains(
-                        "spike06", sref.rel_path, "5427", repo_root=base_root
-                    ):
-                        matched_spike_source = True
-                        break
-                except (OSError, ValueError, KeyError):
-                    continue
-            if not matched_spike_source:
-                errors.append(
-                    "Referenced @spike06 file(s) do not contain 5,427-line AH-05 evidence."
-                )
+    # 5. AH-05 5,427-line RAG JSON: verify actual JSON line count if present,
+    # otherwise require explicit RAW_EVIDENCE_UNAVAILABLE + secondary @spike06 sources.
+    raw_rag_json_evidence, ah05_errors = _verify_ah05_raw_evidence(
+        text, refs, repo_root=base_root
+    )
+    errors.extend(ah05_errors)
 
     # 6. Required contract tokens and thresholds
     for token in _REQUIRED_TOKENS:
@@ -181,5 +249,6 @@ def check(
         "doc_path": str(target_doc),
         "refs_checked": len(refs),
         "nodes_checked": len(node_ids),
+        "raw_rag_json_evidence": raw_rag_json_evidence,
         "errors": errors,
     }

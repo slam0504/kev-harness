@@ -1,0 +1,33 @@
+# Bad Fixture: Missing Raw Evidence Disclosure
+
+## 本地零外部相依 Adapter 契約
+
+- 退出碼 `0` / `1` / `2` / `3` / `4` / `64`，`SCHEMA_VERSION = 1`，`additionalProperties: false`，`ALLOW` / `ASK` / `BLOCK`，`selected_choice`、`options`、`probability`、`decision`、`score`、`scale`、`answer_confidence`、`entropy_confidence`、`abstained`。
+
+## 前後置 L0 護欄銜接
+
+- `@workflow/lib/wf-dispatch.sh:262-292`
+- `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`
+- `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`
+- `@rag-harness/setup/rag-lib/teamwork/tw_adapter.py:1-50`
+- `WF-01`、`WF-02`、`WF-03`、`WF-04`、`WF-05`、`WF-06`、`WF-07`、`WF-08`、`WF-09`、`WF-10`、`WF-11`、`WF-12`、`WF-13`、`WF-14`、`WF-15`、`AH-01`、`AH-05`、`AH-10`。
+
+## AH-05 5,427 行 RAG JSON 展平裁剪管線
+
+- 僅提及 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:58-85` 的 `5,427` 行，既未引用真實 5,427 行原始檔也未誠實揭露缺口。
+
+## Phase 2 Shadow Mode 與 5 分鐘回滾機制
+
+- `shadow_only: true`，`0.05`、`0.35`、`0.75`、`0.85`，5 分鐘回滾。
+
+## Workflow QA 與中性規範合規
+
+- 遵守 `@workflow/workflow-qa/doc-size-gate.sh:1-307` 與中性規範。
+
+## 待驗證假設
+
+- 假設項。
+
+## 相容性風險
+
+- 風險項。

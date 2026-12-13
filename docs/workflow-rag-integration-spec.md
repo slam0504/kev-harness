@@ -47,7 +47,7 @@
 
 外層 L1 Sidecar Adapter 封裝 `@rag-harness/setup/rag-lib/teamwork/tw_adapter.py:306-309` 既有的 `canonical_json({"role", "ok", "payload"})` 輸出，並以獨立 sidecar 欄位或獨立 JSON 檔案記錄 L1 輔助判斷，不破壞既有 `tw_adapter.py` CLI 消費端。
 
-#### 輸入 JSON Schema（Wrapper 請求）
+#### 輸入 JSON Schema（Wrapper 請求與三原語型別化輸入）
 
 ```json
 {
@@ -60,6 +60,23 @@
     "role": { "type": "string", "enum": ["explorer", "planner", "builder", "auditor", "sentinel"] },
     "primitive": { "type": "string", "enum": ["choice", "noul", "score"] },
     "query_text": { "type": "string", "minLength": 1 },
+    "options": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 2,
+      "uniqueItems": true
+    },
+    "proposition": { "type": "string", "minLength": 1 },
+    "scale": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min", "max"],
+      "properties": {
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "step": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+      }
+    },
     "shadow_only": { "type": "boolean" },
     "abstain_threshold": { "type": "number", "minimum": 0.75, "maximum": 0.85 },
     "budget": {
@@ -80,11 +97,30 @@
         "limit": { "type": "integer", "minimum": 1 }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "primitive": { "const": "choice" } } },
+      "then": { "required": ["options"] }
+    },
+    {
+      "if": { "properties": { "primitive": { "const": "noul" } } },
+      "then": { "required": ["proposition"] }
+    },
+    {
+      "if": { "properties": { "primitive": { "const": "score" } } },
+      "then": { "required": ["scale"] }
+    }
+  ]
 }
 ```
 
-#### 輸出 JSON Schema（Wrapper 回應與 Score／Confidence 分離）
+- **三原語輸入來源明訂**：
+  - `choice`（如 `WF-01`、`WF-15`）：`options` 由節點定義的有限類別清單注入（例如 `["簡單", "中等", "複雜"]`），不可留空或由模型自由發散類別。
+  - `noul`（如 `WF-03`、`WF-08`、`WF-12`）：`proposition` 注入明確二元判斷命題（例如「是否包含高風險操作」或「是否影響使用者可見行為」）。
+  - `score`（如 `AH-05`）：`scale` 明確定義評分上下界與步進（預設 `{"min": 0.0, "max": 1.0, "step": null}`）。
+
+#### 輸出 JSON Schema（Wrapper 回應、三原語 `l1_decision` 與 Score／Confidence 分離）
 
 ```json
 {
@@ -101,14 +137,47 @@
     "l1_decision": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["primitive", "score", "answer_confidence", "abstained", "fallback_target"],
+      "required": ["primitive", "answer_confidence", "entropy_confidence", "abstained", "fallback_target"],
       "properties": {
         "primitive": { "type": "string", "enum": ["choice", "noul", "score"] },
+        "selected_choice": { "type": ["string", "null"] },
+        "options": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 2
+        },
+        "probability": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "decision": { "type": ["boolean", "null"] },
         "score": { "type": ["number", "null"] },
+        "scale": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["min", "max"],
+          "properties": {
+            "min": { "type": "number" },
+            "max": { "type": "number" },
+            "step": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+          }
+        },
         "answer_confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "entropy_confidence": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
         "abstained": { "type": "boolean" },
         "fallback_target": { "type": "string", "enum": ["none", "L2_llm", "human_review"] }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "primitive": { "const": "choice" } } },
+          "then": { "required": ["selected_choice", "options"] }
+        },
+        {
+          "if": { "properties": { "primitive": { "const": "noul" } } },
+          "then": { "required": ["probability", "decision"] }
+        },
+        {
+          "if": { "properties": { "primitive": { "const": "score" } } },
+          "then": { "required": ["score", "scale"] }
+        }
+      ]
     },
     "budget_ledger": {
       "type": "object",
@@ -120,12 +189,32 @@
         "exceeded": { "type": "boolean" }
       }
     },
-    "payload": { "type": "object" }
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "query": { "type": "object" },
+        "result": { "type": "string", "enum": ["HITS", "NO_HITS"] },
+        "index": { "type": "object" },
+        "hits": { "type": "array", "items": { "type": "object" } },
+        "constraints": { "type": "array", "items": { "type": "object" } },
+        "excluded": { "type": "array", "items": { "type": "object" } },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "verified": { "type": "array", "items": { "type": "object" } },
+        "failed": { "type": "array", "items": { "type": "object" } },
+        "errors": { "type": "array", "items": { "type": "string" } },
+        "staged_path": { "type": ["string", "null"] },
+        "draft_status": { "type": ["string", "null"] }
+      }
+    }
   }
 }
 ```
 
-- **`Score` 原語語意分離（強制）**：依 `@spike06/docs/05-routing.md:62`，`score` 僅代表片段相關度或量表期望分數（供排序與預算裁剪），`answer_confidence`（或 entropy confidence）才代表模型對自身判斷的不確定度並作為 `abstain_threshold` 棄權依據；兩者嚴禁合併或混用。
+- **三原語結果與型別化 `payload` 邊界（禁止任意欄位塞入 `payload`）**：
+  - `choice` 必填 `selected_choice`（必屬輸入 `options` 之一；當 `abstained: true` 或 `BLOCK` 時為 `null`）與 `options`；`noul` 必填 `probability`（`[0.0, 1.0]` 校準機率）與 `decision`（`true`/`false`，棄權或阻斷時為 `null`）；`score` 必填 `score` 與 `scale`。
+  - 共同欄位 `answer_confidence`、`entropy_confidence`、`abstained` 與 `fallback_target` 統一置於 `l1_decision`（`additionalProperties: false`）；`payload` 僅透傳 `@rag-harness/setup/rag-lib/teamwork/INTEGRATION.md:8-18` 既有 `tw_adapter.py` 角色輸出欄位（同樣 `additionalProperties: false`），禁止實作者將未定義的 L1 決策屬性塞進 `payload`。
+- **`Score` 原語語意分離（強制）**：依 `@spike06/docs/05-routing.md:62`，`score` 僅代表 `scale` 上之片段相關度或量表期望分數（供排序與預算裁剪），`answer_confidence`（或 `entropy_confidence`）才代表模型對自身判斷的不確定度並作為 `abstain_threshold` 棄權依據；兩者嚴禁合併或混用。
 - **Kev 多題隔離規則**：呼叫 `kev` 進行多題評分（如 `AH-05` 批次片段裁剪）時，必須走 `is_hybrid()` / `forward_rows_batch()` 或「一題一列」獨立請求，禁止將多筆 chunk 問題共享未重置的混合快取狀態。
 
 #### 退出碼對齊表（完全對齊 `tw_adapter.py`）
@@ -192,9 +281,19 @@ flowchart LR
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線
 
-### 問題實證出處
+### 問題實證出處與原始檔揭露（`RAW_EVIDENCE_UNAVAILABLE`）
 
-依 `@spike06/REPORT.md:25`、`@spike06/REPORT.md:83`、`@spike06/docs/05-routing.md:60` 與 `@spike06/data/decision_nodes_ai_harness.json:64` 實測紀錄，呼叫 `ai-harness-rag` `rag_query("M09 鎖 fence 裁示", limit=5)` 會回傳高達 **5,427 行 JSON**，單一 `module-spec` chunk 夾帶跨多版修訂（`v1.7–v2.0`、`B332–F88`）。依 `@spike06/REPORT.md:191` 敏感度分析，未經展平壓縮直接注入會將輸入暴增至約 `24,000` tokens 且 L1 誤差升高；直接交由 System 1 推理長文又易發生多跳取代失效。
+依二手研究紀錄 `@spike06/REPORT.md:25`、`@spike06/REPORT.md:83`、`@spike06/docs/05-routing.md:60` 與 `@spike06/data/decision_nodes_ai_harness.json:64` 記載，呼叫 `ai-harness-rag` `rag_query("M09 鎖 fence 裁示", limit=5)` 曾回傳高達 **5,427 行 JSON**，單一 `module-spec` chunk 夾帶跨多版修訂（`v1.7–v2.0`、`B332–F88`）；依 `@spike06/REPORT.md:191` 敏感度分析，未經展平壓縮直接注入會將輸入暴增至約 `24,000` tokens 且 L1 誤差升高；直接交由 System 1 推理長文又易發生多跳取代失效。
+
+> **誠實揭露（`RAW_EVIDENCE_UNAVAILABLE`）**：經實地盤點確認，`@spike06` 與 `@ai-harness` 皆**未保存**該次 `rag_query("M09 鎖 fence 裁示", limit=5)` 的原始 5,427 行 JSON 檔案（`@spike06` 倉儲內最大 JSON 僅 1,015 行）。`5,427` 為 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:60` 所載之二手實測數值；本規格書明確標記 `RAW_EVIDENCE_UNAVAILABLE`，**不宣稱已獨立重算原始 JSON 檔案行數**。於 Phase 2 掛載實際 SQLite RAG DB 後，須以 `@rag-harness/setup/rag-lib/rag.py`（介面定義見 `@rag-harness/setup/rag-lib/ragcore/cli.py:201-247`）重現量測：
+>
+> ```bash
+> python3 setup/rag-lib/rag.py query \
+>   --db "${WORKFLOW_RAG_DB}" \
+>   --text "M09 鎖 fence 裁示" \
+>   --limit 5 \
+>   | python3 -m json.tool | wc -l
+> ```
 
 ### 外層 Wrapper / Sidecar 四階段管線
 
@@ -304,6 +403,7 @@ flowchart LR
 2. **`AH-05` 70% 壓縮無失真假設**：將 5,427 行 RAG JSON 經 L0 展平後再由 `AH-05` `Score` 裁剪 70%，是否會截斷跨版修訂的間接取代線索，尚待 Phase 1/2 對照實測確認。
 3. **43 條 `draft` ruling 核准進度**：目前 `ai-harness` 全庫 `approved = 0`、`draft = 43`（`m08`: 29、`m09`: 14），在完成人工審核升級前，`Planner` 有效 `constraints` 覆蓋率可能偏低且大量命中 `excluded (not_approved)`。
 4. **冷啟動延遲與記憶體預算**：在 Apple M1 Max 64GB 環境同時載入 `kev` MLX 模型與執行 `tw_adapter.py` + SQLite FTS5 查詢時，並行子代理的統一記憶體峰值需實測驗證是否低於預算上限。
+5. **A5 原始 5,427 行 RAG JSON 未落盤（`RAW_EVIDENCE_UNAVAILABLE`）**：`5,427` 行僅為二手來源 `@spike06/REPORT.md:25` 與 `@spike06/docs/05-routing.md:60` 所記載的實測數值，`@spike06`（最大 JSON 僅 1,015 行）與 `@ai-harness` 皆未保存該次查詢之原始 JSON 回傳檔，本規格不宣稱已獨立重算原始檔案行數。待 Phase 2 掛載真實 `WORKFLOW_RAG_DB` 時，須執行 `python3 setup/rag-lib/rag.py query --db "${WORKFLOW_RAG_DB}" --text "M09 鎖 fence 裁示" --limit 5 | python3 -m json.tool | wc -l` 重現量測並落盤校驗。
 
 ---
 
