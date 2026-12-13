@@ -126,6 +126,9 @@ _LINE_5427_RE = re.compile(r"5,?427")
 _RULING_ID_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_-])(m(?:08|09)-R\d{3})(?![A-Za-z0-9_-])")
 _RULING_ID_DEF_RE = re.compile(r"^id:\s*(m(?:08|09)-R\d{3})\s*$", re.MULTILINE)
 _FEATURE_ID_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_])(F\d{2,3})(?![A-Za-z0-9_])")
+_BUILD_FEATURE_ID_TEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(B\d+_F\d+)(?![A-Za-z0-9_])"
+)
 
 _FINDING_C_PROHIBITION_RE = re.compile(
     r"(?:(?:嚴禁|禁止|不得|不可)[^\n。；]{0,30}Finding\s*[`'\"]?C(?![A-Za-z0-9_]))"
@@ -133,33 +136,50 @@ _FINDING_C_PROHIBITION_RE = re.compile(
 )
 
 _FINDING_C_PERMISSIVE_RE = re.compile(
-    r"(?:(?:允許|可以|可對|直接|正常)[^\n。；]{0,25}(?:輸出|產出|判為|歸類為|判定為)[^\n。；]{0,15}Finding\s*[`'\"]?C(?![A-Za-z0-9_]))"
-    r"|(?:對\s*draft[^\n。；]{0,25}(?:輸出|產出|判)[^\n。；]{0,15}Finding\s*[`'\"]?C(?![A-Za-z0-9_]))"
+    r"(?:(?:准許|允許|容許|許可|核准|可以|可直接|可對|直接|正常)[^\n。；;，,]{0,25}"
+    r"(?:輸出|產出|發出|發布|給出|判為|歸類為|判定為)[^\n。；;，,]{0,15}Finding\s*[`'\"]?C(?![A-Za-z0-9_]))"
+    r"|(?:對\s*draft[^\n。；;，,]{0,25}(?:輸出|產出|判)[^\n。；;，,]{0,15}Finding\s*[`'\"]?C(?![A-Za-z0-9_]))"
+    r"|(?:\b(?:allow(?:s|ed)?|permit(?:s|ted)?|can|may)\s+(?:direct\s+|directly\s+)?"
+    r"(?:emitting|outputting|emit|output|to\s+emit|to\s+output)\s+(?:of\s+)?(?:a\s+)?"
+    r"Finding\s*[`'\"]?C(?![A-Za-z0-9_]))"
     r"|(?:finding_c_permitted\s*[:=]\s*true)",
     re.IGNORECASE,
 )
 
+_FINDING_C_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不|非|無|未|勿|免|禁|嚴禁|禁止|不得|不可|絕不|決不|永不)"
+    r"|(?:\b(?:not|never|no|cannot|can't|won't|don't|do\s+not|does\s+not|"
+    r"did\s+not|must\s+not|shall\s+not|should\s+not|prohibit\w*|forbid\w*|disallow\w*)\b)",
+    re.IGNORECASE,
+)
 
-def _load_ruling_ids(
-    rel_path: str,
-    *,
-    repo_root: Path,
-) -> tuple[set[str], list[str]]:
-    target = _common.resolve_alias_file("ai-harness", rel_path, repo_root=repo_root)
-    if target is None:
-        return (set(), [f"Missing ruling source file @ai-harness/{rel_path}"])
-    content = target.read_text(encoding="utf-8", errors="replace")
-    return (set(_RULING_ID_DEF_RE.findall(content)), [])
+
+def _has_permissive_finding_c(text: str) -> bool:
+    """Return True if text contains an unnegated permissive Finding C statement."""
+    for match in _FINDING_C_PERMISSIVE_RE.finditer(text):
+        matched_text = match.group(0)
+        if matched_text.lower().startswith("finding_c_permitted"):
+            return True
+        raw_prefix = text[max(0, match.start() - 24) : match.start()]
+        clause_prefix = re.split(
+            r"[\n。；;，,（()\[\]、]|Finding|但|卻|\b(?:but|however|yet)\b",
+            raw_prefix,
+            flags=re.IGNORECASE,
+        )[-1]
+        if not _FINDING_C_NEGATION_PREFIX_RE.search(clause_prefix):
+            return True
+    return False
 
 
 def _load_source_text(
     rel_path: str,
     *,
     repo_root: Path,
+    label: str = "source",
 ) -> tuple[str | None, list[str]]:
     target = _common.resolve_alias_file("ai-harness", rel_path, repo_root=repo_root)
     if target is None:
-        return (None, [f"Missing BDD source file @ai-harness/{rel_path}"])
+        return (None, [f"Missing {label} file @ai-harness/{rel_path}"])
     return (target.read_text(encoding="utf-8", errors="replace"), [])
 
 
@@ -170,25 +190,33 @@ def _validate_rule_ids(
 ) -> tuple[int, list[str]]:
     errors: list[str] = []
 
-    m08_rulings, errs_m08 = _load_ruling_ids(
-        "knowledge/modules/m08/rulings.md", repo_root=repo_root
+    m08_rulings_text, errs_m08 = _load_source_text(
+        "knowledge/modules/m08/rulings.md", repo_root=repo_root, label="ruling source"
     )
-    m09_rulings, errs_m09 = _load_ruling_ids(
-        "knowledge/modules/m09/rulings.md", repo_root=repo_root
+    m09_rulings_text, errs_m09 = _load_source_text(
+        "knowledge/modules/m09/rulings.md", repo_root=repo_root, label="ruling source"
     )
     m08_bdd_text, errs_b08 = _load_source_text(
-        "knowledge/modules/m08/specs/bdd-scenarios.md", repo_root=repo_root
+        "knowledge/modules/m08/specs/bdd-scenarios.md",
+        repo_root=repo_root,
+        label="BDD source",
     )
     m09_bdd_text, errs_b09 = _load_source_text(
-        "knowledge/modules/m09/specs/bdd-scenarios.md", repo_root=repo_root
+        "knowledge/modules/m09/specs/bdd-scenarios.md",
+        repo_root=repo_root,
+        label="BDD source",
     )
     errors.extend(errs_m08 + errs_m09 + errs_b08 + errs_b09)
     if errors:
         return (0, errors)
 
+    m08_rulings = set(_RULING_ID_DEF_RE.findall(m08_rulings_text or ""))
+    m09_rulings = set(_RULING_ID_DEF_RE.findall(m09_rulings_text or ""))
+
     ruling_ids = sorted(set(_RULING_ID_TEXT_RE.findall(text)))
     feature_ids = sorted(set(_FEATURE_ID_TEXT_RE.findall(text)))
-    seen_all = set(ruling_ids) | set(feature_ids)
+    build_feature_ids = sorted(set(_BUILD_FEATURE_ID_TEXT_RE.findall(text)))
+    seen_all = set(ruling_ids) | set(feature_ids) | set(build_feature_ids)
 
     for req_rule in _REQUIRED_RULE_IDS:
         if req_rule not in seen_all:
@@ -208,13 +236,33 @@ def _validate_rule_ids(
 
     combined_bdd = (m09_bdd_text or "") + "\n" + (m08_bdd_text or "")
     for fid in feature_ids:
-        if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(fid)}(?![A-Za-z0-9_])", combined_bdd):
+        if not re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(fid)}(?![A-Za-z0-9_])", combined_bdd
+        ):
             errors.append(
                 f"Feature/rule ID {fid!r} not found in @ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md "
                 f"or m08/specs/bdd-scenarios.md"
             )
 
-    return (len(ruling_ids) + len(feature_ids), errors)
+    combined_bdd_rulings = "\n".join(
+        (
+            m09_bdd_text or "",
+            m08_bdd_text or "",
+            m09_rulings_text or "",
+            m08_rulings_text or "",
+        )
+    )
+    for bfid in build_feature_ids:
+        if not re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(bfid)}(?![A-Za-z0-9_])",
+            combined_bdd_rulings,
+        ):
+            errors.append(
+                f"Build feature/rule ID {bfid!r} not found in @ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md, "
+                f"m08/specs/bdd-scenarios.md, or m08/m09 rulings.md"
+            )
+
+    return (len(ruling_ids) + len(feature_ids) + len(build_feature_ids), errors)
 
 
 def check(
@@ -315,7 +363,7 @@ def check(
         errors.append(
             "Spec must explicitly prohibit outputting Finding C while rulings remain draft."
         )
-    if _FINDING_C_PERMISSIVE_RE.search(text):
+    if _has_permissive_finding_c(text):
         errors.append(
             "Spec must not permit outputting Finding C on draft rulings (forbidden permissive Finding C statement)."
         )

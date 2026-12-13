@@ -52,7 +52,7 @@ def test_real_gas_review_pr_spec_passes_both_pythons(repo_root: Path) -> None:
     assert payload["spec"] == "gas-review-pr"
     assert payload["refs_checked"] >= 40
     assert payload["nodes_checked"] >= 25
-    assert payload["rules_checked"] >= 5
+    assert payload["rules_checked"] >= 8
 
     for py_path in ("/usr/bin/python3", "/opt/homebrew/bin/python3.13"):
         if Path(py_path).is_file():
@@ -221,10 +221,94 @@ def test_missing_draft_keyword_fails_with_exit_1(
     assert "draft" in proc.stderr
 
 
+def test_build_feature_id_paired_pass_and_fail(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    real_spec_text = (repo_root / "docs" / "gas-review-pr-kev-spec.md").read_text(
+        encoding="utf-8"
+    )
+    assert "B457_F5" in real_spec_text
+
+    ok_doc = scratch_dir / "ok_build_feature.md"
+    ok_doc.write_text(real_spec_text, encoding="utf-8")
+    proc_ok = _run_verify_specs(
+        repo_root, "--spec", "gas-review-pr", "--doc", str(ok_doc), "--json"
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    ok_payload = json.loads(proc_ok.stdout)
+    assert ok_payload["ok"] is True
+    assert ok_payload["rules_checked"] >= 8
+
+    bad_doc = scratch_dir / "bad_build_feature.md"
+    bad_doc.write_text(
+        real_spec_text.replace("B457_F5", "B457_F999"), encoding="utf-8"
+    )
+    proc_bad = _run_verify_specs(
+        repo_root, "--spec", "gas-review-pr", "--doc", str(bad_doc)
+    )
+    assert proc_bad.returncode == 1
+    assert "B457_F999" in proc_bad.stderr
+
+
+@pytest.mark.parametrize(
+    "contradictory_sentence",
+    [
+        "准許輸出 Finding `C`。",
+        "允許輸出 Finding `C`。",
+        "可直接輸出 Finding `C`。",
+        "allow emitting Finding `C`.",
+        "allows direct outputting Finding `C`.",
+        "allowed emitting Finding `C`.",
+    ],
+)
+def test_contradictory_permissive_finding_c_fails_with_exit_1(
+    repo_root: Path,
+    scratch_dir: Path,
+    contradictory_sentence: str,
+) -> None:
+    valid_text = (
+        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
+    ).read_text(encoding="utf-8")
+    bad_doc = scratch_dir / "bad_contradictory_finding_c.md"
+    bad_doc.write_text(valid_text + f"\n- {contradictory_sentence}\n", encoding="utf-8")
+
+    proc = _run_verify_specs(
+        repo_root, "--spec", "gas-review-pr", "--doc", str(bad_doc)
+    )
+    assert proc.returncode == 1
+    assert "Finding C" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    "prohibition_sentence",
+    [
+        "禁止直接輸出 Finding `C`。",
+        "嚴禁輸出 Finding `C`。",
+        "Do not allow direct outputting Finding `C`.",
+    ],
+)
+def test_explicit_finding_c_prohibition_variations_pass(
+    repo_root: Path,
+    scratch_dir: Path,
+    prohibition_sentence: str,
+) -> None:
+    valid_text = (
+        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
+    ).read_text(encoding="utf-8")
+    ok_doc = scratch_dir / "ok_prohibition_finding_c.md"
+    ok_doc.write_text(valid_text + f"\n- {prohibition_sentence}\n", encoding="utf-8")
+
+    proc = _run_verify_specs(
+        repo_root, "--spec", "gas-review-pr", "--doc", str(ok_doc)
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_gas_review_pr_direct_check_reports_stats(repo_root: Path) -> None:
     result = gas_review_pr.check(repo_root=repo_root)
     assert result["ok"] is True
     assert result["errors"] == []
     assert result["refs_checked"] >= 40
     assert result["nodes_checked"] >= 25
-    assert result["rules_checked"] >= 5
+    assert result["rules_checked"] >= 8
