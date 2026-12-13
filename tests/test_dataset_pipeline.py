@@ -1014,6 +1014,104 @@ def test_b6_ah06_neutral_definition_with_workflow_word_is_not_class_b(repo_root:
     )[0] == "full_branch_workflow"
 
 
+def test_b7_ah06_tech_conflict_and_negated_conflict_not_draft_conflict(repo_root: Path) -> None:
+    """Regression test for B7: AH-06 separates CSS/tech conflicts and negated conflicts from draft-ruling conflicts."""
+    # 1. Loose bare words ('衝突', '取代', '鎖定', 'fence', '裁示') must not exist in DRAFT_RULING_SIGNALS
+    for loose_word in ("衝突", "取代", "鎖定", "fence", "裁示", "draft", "ruling"):
+        assert loose_word not in ah_06.DRAFT_RULING_SIGNALS, (
+            f"Loose bare signal {loose_word!r} must be removed from ah_06.DRAFT_RULING_SIGNALS"
+        )
+
+    # 2. Exact build-changelog-127-triage.md:189 (#58 border-collapse CSS conflict) MUST NOT be draft_conflict (or B)
+    triage_l189_text = (
+        "| #58 | 2026-04-29 | m09/程式碼.js:4249 | 「vendor區隔線改3px double（解border-collapse衝突）」："
+        "兩處同步——`_buildAPPrintCss`(列印)改3px double #999、AP_TPL.html(Modal)改3px double #ccc；"
+        "因1px double多數瀏覽器fallback成solid故改3px。 | 1(七步)、5(列印) | "
+        "應付帳款總表(F07)列印CSS樣式修正，未改變列印內容或業務資料，僅視覺呈現修補。 |"
+    )
+    res_l189 = ah_06.classify_state({"section_heading": "表格一：127 筆逐筆分類", "source_excerpt": triage_l189_text})
+    assert res_l189[0] != "draft_conflict", f"border-collapse CSS conflict mislabeled draft_conflict: {res_l189}"
+    assert res_l189 == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
+
+    # Also verify build-changelog-127-triage.md:190 (#57 border-collapse + 純CSS樣式調整被B58取代) -> A
+    triage_l190_text = (
+        "| #57 | 2026-04-29 | m09/程式碼.js:4257 | 「vendor區隔線粗細對齊thead（1px solid #999）」："
+        "應付帳款總表Modal螢幕版樣式調整，並註記Build #58發現此版本被border-collapse衝突蓋掉而重做。 | "
+        "提及但行為無關 | 純CSS樣式調整(後續被B58取代)，未涉及業務資料或列印輸出本身內容，未明文提及列印。 |"
+    )
+    res_l190 = ah_06.classify_state({"section_heading": "表格一：127 筆逐筆分類", "source_excerpt": triage_l190_text})
+    assert res_l190[0] != "draft_conflict"
+    assert res_l190 == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
+
+    # 3. Exact build-changelog-127-triage.md:216 (#448_F4 race condition, negated conflict) MUST NOT be draft_conflict
+    triage_l216_text = (
+        "| #448_F4 | 2026-09-03 | 1(七步) | 無較新影響 | (無對應現有情境) | 完整比對 | "
+        "實作層 race condition 修復，未見與現有情境衝突。 【09-29主審複核：本輪已逐條讀 "
+        "`m09-bdd-scenarios-v1.8.md` 對應情境（1.1/1.3、3.1/3.5）完整 Given/When/Then 與「變更紀錄對照」欄後判定，"
+        "非僅 grep，屬完整比對】 |  |"
+    )
+    res_l216 = ah_06.classify_state(
+        {"section_heading": "表格二：相關條目的情境影響判定（101 筆）", "source_excerpt": triage_l216_text}
+    )
+    assert res_l216[0] != "draft_conflict", f"Negated conflict mislabeled draft_conflict: {res_l216}"
+    assert res_l216 == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
+
+    # 4. Technical conflicts & explicit conflict/ruling negation guards MUST NEVER yield draft_conflict
+    for non_draft_text in (
+        "修正 CSS 衝突與 border-collapse 格線重疊問題，僅視覺呈現修補。",
+        "rebase 分支時解開 merge conflict 並補齊單元測試。",
+        "CLEAN marker alias 衝突 fail closed，不改資料契約。",
+        "實作層調整與既有規則無衝突。",
+        "確認此次重構與現有流程未衝突且沒有衝突。",
+        "這筆修補與既有情境不衝突。",
+        "經查證本修法未違反裁示，亦不涉及裁示條文。",
+        "核對結果未違反 m09-R001 裁示規範，無需調整。",
+        "固定版本行為符合規格，不需 Uria 裁示。",
+        "| 26.1 | 2023 | 本身無逐字 Uria 裁示引用 | 無 | 非裁示來源 | 掃描無 Uria 句 |",
+    ):
+        lbl, _, _ = ah_06.classify_state({"section_heading": "審查紀錄", "source_excerpt": non_draft_text})
+        assert lbl != "draft_conflict", f"Non-ruling / negated text falsely labeled draft_conflict: {non_draft_text!r}"
+
+    # 5. Genuine m09-R001 draft ruling write-lock conflict MUST yield draft_conflict and NEVER Finding C
+    genuine_draft_ruling_state = {
+        "section_heading": "請款寫入鎖審查發現",
+        "source_excerpt": "本修法在未取得寫入鎖情況下直接覆寫請款狀態，違反 m09-R001 draft ruling 寫入鎖裁示，可能衝突，待核准。",
+    }
+    res_r001 = ah_06.classify_state(genuine_draft_ruling_state)
+    assert res_r001 == ("draft_conflict", "positive", "AH06_R1_DRAFT_CONFLICT_NO_C")
+    assert res_r001[0] != "C"
+
+    # 6. Exhaustive check over committed data/golden/AH-06.jsonl (and all AH-06 splits):
+    #    - Zero CSS/tech conflicts or negated conflict phrases labeled draft_conflict
+    #    - Healthy non-zero class balance across A, B, draft_conflict in golden
+    ah06_golden = _read_jsonl(repo_root / "data" / "golden" / "AH-06.jsonl")
+    assert len(ah06_golden) == 48
+    golden_counts = {
+        lbl: sum(1 for s in ah06_golden if s["label"] == lbl)
+        for lbl in ("A", "B", "draft_conflict")
+    }
+    assert golden_counts["A"] >= 10, f"AH-06 golden A count too low: {golden_counts}"
+    assert golden_counts["B"] >= 10, f"AH-06 golden B count too low: {golden_counts}"
+    assert golden_counts["draft_conflict"] >= 10, f"AH-06 golden draft_conflict count too low: {golden_counts}"
+
+    forbidden_in_draft_conflict_re = re.compile(
+        r"border-collapse|merge\s+conflict|css\s*衝突|alias\s*衝突|"
+        r"未見與[^。\n；;]*衝突|無衝突|未衝突|不衝突|沒有衝突|未違反[^。\n；;]*裁示|不涉及裁示|\|\s*非裁示來源\s*\|",
+        re.IGNORECASE,
+    )
+    all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
+    for sample in all_ah06:
+        st = sample["state"]
+        assert "衝突" not in st["l0_draft_signals"], (
+            f"{sample['sample_id']} still emits bare '衝突' in l0_draft_signals"
+        )
+        if sample["label"] == "draft_conflict":
+            assert st["l0_draft_signals"], f"{sample['sample_id']} labeled draft_conflict with empty signals"
+            assert not forbidden_in_draft_conflict_re.search(st["source_excerpt"]), (
+                f"{sample['sample_id']} labeled draft_conflict despite tech/negated conflict: {st['source_excerpt']!r}"
+            )
+
+
 def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root: Path) -> None:
     """scenario_group_id must depend strictly on content (never split) so leakage.py independently catches reuse."""
     all_samples = _load_all_committed_samples(repo_root)
