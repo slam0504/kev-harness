@@ -158,3 +158,25 @@ def test_high_risk_positive_and_fn_definitions() -> None:
     assert is_false_negative(
         {"node_id": "AH-05", "primitive": "score", "label": "3", "pred_label": "1"}
     ) is True
+
+
+def test_abstain_point_preserves_unrounded_rate_precision() -> None:
+    # 174 / 497 = 0.3501006036217304... must not be rounded prematurely
+    records = [
+        {
+            "sample_id": f"S-{i}",
+            "node_id": "WF-03",
+            "primitive": "noul",
+            "label": "true",
+            "pred_label": "true",
+            "correct": True,
+            "answer_confidence": 0.50 if i < 174 else 0.90,
+        }
+        for i in range(497)
+    ]
+    pt = evaluate_abstain_point(records, threshold=0.80)
+    assert pt["abstained_count"] == 174
+    assert pt["covered_count"] == 323
+    assert pt["abstain_rate"] == 174 / 497
+    assert pt["abstain_rate"] > 0.35
+    assert pt["coverage"] == 323 / 497

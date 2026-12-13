@@ -53,7 +53,9 @@ _VALID_OFFLINE_PROOF_MODES = frozenset(
     }
 )
 _RATE_PRECISION_TOL = 1e-6
+_RATE_PRECISION_TOL_DEC = Decimal("1e-6")
 _ECE_BIN_PRECISION_TOL = 1e-5
+_ECE_BIN_PRECISION_TOL_DEC = Decimal("1e-5")
 
 
 def _verify_ece_bins(
@@ -62,11 +64,14 @@ def _verify_ece_bins(
     ece_field: str,
     model_entry: Mapping[str, Any],
     expected_golden_count: int,
-) -> tuple[list[str], float | None]:
-    """Verify ECE bin count sums, per-bin gap=|avg_confidence - accuracy|, and weighted ECE.
+) -> tuple[list[str], Decimal | None]:
+    """Verify ECE bin counts, integer correct_count, per-bin accuracy/gap, and weighted ECE.
 
-    Returns (errors, recomputed_ece) where recomputed_ece is the conservative maximum of
-    exact Decimal-recomputed weighted |avg_confidence - accuracy| and weighted gap ECE
+    Returns (errors, recomputed_ece_dec) where recomputed_ece_dec is the exact Decimal
+    conservative maximum of:
+      1. weighted |avg_confidence - correct_count/count|
+      2. weighted |avg_confidence - accuracy|
+      3. weighted gap
     when bins are structurally valid and sum to expected_golden_count.
     """
     errors: list[str] = []
@@ -79,13 +84,16 @@ def _verify_ece_bins(
         return errors, None
 
     count_sum = 0
+    weighted_exact_sum = Decimal(0)
     weighted_gap_sum = Decimal(0)
     weighted_diff_sum = Decimal(0)
+    all_counts_valid = True
     all_bins_valid = True
 
     for b_idx, bin_entry in enumerate(bins):
         if not isinstance(bin_entry, Mapping):
             errors.append(f"Model {mname!r} {bins_field}[{b_idx}] must be an object.")
+            all_counts_valid = False
             all_bins_valid = False
             continue
 
@@ -94,16 +102,32 @@ def _verify_ece_bins(
             errors.append(
                 f"Model {mname!r} {bins_field}[{b_idx}] missing non-negative integer 'count'."
             )
+            all_counts_valid = False
             all_bins_valid = False
             continue
 
         cnt_i = int(cnt)
         count_sum += cnt_i
+
+        corr_cnt = bin_entry.get("correct_count")
+        if not _is_non_negative_int(corr_cnt):
+            errors.append(
+                f"Model {mname!r} {bins_field}[{b_idx}] missing non-negative integer 'correct_count'."
+            )
+            all_bins_valid = False
+            continue
+        corr_i = int(corr_cnt)
+
         avg_conf = bin_entry.get("avg_confidence")
         acc = bin_entry.get("accuracy")
         gap = bin_entry.get("gap")
 
         if cnt_i == 0:
+            if corr_i != 0:
+                errors.append(
+                    f"Model {mname!r} {bins_field}[{b_idx}] has count=0 but correct_count={corr_i} != 0."
+                )
+                all_bins_valid = False
             if avg_conf is not None or acc is not None:
                 errors.append(
                     f"Model {mname!r} {bins_field}[{b_idx}] has count=0 but non-null "
@@ -114,6 +138,13 @@ def _verify_ece_bins(
                     f"Model {mname!r} {bins_field}[{b_idx}] has count=0 but gap={gap!r} != 0.0."
                 )
                 all_bins_valid = False
+            continue
+
+        if corr_i > cnt_i:
+            errors.append(
+                f"Model {mname!r} {bins_field}[{b_idx}] correct_count ({corr_i}) > count ({cnt_i})."
+            )
+            all_bins_valid = False
             continue
 
         if not _is_finite_number(avg_conf) or not (0.0 <= float(avg_conf) <= 1.0):
@@ -135,46 +166,77 @@ def _verify_ece_bins(
             all_bins_valid = False
             continue
 
-        expected_gap_dec = abs(Decimal(str(avg_conf)) - Decimal(str(acc)))
+        cnt_dec = Decimal(cnt_i)
+        avg_conf_dec = Decimal(str(avg_conf))
+        acc_dec = Decimal(str(acc))
         gap_dec = Decimal(str(gap))
-        expected_gap = float(expected_gap_dec)
-        if abs(float(gap) - expected_gap) > _ECE_BIN_PRECISION_TOL:
+        exact_acc_dec = Decimal(corr_i) / cnt_dec
+        exact_gap_dec = abs(avg_conf_dec - exact_acc_dec)
+        declared_diff_dec = abs(avg_conf_dec - acc_dec)
+
+        if abs(acc_dec - exact_acc_dec) > _ECE_BIN_PRECISION_TOL_DEC:
             errors.append(
-                f"Model {mname!r} {bins_field}[{b_idx}] gap={gap} disagrees with "
-                f"|avg_confidence - accuracy|={expected_gap:.6f} "
+                f"Model {mname!r} {bins_field}[{b_idx}] accuracy={acc} disagrees with "
+                f"correct_count/count={corr_i}/{cnt_i}={float(exact_acc_dec):.6f} "
                 f"(tolerance {_ECE_BIN_PRECISION_TOL:g})."
             )
-        weighted_gap_sum += Decimal(cnt_i) * gap_dec
-        weighted_diff_sum += Decimal(cnt_i) * expected_gap_dec
 
-    recomputed_ece: float | None = None
-    if all_bins_valid:
-        if count_sum != expected_golden_count:
+        if abs(gap_dec - exact_gap_dec) > _ECE_BIN_PRECISION_TOL_DEC:
             errors.append(
-                f"Model {mname!r} {bins_field} count sum ({count_sum}) != "
-                f"expected golden count ({expected_golden_count})."
+                f"Model {mname!r} {bins_field}[{b_idx}] gap={gap} disagrees with "
+                f"|avg_confidence - correct_count/count|={float(exact_gap_dec):.6f} "
+                f"(tolerance {_ECE_BIN_PRECISION_TOL:g})."
             )
-        if expected_golden_count > 0:
-            denom = Decimal(expected_golden_count)
-            recomputed_gap_ece = float(weighted_gap_sum / denom)
-            recomputed_diff_ece = float(weighted_diff_sum / denom)
-            if count_sum == expected_golden_count:
-                recomputed_ece = max(recomputed_diff_ece, recomputed_gap_ece)
-            if _is_finite_number(model_entry.get(ece_field)):
-                declared_ece = float(model_entry[ece_field])
-                if abs(recomputed_gap_ece - declared_ece) > _ECE_BIN_PRECISION_TOL:
-                    errors.append(
-                        f"Model {mname!r} {ece_field}={declared_ece} disagrees with {bins_field} "
-                        f"weighted ECE={recomputed_gap_ece:.6f} (tolerance {_ECE_BIN_PRECISION_TOL:g})."
-                    )
-                elif abs(recomputed_diff_ece - declared_ece) > _ECE_BIN_PRECISION_TOL:
-                    errors.append(
-                        f"Model {mname!r} {ece_field}={declared_ece} disagrees with {bins_field} "
-                        f"weighted |avg_confidence - accuracy| ECE={recomputed_diff_ece:.6f} "
-                        f"(tolerance {_ECE_BIN_PRECISION_TOL:g})."
-                    )
+        elif abs(gap_dec - declared_diff_dec) > _ECE_BIN_PRECISION_TOL_DEC:
+            errors.append(
+                f"Model {mname!r} {bins_field}[{b_idx}] gap={gap} disagrees with "
+                f"|avg_confidence - accuracy|={float(declared_diff_dec):.6f} "
+                f"(tolerance {_ECE_BIN_PRECISION_TOL:g})."
+            )
 
-    return errors, recomputed_ece
+        weighted_exact_sum += cnt_dec * exact_gap_dec
+        weighted_gap_sum += cnt_dec * gap_dec
+        weighted_diff_sum += cnt_dec * declared_diff_dec
+
+    if all_counts_valid and count_sum != expected_golden_count:
+        errors.append(
+            f"Model {mname!r} {bins_field} count sum ({count_sum}) != "
+            f"expected golden count ({expected_golden_count})."
+        )
+
+    recomputed_ece_dec: Decimal | None = None
+    if all_bins_valid and expected_golden_count > 0:
+        denom = Decimal(expected_golden_count)
+        recomputed_exact_ece_dec = weighted_exact_sum / denom
+        recomputed_gap_ece_dec = weighted_gap_sum / denom
+        recomputed_diff_ece_dec = weighted_diff_sum / denom
+        if count_sum == expected_golden_count:
+            recomputed_ece_dec = max(
+                recomputed_exact_ece_dec,
+                recomputed_diff_ece_dec,
+                recomputed_gap_ece_dec,
+            )
+        if _is_finite_number(model_entry.get(ece_field)):
+            declared_ece_dec = Decimal(str(model_entry[ece_field]))
+            if abs(recomputed_exact_ece_dec - declared_ece_dec) > _ECE_BIN_PRECISION_TOL_DEC:
+                errors.append(
+                    f"Model {mname!r} {ece_field}={model_entry[ece_field]} disagrees with {bins_field} "
+                    f"exact weighted ECE={float(recomputed_exact_ece_dec):.6f} "
+                    f"(tolerance {_ECE_BIN_PRECISION_TOL:g})."
+                )
+            elif abs(recomputed_gap_ece_dec - declared_ece_dec) > _ECE_BIN_PRECISION_TOL_DEC:
+                errors.append(
+                    f"Model {mname!r} {ece_field}={model_entry[ece_field]} disagrees with {bins_field} "
+                    f"weighted ECE={float(recomputed_gap_ece_dec):.6f} (tolerance {_ECE_BIN_PRECISION_TOL:g})."
+                )
+            elif abs(recomputed_diff_ece_dec - declared_ece_dec) > _ECE_BIN_PRECISION_TOL_DEC:
+                errors.append(
+                    f"Model {mname!r} {ece_field}={model_entry[ece_field]} disagrees with {bins_field} "
+                    f"weighted |avg_confidence - accuracy| ECE={float(recomputed_diff_ece_dec):.6f} "
+                    f"(tolerance {_ECE_BIN_PRECISION_TOL:g})."
+                )
+
+    return errors, recomputed_ece_dec
 
 
 def _verify_curve_point_counts(
@@ -183,14 +245,14 @@ def _verify_curve_point_counts(
     pt_idx: int,
     pt: Mapping[str, Any],
     expected_golden_count: int,
-) -> tuple[list[str], float | None, float | None]:
-    """Validate counts and derived rates on one abstain curve point.
+) -> tuple[list[str], Decimal | None, Decimal | None]:
+    """Validate counts and derived rates on one abstain curve point using exact Decimal ratios.
 
-    Returns (errors, actual_abstain_rate, actual_fn_rate).
+    Returns (errors, actual_abstain_dec, actual_fn_dec).
     """
     errors: list[str] = []
-    actual_abstain: float | None = None
-    actual_fn: float | None = None
+    actual_abstain_dec: Decimal | None = None
+    actual_fn_dec: Decimal | None = None
 
     abstained_cnt = pt.get("abstained_count")
     covered_cnt = pt.get("covered_count")
@@ -217,20 +279,21 @@ def _verify_curve_point_counts(
                 f"!= {expected_golden_count}."
             )
         if expected_golden_count > 0:
-            actual_abstain = int(abstained_cnt) / expected_golden_count
+            denom_dec = Decimal(expected_golden_count)
+            actual_abstain_dec = Decimal(int(abstained_cnt)) / denom_dec
             if _is_finite_number(pt.get("abstain_rate")):
-                if abs(actual_abstain - float(pt["abstain_rate"])) > _RATE_PRECISION_TOL:
+                if abs(actual_abstain_dec - Decimal(str(pt["abstain_rate"]))) > _RATE_PRECISION_TOL_DEC:
                     errors.append(
                         f"Model {mname!r} {curve_name}[{pt_idx}] abstained_count/{expected_golden_count} "
-                        f"({actual_abstain:.6f}) disagrees with abstain_rate={pt['abstain_rate']} "
+                        f"({float(actual_abstain_dec):.6f}) disagrees with abstain_rate={pt['abstain_rate']} "
                         f"(tolerance {_RATE_PRECISION_TOL:g})."
                     )
             if _is_finite_number(pt.get("coverage")):
-                actual_pt_coverage = int(covered_cnt) / expected_golden_count
-                if abs(actual_pt_coverage - float(pt["coverage"])) > _RATE_PRECISION_TOL:
+                actual_pt_coverage_dec = Decimal(int(covered_cnt)) / denom_dec
+                if abs(actual_pt_coverage_dec - Decimal(str(pt["coverage"]))) > _RATE_PRECISION_TOL_DEC:
                     errors.append(
                         f"Model {mname!r} {curve_name}[{pt_idx}] covered_count/{expected_golden_count} "
-                        f"({actual_pt_coverage:.6f}) disagrees with coverage={pt['coverage']} "
+                        f"({float(actual_pt_coverage_dec):.6f}) disagrees with coverage={pt['coverage']} "
                         f"(tolerance {_RATE_PRECISION_TOL:g})."
                     )
 
@@ -265,25 +328,25 @@ def _verify_curve_point_counts(
             )
         if hrp_i > 0:
             if fn_i <= hrp_i:
-                actual_fn = fn_i / hrp_i
+                actual_fn_dec = Decimal(fn_i) / Decimal(hrp_i)
                 if _is_finite_number(pt.get("false_negative_rate")):
-                    if abs(float(pt["false_negative_rate"]) - actual_fn) > _RATE_PRECISION_TOL:
+                    if abs(Decimal(str(pt["false_negative_rate"])) - actual_fn_dec) > _RATE_PRECISION_TOL_DEC:
                         errors.append(
                             f"Model {mname!r} {curve_name}[{pt_idx}] fn_count/high_risk_positive_count "
-                            f"({fn_i}/{hrp_i}={actual_fn:.6f}) disagrees with "
+                            f"({fn_i}/{hrp_i}={float(actual_fn_dec):.6f}) disagrees with "
                             f"false_negative_rate={pt['false_negative_rate']} "
                             f"(tolerance {_RATE_PRECISION_TOL:g})."
                         )
         else:
             if fn_i == 0:
-                actual_fn = 0.0
+                actual_fn_dec = Decimal(0)
             if _is_finite_number(pt.get("false_negative_rate")) and float(pt["false_negative_rate"]) != 0.0:
                 errors.append(
                     f"Model {mname!r} {curve_name}[{pt_idx}] high_risk_positive_count == 0 "
                     f"requires false_negative_rate == 0.0, got {pt['false_negative_rate']!r}."
                 )
 
-    return errors, actual_abstain, actual_fn
+    return errors, actual_abstain_dec, actual_fn_dec
 
 
 def _is_non_negative_int(val: Any) -> bool:
@@ -608,8 +671,8 @@ def verify_report_dict(
 
         # Abstain curve check: cover [0.75, 0.85], monotonic thresholds & abstain_rate,
         # required fields per point, exact operating_threshold match & summary consistency
-        actual_op_abstain_rate: float | None = None
-        actual_op_fn_rate: float | None = None
+        actual_op_abstain_rate: Decimal | None = None
+        actual_op_fn_rate: Decimal | None = None
         curve = model_entry.get("abstain_curve")
         if not isinstance(curve, list) or len(curve) < 2:
             errors.append(f"Model {mname!r} abstain_curve must contain at least 2 points.")
@@ -617,8 +680,8 @@ def verify_report_dict(
             taus: list[float] = []
             rates: list[float] = []
             matched_op: Mapping[str, Any] | None = None
-            matched_op_actual_abstain: float | None = None
-            matched_op_actual_fn: float | None = None
+            matched_op_actual_abstain: Decimal | None = None
+            matched_op_actual_fn: Decimal | None = None
             for pt_idx, pt in enumerate(curve):
                 if not isinstance(pt, Mapping):
                     errors.append(f"Model {mname!r} abstain_curve[{pt_idx}] must be an object.")
@@ -704,11 +767,11 @@ def verify_report_dict(
                     if matched_op_actual_abstain is not None:
                         actual_op_abstain_rate = matched_op_actual_abstain
                         if _is_finite_number(model_entry.get("abstain_rate")):
-                            if abs(actual_op_abstain_rate - float(model_entry["abstain_rate"])) > _RATE_PRECISION_TOL:
+                            if abs(actual_op_abstain_rate - Decimal(str(model_entry["abstain_rate"]))) > _RATE_PRECISION_TOL_DEC:
                                 errors.append(
                                     f"Model {mname!r} abstain_rate ({model_entry['abstain_rate']}) disagrees with "
                                     f"count-derived abstained_count/{expected_golden_count} "
-                                    f"({actual_op_abstain_rate:.6f}) at operating_threshold={op_tau}."
+                                    f"({float(actual_op_abstain_rate):.6f}) at operating_threshold={op_tau}."
                                 )
                     if _is_finite_number(matched_op.get("false_negative_rate")) and _is_finite_number(model_entry.get("false_negative_rate")):
                         if abs(float(matched_op["false_negative_rate"]) - float(model_entry["false_negative_rate"])) > _RATE_PRECISION_TOL:
@@ -726,11 +789,11 @@ def verify_report_dict(
                                         f"Model {mname!r} false_negative_rate ({model_entry['false_negative_rate']}) "
                                         f"must be 0.0 when high_risk_positive_count == 0 at operating_threshold={op_tau}."
                                     )
-                            elif abs(actual_op_fn_rate - float(model_entry["false_negative_rate"])) > _RATE_PRECISION_TOL:
+                            elif abs(actual_op_fn_rate - Decimal(str(model_entry["false_negative_rate"]))) > _RATE_PRECISION_TOL_DEC:
                                 errors.append(
                                     f"Model {mname!r} false_negative_rate ({model_entry['false_negative_rate']}) disagrees with "
                                     f"count-derived fn_count/high_risk_positive_count "
-                                    f"({matched_op.get('fn_count')}/{op_hrp_cnt}={actual_op_fn_rate:.6f}) "
+                                    f"({matched_op.get('fn_count')}/{op_hrp_cnt}={float(actual_op_fn_rate):.6f}) "
                                     f"at operating_threshold={op_tau}."
                                 )
 
@@ -792,44 +855,51 @@ def verify_report_dict(
                         )
 
         # Independent recomputation of per-model verdict using canonical config/thresholds.json.
-        # Use max(declared, recomputed_from_bins_or_counts) for ECE, abstain_rate, and false_negative_rate
-        # so rounded/understated summary metrics within display/consistency tolerance can never bypass
-        # hard gates (e.g. bins ECE=0.050005 vs declared 0.05, 174/497=0.350101 vs 0.35, 11/200=0.055 vs 0.05).
+        # Use exact Decimal max(declared, recomputed_from_bins_or_counts) for ECE, abstain_rate,
+        # and false_negative_rate so rounded/understated summary metrics within display/consistency
+        # tolerance can never bypass hard gates (e.g. 0.955433 - 450/497 = 0.0500004044... vs 0.05,
+        # bins ECE=0.050005 vs declared 0.05, 174/497=0.350101 vs 0.35, 11/200=0.055 vs 0.05).
         declared_ece_cal = (
-            float(model_entry["ece_calibrated"])
+            Decimal(str(model_entry["ece_calibrated"]))
             if _is_finite_number(model_entry.get("ece_calibrated"))
             else None
         )
         if declared_ece_cal is not None and recomputed_ece_cal is not None:
-            effective_ece_calibrated: float | None = max(declared_ece_cal, recomputed_ece_cal)
+            effective_ece_calibrated: Decimal | None = max(declared_ece_cal, recomputed_ece_cal)
         elif recomputed_ece_cal is not None:
             effective_ece_calibrated = recomputed_ece_cal
         else:
             effective_ece_calibrated = declared_ece_cal
 
         declared_abstain_rate = (
-            float(model_entry["abstain_rate"])
+            Decimal(str(model_entry["abstain_rate"]))
             if _is_finite_number(model_entry.get("abstain_rate"))
             else None
         )
         if declared_abstain_rate is not None and actual_op_abstain_rate is not None:
-            effective_abstain_rate: float | None = max(declared_abstain_rate, actual_op_abstain_rate)
+            effective_abstain_rate: Decimal | None = max(declared_abstain_rate, actual_op_abstain_rate)
         elif actual_op_abstain_rate is not None:
             effective_abstain_rate = actual_op_abstain_rate
         else:
             effective_abstain_rate = declared_abstain_rate
 
         declared_fn_rate = (
-            float(model_entry["false_negative_rate"])
+            Decimal(str(model_entry["false_negative_rate"]))
             if _is_finite_number(model_entry.get("false_negative_rate"))
             else None
         )
         if declared_fn_rate is not None and actual_op_fn_rate is not None:
-            effective_fn_rate: float | None = max(declared_fn_rate, actual_op_fn_rate)
+            effective_fn_rate: Decimal | None = max(declared_fn_rate, actual_op_fn_rate)
         elif actual_op_fn_rate is not None:
             effective_fn_rate = actual_op_fn_rate
         else:
             effective_fn_rate = declared_fn_rate
+
+        l2_fn_dec = (
+            Decimal(str(l2_fn))
+            if l2_fn is not None and _is_finite_number(l2_fn)
+            else None
+        )
 
         if (
             valid_for_overall
@@ -841,6 +911,7 @@ def verify_report_dict(
             eff_entry["ece_calibrated"] = effective_ece_calibrated
             eff_entry["abstain_rate"] = effective_abstain_rate
             eff_entry["false_negative_rate"] = effective_fn_rate
+            eff_entry["l2_baseline_fn_rate"] = l2_fn_dec
             effective_models.append(eff_entry)
 
         declared_verdict = model_entry.get("verdict")
@@ -856,7 +927,7 @@ def verify_report_dict(
                 ece_calibrated=effective_ece_calibrated,
                 abstain_rate=effective_abstain_rate,
                 false_negative_rate=effective_fn_rate,
-                l2_baseline_fn_rate=l2_fn,
+                l2_baseline_fn_rate=l2_fn_dec,
                 thresholds=expected_thresholds,
             )
             if declared_verdict != recomputed["verdict"]:

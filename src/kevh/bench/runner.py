@@ -586,9 +586,9 @@ def _extract_prediction_record(
         "pred_label": pred_label,
         "correct": pred_label == label,
         "probabilities": probs,
-        "answer_confidence": round(ans_conf, 6),
-        "raw_answer_confidence": round(ans_conf, 6),
-        "entropy_confidence": round(ent_conf, 6),
+        "answer_confidence": ans_conf,
+        "raw_answer_confidence": ans_conf,
+        "entropy_confidence": ent_conf,
         "latency_ms": round(float(latency_ms), 3),
     }
     if primitive == "score":
@@ -1013,8 +1013,8 @@ def evaluate_model_results(
         (pt for pt in abstain_curve if abs(pt["threshold"] - DEFAULT_OPERATING_THRESHOLD) < 1e-6),
         abstain_curve[len(abstain_curve) // 2],
     )
-    abstain_rate = float(op_point["abstain_rate"])
-    fn_rate = float(op_point["false_negative_rate"])
+    abstain_rate = op_point["abstain_rate"]
+    fn_rate = op_point["false_negative_rate"]
 
     # Per-node breakdown on golden split
     by_node_raw: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1071,7 +1071,7 @@ def evaluate_model_results(
     lat_all_summary = summarize_latencies(all_latencies)
 
     verdict_info = evaluate_model_verdict(
-        ece_calibrated=float(golden_ece_cal["ece"]),
+        ece_calibrated=golden_ece_cal["ece"],
         abstain_rate=abstain_rate,
         false_negative_rate=fn_rate,
         l2_baseline_fn_rate=l2_baseline_fn_rate,

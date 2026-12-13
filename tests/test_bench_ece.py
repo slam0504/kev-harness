@@ -81,3 +81,35 @@ def test_invalid_inputs_raise() -> None:
         compute_ece([1.2], [True])
     with pytest.raises(ValueError):
         compute_ece([float("nan")], [True])
+
+
+def test_b6_unrounded_decimal_precision_and_correct_count() -> None:
+    # Codex B6 counterexample: 497 samples at 0.955433 with 450 correct
+    # Exact ECE = 0.955433 - 450/497 = 0.050000404426559356... > 0.05
+    over = compute_ece([0.955433] * 497, [True] * 450 + [False] * 47)
+    assert over["ece"] > 0.05
+    assert math.isclose(over["ece"], 0.955433 - 450 / 497, abs_tol=1e-12)
+    assert over["bins"][9]["count"] == 497
+    assert over["bins"][9]["correct_count"] == 450
+    assert math.isclose(over["bins"][9]["accuracy"], 450 / 497, abs_tol=1e-12)
+    assert over["bins"][9]["gap"] > 0.05
+    for idx in range(9):
+        assert over["bins"][idx]["count"] == 0
+        assert over["bins"][idx]["correct_count"] == 0
+
+    # Control group just below 0.05: 0.955432 - 450/497 = 0.049999404426559356... < 0.05
+    under = compute_ece([0.955432] * 497, [True] * 450 + [False] * 47)
+    assert under["ece"] < 0.05
+    assert math.isclose(under["ece"], 0.955432 - 450 / 497, abs_tol=1e-12)
+    assert under["bins"][9]["correct_count"] == 450
+
+    # Exact 0.05 boundary must remain == 0.05 (no float drift above 0.05)
+    exact = compute_ece([0.95] * 100, [True] * 90 + [False] * 10)
+    assert exact["ece"] == 0.05
+    assert exact["bins"][9]["count"] == 100
+    assert exact["bins"][9]["correct_count"] == 90
+
+    # IEEE-754 subtraction trap (0.90 - 0.85 = 0.050000000000000044 in float64) must remain == 0.05
+    exact_ieee = compute_ece([0.90] * 1000, [True] * 850 + [False] * 150)
+    assert exact_ieee["ece"] == 0.05
+    assert exact_ieee["bins"][9]["correct_count"] == 850

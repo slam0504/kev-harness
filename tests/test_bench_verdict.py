@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from decimal import Decimal
 import importlib.util
 import json
 from pathlib import Path
@@ -26,6 +27,7 @@ from kevh.bench.runner import (
 )
 from kevh.bench.verdict import (
     REQUIRED_MODELS,
+    evaluate_lora_trigger,
     evaluate_model_verdict,
     evaluate_overall_verdict,
 )
@@ -48,16 +50,13 @@ verify_report_dict = _VERIFY_MOD.verify_report_dict
 
 
 def _build_synthetic_ece_bins(total_count: int, target_ece: float, n_bins: int = 10) -> list[dict]:
-    """Build 10-bin ECE breakdown whose counts, gaps, and weighted ECE match target_ece exactly."""
-    ece_val = round(float(target_ece), 6)
-    if ece_val <= 0.85:
-        acc = 0.85
-        avg_conf = round(acc - ece_val, 6)
-    else:
-        avg_conf = 0.0
-        acc = ece_val
-    gap = round(abs(avg_conf - acc), 6)
-    target_bin = min(n_bins - 1, max(0, int(avg_conf * n_bins)))
+    """Build 10-bin ECE breakdown whose integer correct_count, gaps, and weighted ECE match target_ece exactly."""
+    ece_dec = Decimal(str(target_ece))
+    correct_count = total_count
+    acc_dec = Decimal(1)
+    avg_conf_dec = max(Decimal(0), min(Decimal(1), acc_dec - ece_dec))
+    gap_dec = abs(acc_dec - avg_conf_dec)
+    target_bin = min(n_bins - 1, max(0, int(avg_conf_dec * Decimal(n_bins))))
 
     bins_out: list[dict] = []
     for i in range(n_bins):
@@ -70,9 +69,10 @@ def _build_synthetic_ece_bins(total_count: int, target_ece: float, n_bins: int =
                     "lower": lower,
                     "upper": upper,
                     "count": total_count,
-                    "avg_confidence": avg_conf,
-                    "accuracy": acc,
-                    "gap": gap,
+                    "correct_count": correct_count,
+                    "avg_confidence": float(avg_conf_dec),
+                    "accuracy": float(acc_dec),
+                    "gap": float(gap_dec),
                 }
             )
         else:
@@ -82,6 +82,7 @@ def _build_synthetic_ece_bins(total_count: int, target_ece: float, n_bins: int =
                     "lower": lower,
                     "upper": upper,
                     "count": 0,
+                    "correct_count": 0,
                     "avg_confidence": None,
                     "accuracy": None,
                     "gap": 0.0,
@@ -126,10 +127,10 @@ def _build_synthetic_report(
         ):
             abstained_cnt = max(0, min(golden_count, int(round(golden_count * target_rate))))
             covered_cnt = golden_count - abstained_cnt
-            exact_rate = round(abstained_cnt / golden_count, 6)
-            exact_cov = round(covered_cnt / golden_count, 6)
+            exact_rate = abstained_cnt / golden_count
+            exact_cov = covered_cnt / golden_count
             fn_cnt = max(0, min(hrp_cnt, covered_cnt, int(round(hrp_cnt * fn_rate))))
-            exact_fn_rate = round(fn_cnt / hrp_cnt, 6) if hrp_cnt > 0 else 0.0
+            exact_fn_rate = (fn_cnt / hrp_cnt) if hrp_cnt > 0 else 0.0
             curve.append(
                 {
                     "threshold": tau,
@@ -1088,3 +1089,141 @@ def test_b5_blocks_ece_exceeding_hard_gate_within_bin_tolerance_with_declared_00
         expected_l1_nodes=l1_node_ids,
     )
     assert errs_ieee == [], f"Expected exact 0.05 (0.90 - 0.85) boundary GO to pass, got: {errs_ieee}"
+
+
+def test_b6_blocks_pre_gate_ece_rounding_and_enforces_correct_count(tmp_path: Path) -> None:
+    thresholds = registry.load_thresholds()
+    l1_node_ids = [str(n["id"]) for n in registry.l1_nodes()]
+
+    def _make_n_report(ece_res: dict, *, golden_count: int, declared_ece: float, verdict: str) -> dict:
+        rep = _build_synthetic_report(
+            ece_cal=declared_ece,
+            abstain_rate=0.0,
+            fn_rate=0.0,
+            l2_baseline_fn_rate=0.05,
+            model_verdict=verdict,
+            top_verdict=verdict,
+            golden_count=golden_count,
+        )
+        for m in rep["models"]:
+            m["ece_calibrated"] = declared_ece
+            m["ece_calibrated_bins"] = copy.deepcopy(ece_res["bins"])
+            m["accuracy_calibrated"] = ece_res["accuracy"]
+            for pt in m["abstain_curve"]:
+                pt.update(
+                    abstained_count=0,
+                    covered_count=golden_count,
+                    abstain_rate=0.0,
+                    coverage=1.0,
+                    covered_accuracy=ece_res["accuracy"],
+                    fn_count=0,
+                    false_negative_rate=0.0,
+                )
+        return rep
+
+    # 1. Codex B6 counterexample: 497 samples at 0.955433 with 450 correct
+    # Actual ECE = 0.955433 - 450/497 = 0.050000404426559356... > 0.05
+    ece_over = compute_ece([0.955433] * 497, [True] * 450 + [False] * 47)
+    assert ece_over["ece"] > 0.05
+    v_over = evaluate_model_verdict(
+        ece_calibrated=ece_over["ece"],
+        abstain_rate=0.0,
+        false_negative_rate=0.0,
+        l2_baseline_fn_rate=0.05,
+        thresholds=thresholds,
+    )
+    assert v_over["verdict"] == "TRIGGER_LORA"
+    assert v_over["reason"] == "ECE_EXCEEDED"
+
+    # 1a. Unmodified report claiming GO must be rejected by verifier and trigger LoRA
+    rep_over_go = _make_n_report(ece_over, golden_count=497, declared_ece=ece_over["ece"], verdict="GO")
+    errs_over_go = _verify_in_memory(rep_over_go)
+    assert errs_over_go
+    assert any("ECE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_over_go)
+    assert any("Top-level verdict mismatch" in e and "ALL_MODELS_EXCEED_ECE" in e for e in errs_over_go)
+    assert _run_verify(tmp_path, rep_over_go).returncode == 1
+
+    lora_dec = evaluate_lora_trigger(rep_over_go, thresholds=thresholds)
+    assert lora_dec["should_trigger_lora"] is True
+    assert lora_dec["overall_verdict"] == "TRIGGER_LORA"
+    assert all(m["ece_calibrated"] > 0.05 for m in lora_dec["triggered_models"])
+
+    # Honest TRIGGER_LORA report on the same data passes cleanly
+    rep_over_lora = _make_n_report(
+        ece_over, golden_count=497, declared_ece=ece_over["ece"], verdict="TRIGGER_LORA"
+    )
+    assert _verify_in_memory(rep_over_lora) == []
+    assert _run_verify(tmp_path, rep_over_lora).returncode == 0
+
+    # 1b. Tampered 6-decimal rounding attack: report rounds ece/accuracy/gap to 0.05/0.905433/0.05
+    # while keeping count=497, correct_count=450, avg_confidence=0.955433 -> verifier MUST still reject GO
+    rep_rounded_attack = copy.deepcopy(rep_over_go)
+    for m in rep_rounded_attack["models"]:
+        m["ece_calibrated"] = 0.05
+        for b in m["ece_calibrated_bins"]:
+            if b["count"] > 0:
+                b["accuracy"] = 0.905433
+                b["gap"] = 0.05
+    errs_rounded_attack = _verify_in_memory(rep_rounded_attack)
+    assert errs_rounded_attack, "Expected verifier to recompute 0.0500004044... from correct_count/count and reject GO"
+    assert any("ECE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_rounded_attack)
+    assert any("Top-level verdict mismatch" in e and "ALL_MODELS_EXCEED_ECE" in e for e in errs_rounded_attack)
+    assert _run_verify(tmp_path, rep_rounded_attack).returncode == 1
+
+    # 2. Control group just below 0.05: [0.955432]*497 with 450 correct -> ECE < 0.05 -> GO accepted
+    ece_under = compute_ece([0.955432] * 497, [True] * 450 + [False] * 47)
+    assert ece_under["ece"] < 0.05
+    v_under = evaluate_model_verdict(
+        ece_calibrated=ece_under["ece"],
+        abstain_rate=0.0,
+        false_negative_rate=0.0,
+        l2_baseline_fn_rate=0.05,
+        thresholds=thresholds,
+    )
+    assert v_under["verdict"] == "GO"
+    rep_under = _make_n_report(ece_under, golden_count=497, declared_ece=ece_under["ece"], verdict="GO")
+    assert _verify_in_memory(rep_under) == []
+    assert _run_verify(tmp_path, rep_under).returncode == 0
+
+    # 3. Exact 0.05 boundary: [0.95]*100 with 90 correct -> ECE == 0.05 -> GO accepted
+    ece_exact = compute_ece([0.95] * 100, [True] * 90 + [False] * 10)
+    assert ece_exact["ece"] == 0.05
+    v_exact = evaluate_model_verdict(
+        ece_calibrated=ece_exact["ece"],
+        abstain_rate=0.0,
+        false_negative_rate=0.0,
+        l2_baseline_fn_rate=0.05,
+        thresholds=thresholds,
+    )
+    assert v_exact["verdict"] == "GO"
+    rep_exact = _make_n_report(ece_exact, golden_count=100, declared_ece=ece_exact["ece"], verdict="GO")
+    errs_exact = verify_report_dict(
+        rep_exact,
+        expected_thresholds=thresholds,
+        expected_golden_count=100,
+        expected_l1_nodes=l1_node_ids,
+    )
+    assert errs_exact == [], f"Expected exact 0.05 boundary GO to pass, got: {errs_exact}"
+
+    # 4. Missing or inconsistent correct_count MUST be rejected by verify_benchmark.py
+    rep_missing_cc = copy.deepcopy(rep_under)
+    del rep_missing_cc["models"][0]["ece_calibrated_bins"][9]["correct_count"]
+    errs_missing_cc = _verify_in_memory(rep_missing_cc)
+    assert errs_missing_cc and any("correct_count" in e for e in errs_missing_cc)
+    assert _run_verify(tmp_path, rep_missing_cc).returncode == 1
+
+    rep_empty_nonzero_cc = copy.deepcopy(rep_under)
+    rep_empty_nonzero_cc["models"][0]["ece_calibrated_bins"][0]["correct_count"] = 1
+    errs_empty_cc = _verify_in_memory(rep_empty_nonzero_cc)
+    assert errs_empty_cc and any("count=0" in e and "correct_count" in e for e in errs_empty_cc)
+
+    rep_gt_cc = copy.deepcopy(rep_under)
+    rep_gt_cc["models"][0]["ece_calibrated_bins"][9]["correct_count"] = 498
+    errs_gt_cc = _verify_in_memory(rep_gt_cc)
+    assert errs_gt_cc and any("correct_count (498) > count (497)" in e for e in errs_gt_cc)
+
+    rep_mismatch_cc = copy.deepcopy(rep_under)
+    rep_mismatch_cc["models"][0]["ece_calibrated_bins"][9]["correct_count"] = 440
+    errs_mismatch_cc = _verify_in_memory(rep_mismatch_cc)
+    assert errs_mismatch_cc and any("correct_count/count" in e and "disagrees" in e for e in errs_mismatch_cc)
+    assert _run_verify(tmp_path, rep_mismatch_cc).returncode == 1

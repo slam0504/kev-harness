@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -10,6 +11,18 @@ from kevh import registry
 
 REQUIRED_MODELS: tuple[str, ...] = ("kev-0.8b", "kev-4b", "laya-multilingual")
 VALID_VERDICTS: frozenset[str] = frozenset({"GO", "NO-GO", "TRIGGER_LORA"})
+
+
+def _to_decimal(value: int | float | Decimal) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
+def _coerce_metric(value: Any) -> float | Decimal:
+    if isinstance(value, Decimal):
+        return value
+    return float(value)
 
 
 def probe_l2_baseline(repo_root: Path | str | None = None) -> dict[str, Any]:
@@ -32,7 +45,7 @@ def probe_l2_baseline(repo_root: Path | str | None = None) -> dict[str, Any]:
             if assumptions_status == "VERIFIED_EMPIRICAL_GOLDEN_L2":
                 raw_fn = payload.get("l2_empirical_golden_fn_rate")
                 if isinstance(raw_fn, (int, float)):
-                    l2_baseline_fn_rate = round(float(raw_fn), 6)
+                    l2_baseline_fn_rate = float(raw_fn)
                     verified_empirical = True
     except (KeyError, OSError, ValueError, json.JSONDecodeError):
         assumptions_status = "SOURCE_UNAVAILABLE"
@@ -54,13 +67,13 @@ def probe_l2_baseline(repo_root: Path | str | None = None) -> dict[str, Any]:
 
 def evaluate_model_verdict(
     *,
-    ece_calibrated: float,
-    abstain_rate: float,
-    false_negative_rate: float,
-    l2_baseline_fn_rate: float | None,
+    ece_calibrated: float | Decimal,
+    abstain_rate: float | Decimal,
+    false_negative_rate: float | Decimal,
+    l2_baseline_fn_rate: float | Decimal | None,
     thresholds: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Evaluate a single model against config/thresholds.json gates.
+    """Evaluate a single model against config/thresholds.json gates using exact Decimal comparisons.
 
     Strict decision rules:
       1. ece_calibrated > ece_max (0.05) -> TRIGGER_LORA (ECE_EXCEEDED)
@@ -69,14 +82,14 @@ def evaluate_model_verdict(
       4. false_negative_rate > l2_baseline_fn_rate -> NO-GO (FN_RATE_EXCEEDED)
       5. All passed -> GO (ALL_GATES_PASSED)
     """
-    ece_max = float(thresholds["ece_max"])
-    abstain_max = float(thresholds["abstain_rate_max"])
+    ece_max_dec = _to_decimal(thresholds["ece_max"])
+    abstain_max_dec = _to_decimal(thresholds["abstain_rate_max"])
 
     reasons: list[str] = []
-    ece_ok = float(ece_calibrated) <= ece_max
-    abstain_ok = float(abstain_rate) <= abstain_max
+    ece_ok = _to_decimal(ece_calibrated) <= ece_max_dec
+    abstain_ok = _to_decimal(abstain_rate) <= abstain_max_dec
     l2_present = l2_baseline_fn_rate is not None
-    fn_ok = l2_present and float(false_negative_rate) <= float(l2_baseline_fn_rate)
+    fn_ok = l2_present and _to_decimal(false_negative_rate) <= _to_decimal(l2_baseline_fn_rate)
 
     if not ece_ok:
         reasons.append("ECE_EXCEEDED")
@@ -133,11 +146,12 @@ def evaluate_overall_verdict(
     per_model: dict[str, dict[str, Any]] = {}
     for entry in model_entries:
         name = str(entry.get("model") or entry.get("name"))
+        l2_raw = entry.get("l2_baseline_fn_rate")
         res = evaluate_model_verdict(
-            ece_calibrated=float(entry["ece_calibrated"]),
-            abstain_rate=float(entry["abstain_rate"]),
-            false_negative_rate=float(entry["false_negative_rate"]),
-            l2_baseline_fn_rate=entry.get("l2_baseline_fn_rate"),
+            ece_calibrated=_coerce_metric(entry["ece_calibrated"]),
+            abstain_rate=_coerce_metric(entry["abstain_rate"]),
+            false_negative_rate=_coerce_metric(entry["false_negative_rate"]),
+            l2_baseline_fn_rate=None if l2_raw is None else _coerce_metric(l2_raw),
             thresholds=thresholds,
         )
         per_model[name] = res
@@ -197,20 +211,22 @@ def evaluate_lora_trigger(
 
     overall = evaluate_overall_verdict(models, active_thresholds)
     ece_max = float(active_thresholds["ece_max"])
+    ece_max_dec = _to_decimal(active_thresholds["ece_max"])
 
     triggered_models: list[dict[str, Any]] = []
     passing_models: list[dict[str, Any]] = []
     for entry in models:
         name = str(entry.get("model") or entry.get("name"))
-        ece_cal = float(entry["ece_calibrated"])
+        ece_cal_raw = _coerce_metric(entry["ece_calibrated"])
+        ece_cal_dec = _to_decimal(ece_cal_raw)
         item = {
             "model": name,
-            "ece_calibrated": round(ece_cal, 6),
+            "ece_calibrated": float(ece_cal_raw),
             "ece_max": ece_max,
             "verdict": overall["per_model"][name]["verdict"],
             "reason": overall["per_model"][name]["reason"],
         }
-        if ece_cal > ece_max:
+        if ece_cal_dec > ece_max_dec:
             triggered_models.append(item)
         else:
             passing_models.append(item)

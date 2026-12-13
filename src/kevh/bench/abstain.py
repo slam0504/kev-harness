@@ -147,12 +147,12 @@ def evaluate_abstain_point(
         "total_count": total,
         "covered_count": covered_count,
         "abstained_count": abstained_count,
-        "abstain_rate": round(abstain_rate, 6),
-        "coverage": round(coverage, 6),
-        "covered_accuracy": round(covered_accuracy, 6) if covered_accuracy is not None else None,
+        "abstain_rate": abstain_rate,
+        "coverage": coverage,
+        "covered_accuracy": covered_accuracy,
         "high_risk_positive_count": high_risk_positives,
         "fn_count": fn_count,
-        "false_negative_rate": round(fn_rate, 6),
+        "false_negative_rate": fn_rate,
     }
 
 
