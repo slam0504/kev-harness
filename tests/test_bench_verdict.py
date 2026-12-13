@@ -13,6 +13,7 @@ import sys
 import pytest
 
 from kevh import registry
+from kevh.bench.ece import compute_ece
 from kevh.bench.runner import (
     ModelIdentityError,
     PortOccupiedError,
@@ -1001,3 +1002,89 @@ def test_b4_blocks_fn_count_exceeding_l2_baseline_with_declared_go(tmp_path: Pat
     errs_decl_ece = _verify_in_memory(tampered_declared_ece)
     assert errs_decl_ece and any("ece_calibrated=0.04" in e and "disagrees" in e for e in errs_decl_ece)
     assert _run_verify(tmp_path, tampered_declared_ece).returncode == 1
+
+
+def test_b5_blocks_ece_exceeding_hard_gate_within_bin_tolerance_with_declared_005_go() -> None:
+    thresholds = registry.load_thresholds()
+    l1_node_ids = [str(n["id"]) for n in registry.l1_nodes()]
+
+    def _make_1000_report(ece_res: dict, declared_ece: float) -> dict:
+        rep = _build_synthetic_report(
+            ece_cal=declared_ece,
+            abstain_rate=0.0,
+            fn_rate=0.0,
+            l2_baseline_fn_rate=0.05,
+            model_verdict="GO",
+            top_verdict="GO",
+            golden_count=1000,
+        )
+        for m in rep["models"]:
+            m["ece_calibrated"] = declared_ece
+            m["ece_calibrated_bins"] = copy.deepcopy(ece_res["bins"])
+            m["accuracy_calibrated"] = ece_res["accuracy"]
+            for pt in m["abstain_curve"]:
+                pt.update(
+                    abstained_count=0,
+                    covered_count=1000,
+                    abstain_rate=0.0,
+                    coverage=1.0,
+                    covered_accuracy=ece_res["accuracy"],
+                    fn_count=0,
+                    false_negative_rate=0.0,
+                )
+        return rep
+
+    # 1. Exact B5 reproduction: real ECE = 0.050005 (> 0.05) falls within 1e-5 bin consistency
+    # tolerance of declared ece_calibrated = 0.05, yet hard-gate verdict recomputation MUST reject GO.
+    ece_over = compute_ece([0.950005] * 1000, [True] * 900 + [False] * 100)
+    assert ece_over["ece"] == 0.050005
+    rep_over = _make_1000_report(ece_over, declared_ece=0.05)
+    errs_over = verify_report_dict(
+        rep_over,
+        expected_thresholds=thresholds,
+        expected_golden_count=1000,
+        expected_l1_nodes=l1_node_ids,
+    )
+    assert errs_over, "Expected verify_report_dict to reject GO when bins ECE=0.050005 > 0.05 despite declared 0.05"
+    assert any("ECE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_over)
+    assert any("Top-level verdict mismatch" in e and "ALL_MODELS_EXCEED_ECE" in e for e in errs_over)
+
+    # Also block when bin gap itself is understated to 0.05 within tolerance while |avg_confidence - accuracy| = 0.050005
+    rep_understated_gap = copy.deepcopy(rep_over)
+    for m in rep_understated_gap["models"]:
+        for b in m["ece_calibrated_bins"]:
+            if b["count"] > 0:
+                b["gap"] = 0.05
+    errs_understated_gap = verify_report_dict(
+        rep_understated_gap,
+        expected_thresholds=thresholds,
+        expected_golden_count=1000,
+        expected_l1_nodes=l1_node_ids,
+    )
+    assert errs_understated_gap
+    assert any("ECE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_understated_gap)
+    assert any("Top-level verdict mismatch" in e and "ALL_MODELS_EXCEED_ECE" in e for e in errs_understated_gap)
+
+    # 2. Valid legal boundary: real ECE = 0.05 (<= 0.05) with declared ece_calibrated = 0.05 and GO -> MUST pass.
+    ece_exact = compute_ece([0.95] * 1000, [True] * 900 + [False] * 100)
+    assert ece_exact["ece"] == 0.05
+    rep_exact = _make_1000_report(ece_exact, declared_ece=0.05)
+    errs_exact = verify_report_dict(
+        rep_exact,
+        expected_thresholds=thresholds,
+        expected_golden_count=1000,
+        expected_l1_nodes=l1_node_ids,
+    )
+    assert errs_exact == [], f"Expected exact 0.05 boundary GO to pass, got: {errs_exact}"
+
+    # 3. Valid legal boundary immune to IEEE-754 float subtraction noise (0.90 - 0.85 = 0.050000000000000044 in float64)
+    ece_ieee = compute_ece([0.90] * 1000, [True] * 850 + [False] * 150)
+    assert ece_ieee["ece"] == 0.05
+    rep_ieee = _make_1000_report(ece_ieee, declared_ece=0.05)
+    errs_ieee = verify_report_dict(
+        rep_ieee,
+        expected_thresholds=thresholds,
+        expected_golden_count=1000,
+        expected_l1_nodes=l1_node_ids,
+    )
+    assert errs_ieee == [], f"Expected exact 0.05 (0.90 - 0.85) boundary GO to pass, got: {errs_ieee}"
