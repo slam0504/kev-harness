@@ -34,26 +34,27 @@ Read-Only Source Partition (Globally Disjoint across Splits)
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
 先排除含有字面答案洩漏字樣（`Finding A/B/C`、`A/B/C 類`、`分類 A/B/C`、`review_impact: C` 等）
-以及純表格索引說明、純名詞／責任分配／任務單欄位／證據等級定義表與純出處引文之原始單元，
+以及純表格索引說明、純名詞／用詞約定／分類定義／權威順序說明／責任分配／任務單欄位／證據等級定義表與純出處引文之原始單元，
 再僅對待分類正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
 並對英文訊號詞強制套用 ASCII 詞界，避免 `builds` 誤中 `ui` 或 `confirmed` 誤中 `confirm`）
-執行純確定性判定（與序號或 split 無關）：
-- `AH06_R1_DRAFT_CONFLICT_NO_C`: 未命中否定衝突／非裁示守門（`未見與…衝突`、`無衝突`、`未衝突`、`不衝突`、
-  `沒有衝突`、`不判衝突`、`未違反裁示`、`不涉及裁示`、`未找到 Uria 裁示`、`不需 Uria 裁示`、`| 非裁示來源 |` 等），
+依子句界線（`[。；;！？!?\n]` 以及逗號後轉折詞 `但／但是／然而／惟／不過／卻`）切分為獨立子句，
+**逐子句獨立套用否定守門與訊號比對**（任一子句的否定守門僅抑制該子句本身，絕不跨子句覆蓋其他子句的明確衝突或 UX 變動）：
+- `AH06_R1_DRAFT_CONFLICT_NO_C`: 存在至少一個非術語定義且未命中裁示否定守門（`未見與…衝突`、`無衝突`、`未衝突`、`不衝突`、
+  `沒有衝突`、`不判衝突`、`未違反裁示`、`不涉及裁示`、`未找到 Uria 裁示`、`不需 Uria 裁示`、`零邏輯改動`、`| 非裁示來源 |` 等）的子句，
   排除 CSS／技術衝突詞（`border-collapse 衝突`、`CSS 衝突`、`merge conflict`、`alias 衝突` 等），
-  且命中 >= 1 個明確指向 ruling／draft 裁示的訊號（`m09-R###`、`m08-R###`、`draft ruling`、`draft 裁示`、
-  `draft 條目`、`status: draft`、`草稿裁示`、`裁示衝突`、`與裁示衝突`、`待裁示衝突`、`違反裁示`、
-  `可能衝突，待核准`、`待核准`、`未核准`、`請款鎖`、`寫入鎖`、`請款寫入守門`、`supersedes`、`superseded_by`、
-  `取代鏈`、`候選取代關係`、`明文取代`、`有效裁示`、`正式裁示`、`升格裁示`、`模組裁示`、`逐項裁示`、
-  `同一裁示`、`既有裁示`、`Uria 裁示`、`ruling id`；已徹底移除寬鬆單詞 `衝突`、`取代`、`鎖定`、`fence`、`裁示`）
+  且命中 >= 1 個明確指向 draft ruling 衝突／違反／取代張力或 M09 寫入鎖的訊號（`m09-R###`、`m08-R###`、`draft ruling`、
+  `draft 裁示`、`draft 條目`、`status: draft`、`草稿裁示`、`裁示衝突`、`與裁示衝突`、`待裁示衝突`、`違反裁示`、
+  `違反鐵律`、`與 09-03 鐵律直接衝突`、`實作不符 09-03 鐵律`、`落在鐵律禁止`、`可能衝突，待核准`、`待核准`、`未核准`、
+  `請款鎖`、`寫入鎖`、`請款寫入守門`、`supersedes`、`superseded_by`、`取代鏈`、`候選取代關係`、`明文取代`、`未找到有效取代關係`；
+  已徹底移除寬鬆單詞與純提及詞如 `衝突`、`取代`、`鎖定`、`fence`、`裁示`、`Uria 裁示`、`同一裁示`、`有效裁示`、`正式裁示`、`升格裁示`、`模組裁示`、`逐項裁示`、`既有裁示`、`ruling id`）
   → 因 `approved = 0` 嚴禁輸出 `C`，一律標為 `label = "draft_conflict"`
-  （同時命中操作變動複合規則時標 `boundary`，否則標 `positive`）。
-- `AH06_R2_FINDING_B_UX_CHANGE`: 未命中 draft 裁示訊號，未命中「不改變操作／純 CSS 視覺修補／不被擋」否定守門，
-  且滿足明確的「同仁操作／互動／顯示方式變動」複合規則（移除單獨的 `流程`、`畫面`、`欄位`、`提示`、`步驟`
-  等寬鬆泛用名詞，並排除 `未改變／不改變` 等否定動詞）：
+  （同時存在命中操作變動複合規則之子句時標 `boundary`，否則標 `positive`）。
+- `AH06_R2_FINDING_B_UX_CHANGE`: 未命中 draft 裁示訊號，且存在至少一個未命中「不改變操作／純 CSS 視覺修補／不被擋」子句否定守門
+  （且非整列標註為 `提及但行為無關` + 純 CSS 排版之單列核對表）的子句，滿足明確的「同仁操作／互動／顯示方式變動」複合規則
+  （移除單獨的 `流程`、`畫面`、`欄位`、`提示`、`步驟` 等寬鬆泛用名詞，並排除 `未改變／不改變` 等否定動詞與純 CSS 樣式詞）：
   1. 命中明確複合詞（如 `改變同仁操作`、`改變操作方式`、`介面變動`、`操作流程變更`、`對話框改為`、
      `按鈕行為改變`、`提示文案變更`、`拒絕儲存`、`重新操作`、`跳出確認視窗`、`加確認視窗`、`加守門` 等），或
-  2. 同時命中 >= 1 個面向使用者的操作／互動／介面語意詞（`UX_INTERACTION_SIGNALS`）**且**
+  2. 同一子句內同時命中 >= 1 個面向使用者的操作／互動／介面語意詞（`UX_INTERACTION_SIGNALS`）**且**
      >= 1 個明確的變動／行為改變語意詞（`UX_CHANGE_VERBS`，排除 `Build 變更紀錄` 等元資料字樣）
   → `label = "B"` (`positive`)。
 - `AH06_R3_FINDING_A_TECH_DEFECT`: 兩者皆未命中（純技術實作、CSS 視覺修補、欄位驗證、斷言、資料結構或測試細節）
@@ -124,7 +125,10 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
     }
 }
 
-# Explicit ruling / draft-conflict signals ONLY (NO bare loose words like '衝突', '取代', '鎖定', 'fence', '裁示', 'draft').
+# Explicit draft-ruling conflict / violation / superseding-tension / M09 write-lock signals ONLY.
+# Bare loose words ('衝突', '取代', '鎖定', 'fence', '裁示', 'draft', 'ruling') AND bare mention-only
+# ruling names ('Uria 裁示', '同一裁示', '有效裁示', '正式裁示', '升格裁示', '模組裁示', '逐項裁示',
+# '既有裁示', 'ruling id') are strictly excluded so mentioning a ruling or authority order never triggers draft_conflict.
 DRAFT_RULING_SIGNALS: tuple[str, ...] = (
     "draft ruling",
     "draft 裁示",
@@ -135,6 +139,10 @@ DRAFT_RULING_SIGNALS: tuple[str, ...] = (
     "與裁示衝突",
     "待裁示衝突",
     "違反裁示",
+    "違反鐵律",
+    "與 09-03 鐵律直接衝突",
+    "實作不符 09-03 鐵律",
+    "落在鐵律禁止",
     "可能衝突，待核准",
     "待核准",
     "未核准",
@@ -146,18 +154,16 @@ DRAFT_RULING_SIGNALS: tuple[str, ...] = (
     "取代鏈",
     "候選取代關係",
     "明文取代",
-    "有效裁示",
-    "正式裁示",
-    "升格裁示",
-    "模組裁示",
-    "逐項裁示",
-    "同一裁示",
-    "既有裁示",
-    "Uria 裁示",
-    "ruling id",
+    "未找到有效取代關係",
 )
 
 RULING_ID_RE = re.compile(r"(?<![a-z0-9_])m0[89]-r\d+(?![a-z0-9_])", re.IGNORECASE)
+
+# Clause splitter: splits on sentence/line boundaries and comma + adversative conjunctions so that
+# negation in clause A only suppresses clause A and NEVER masks explicit conflict or UX change in clause B.
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[。；;！？!?\n]+|[，,、]\s*(?=(?:但是|但|然而|惟|不過|卻))"
+)
 
 # Technical / CSS / git conflicts that are NOT ruling conflicts (stripped as defense-in-depth).
 _TECH_CONFLICT_NOISE_RE = re.compile(
@@ -166,8 +172,8 @@ _TECH_CONFLICT_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Explicit negation guards: excerpts stating there is NO conflict, NO ruling violation, or non-ruling status
-# MUST NEVER be classified as `draft_conflict`.
+# Explicit negation guards (evaluated per clause): a clause stating NO conflict, NO ruling violation,
+# zero logic change, or non-ruling status suppresses ONLY that clause.
 _DRAFT_CONFLICT_NEGATION_RE = re.compile(
     r"未見與[^。\n；;]*衝突|未見[^。\n；;]*明確衝突|無衝突|未衝突|不衝突|沒有衝突|"
     r"不判(?:待裁示)?衝突|不構成[^。\n；;]*衝突|"
@@ -179,7 +185,7 @@ _DRAFT_CONFLICT_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Non-ruling-source metadata phrases (block draft_conflict unless an explicit m08/m09-R### ID or draft 條目 is present).
+# Non-ruling-source metadata phrases (block draft_conflict in a clause unless an explicit m08/m09-R### ID or draft 條目 is present).
 _NON_RULING_SOURCE_RE = re.compile(
     r"非裁示來源|非\s*Uria\s*本人逐字裁示|無逐字\s*Uria\s*裁示|不代表逐欄位裁示",
     re.IGNORECASE,
@@ -188,6 +194,26 @@ _NON_RULING_SOURCE_RE = re.compile(
 # Pure table cross-reference notes or quote attributions carry no review-finding semantics.
 _NON_FINDING_INDEX_RE = re.compile(
     r"已寫在上表|見上表|見下表|見下一列|見上一列|同上，屬|^\s*[（(]出處[：:]",
+    re.MULTILINE,
+)
+
+# Pure terminology / glossary / classification-vocabulary / authority-order explanation units
+# (e.g., build-changelog-127-triage.md:65, m08/rulings.md:1026, ai-operations.md:19/106).
+_TERMINOLOGY_DEF_HEADING_RE = re.compile(
+    r"用詞約定|詞彙表|術語|本檔的讀法|本檔限制|判斷順序|目錄邊界|檔案位置"
+)
+_GLOSSARY_BULLET_DEF_RE = re.compile(
+    r"^\s*[-*]\s*(?:「[^」]+」)+(?:分[^：:\n]{1,6})?[：:]"
+)
+_TERMINOLOGY_DEF_BODY_RE = re.compile(
+    r"^\s*[-*]\s*(?:「[^」]+」)+(?:分[^：:\n]{1,6})?[：:]|"
+    r"權威順序[（(][^）)\n]*[＞>]|"
+    r"影響判定用語|"
+    r"均為本任務指定的[^。\n]*用語|"
+    r"confirmed-decision\s*>\s*operating-guide|"
+    r"^\s*統計[：:]\s*\d+\s*[＝=]|"
+    r"^\s*先做狀態篩選[（(]|"
+    r"四條件同時成立才列入確認稿問\s*Uria",
     re.MULTILINE,
 )
 
@@ -294,11 +320,27 @@ UX_COMPOUND_PHRASES: tuple[str, ...] = (
     "使用者操作被擋",
 )
 
-# Explicit negation guards: excerpts stating colleague operations are NOT changed/blocked or pure CSS visual tweaks.
+# Explicit negation guards (evaluated per clause): a clause stating colleague operations are NOT changed/blocked
+# or pure CSS visual tweaks suppresses ONLY that clause, never subsequent clauses with explicit UX changes.
 _UX_NEGATED_UNCHANGED_RE = re.compile(
-    r"不改變同仁|沒有改變既定行為|未改變[^。\n；;]*行為|未改變列印內容|僅視覺呈現修補|"
-    r"純\s*CSS(?:/UI)?\s*(?:樣式|欄寬|排版|layout|視覺)|不接管既有\s*UI|不影響[^。\n；;]*操作|"
-    r"不改(?:動)?既有操作|使用者操作不被擋|沒有被擋|沒有要求使用者|不要求使用者",
+    r"不改變同仁|沒有改變既定行為|未改(?:變)?[^。\n；;]*行為|未改(?:變)?列印內容|僅視覺呈現修補|"
+    r"純\s*CSS(?:/UI)?\s*(?:樣式|欄寬|排版|layout|視覺)|純樣式(?:修補|調整|微調)|"
+    r"不接管既有\s*UI|不影響[^。\n；;]*操作|"
+    r"不改(?:動|變)?(?:既有)?操作|未改(?:動|變)?(?:既有)?操作|"
+    r"使用者操作不被擋|沒有被擋|沒有要求使用者|不要求使用者",
+    re.IGNORECASE,
+)
+
+# Pure CSS / visual styling adjustments that are NOT user-operation changes (stripped per clause before verb checks).
+_CSS_STYLE_NOISE_RE = re.compile(
+    r"(?:純\s*CSS|CSS|螢幕版|列印|表格|版面|格線|區隔線)\s*樣式(?:調整|修正|微調)",
+    re.IGNORECASE,
+)
+
+# Single-row triage table verdict explicitly classifying the whole row as pure CSS/layout visual tweak
+# with zero behavior impact (e.g., build-changelog-127-triage.md #34/#57).
+_TABLE_ROW_PURE_CSS_VERDICT_RE = re.compile(
+    r"\|\s*提及但行為無關\s*\|\s*純\s*CSS(?:/UI)?\s*(?:樣式|欄寬|排版|layout|視覺)",
     re.IGNORECASE,
 )
 
@@ -309,8 +351,13 @@ _UX_NEGATED_VERB_RE = re.compile(r"(?:未|不|沒|沒有)(?:改變|變更|修改
 _META_CHANGELOG_NOISE_RE = re.compile(r"Build\s*變更紀錄|變更紀錄|變更歷史")
 
 
-def _is_non_finding_unit(body: str) -> bool:
-    """Return True for pure index notes, header-only markdown tables, or neutral definition tables."""
+def _split_clauses(body: str) -> list[str]:
+    """Split excerpt body into independent clauses at sentence boundaries and adversative transitions."""
+    return [clause.strip() for clause in _CLAUSE_SPLIT_RE.split(body) if clause.strip()]
+
+
+def _is_non_finding_unit(body: str, section_heading: str = "") -> bool:
+    """Return True for pure index notes, terminology/authority-order definitions, or neutral definition tables."""
     if _NON_FINDING_INDEX_RE.search(body):
         return True
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
@@ -322,36 +369,65 @@ def _is_non_finding_unit(body: str) -> bool:
     # Pure neutral definition tables (responsibility types, task-card fields, evidence levels, header rows)
     if _NEUTRAL_DEFINITION_TABLE_RE.search(body) and not _CANDIDATE_ROW_RE.search(body):
         return True
+    # Pure terminology / glossary / authority-order / reading-guide / file-location units
+    if section_heading and _TERMINOLOGY_DEF_HEADING_RE.search(section_heading):
+        return True
+    if _TERMINOLOGY_DEF_BODY_RE.search(body):
+        return True
     return False
 
 
+# Single-row false-positive audit table explicitly marking the entire row as non-ruling source
+# (e.g., m08/rulings.md section (b): `| ... | 無 | 非裁示來源 | ... |`), even if a trailing note mentions
+# an out-of-scope ruling ID from another scenario.
+_TABLE_ROW_NON_RULING_VERDICT_RE = re.compile(r"\|\s*無\s*\|\s*非裁示來源\s*\|")
+
+
 def _draft_signal_hits(body: str) -> list[str]:
-    """Detect explicit draft-ruling signals with negation and technical-conflict guards."""
-    if _DRAFT_CONFLICT_NEGATION_RE.search(body):
+    """Detect explicit draft-ruling signals clause-by-clause with clause-scoped negation & tech-conflict guards."""
+    if _GLOSSARY_BULLET_DEF_RE.match(body):
         return []
-    cleaned = _TECH_CONFLICT_NOISE_RE.sub("", body)
-    hits = set(keyword_hits(cleaned, DRAFT_RULING_SIGNALS))
-    ruling_ids = [match.group(0)[:5].lower() for match in RULING_ID_RE.finditer(cleaned)]
-    hits.update(ruling_ids)
-    if _NON_RULING_SOURCE_RE.search(cleaned) and not ruling_ids and "draft 條目" not in hits:
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if len(lines) == 1 and lines[0].startswith("|") and _TABLE_ROW_NON_RULING_VERDICT_RE.search(lines[0]):
         return []
+
+    hits: set[str] = set()
+    for clause in _split_clauses(body):
+        if _TERMINOLOGY_DEF_BODY_RE.search(clause):
+            continue
+        if _DRAFT_CONFLICT_NEGATION_RE.search(clause):
+            continue
+        cleaned = _TECH_CONFLICT_NOISE_RE.sub("", clause)
+        clause_hits = set(keyword_hits(cleaned, DRAFT_RULING_SIGNALS))
+        ruling_ids = [match.group(0)[:5].lower() for match in RULING_ID_RE.finditer(cleaned)]
+        clause_hits.update(ruling_ids)
+        if _NON_RULING_SOURCE_RE.search(cleaned) and not ruling_ids and "draft 條目" not in clause_hits:
+            continue
+        hits.update(clause_hits)
     return sorted(hits)
 
 
 def _ux_change_signal_hits(body: str) -> list[str]:
-    """Detect genuine colleague-operation/UX changes via strict compound rules (zero bare generic nouns)."""
-    if _UX_NEGATED_UNCHANGED_RE.search(body):
+    """Detect genuine colleague-operation/UX changes clause-by-clause with clause-scoped negation guards."""
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if len(lines) == 1 and lines[0].startswith("|") and _TABLE_ROW_PURE_CSS_VERDICT_RE.search(lines[0]):
         return []
-    cleaned = _META_CHANGELOG_NOISE_RE.sub("", body)
-    cleaned = _UX_NEGATED_VERB_RE.sub("", cleaned)
-    compound_hits = keyword_hits(cleaned, UX_COMPOUND_PHRASES)
-    interaction_hits = keyword_hits(cleaned, UX_INTERACTION_SIGNALS)
-    verb_hits = keyword_hits(cleaned, UX_CHANGE_VERBS)
 
-    matched: set[str] = set(compound_hits)
-    if interaction_hits and verb_hits:
-        matched.update(interaction_hits)
-        matched.update(verb_hits)
+    matched: set[str] = set()
+    for clause in _split_clauses(body):
+        if _UX_NEGATED_UNCHANGED_RE.search(clause):
+            continue
+        cleaned = _META_CHANGELOG_NOISE_RE.sub("", clause)
+        cleaned = _CSS_STYLE_NOISE_RE.sub("", cleaned)
+        cleaned = _UX_NEGATED_VERB_RE.sub("", cleaned)
+        compound_hits = keyword_hits(cleaned, UX_COMPOUND_PHRASES)
+        interaction_hits = keyword_hits(cleaned, UX_INTERACTION_SIGNALS)
+        verb_hits = keyword_hits(cleaned, UX_CHANGE_VERBS)
+
+        matched.update(compound_hits)
+        if interaction_hits and verb_hits:
+            matched.update(interaction_hits)
+            matched.update(verb_hits)
     return sorted(matched)
 
 
@@ -371,9 +447,9 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample | None:
-    """Build a single AH-06 candidate from a real source unit, skipping answer leaks and neutral definition tables."""
+    """Build a single AH-06 candidate from a real source unit, skipping answer leaks and non-finding definitions."""
     body = strip_metadata_headers(unit.text)
-    if _is_non_finding_unit(body):
+    if _is_non_finding_unit(body, section_heading=unit.title):
         return None
     draft_hits = _draft_signal_hits(body)
     ux_hits = _ux_change_signal_hits(body)

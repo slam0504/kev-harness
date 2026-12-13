@@ -160,18 +160,18 @@
     },
     "AH-06": {
       "case_kind_distribution": {
-        "boundary": 3,
-        "negative": 26,
-        "positive": 55
+        "boundary": 2,
+        "negative": 29,
+        "positive": 53
       },
       "distinct_scenario_groups": 84,
       "distinct_source_files": 10,
       "distinct_source_sha256": 10,
       "golden_min_met": true,
       "label_distribution": {
-        "A": 26,
+        "A": 29,
         "B": 27,
-        "draft_conflict": 31
+        "draft_conflict": 28
       },
       "primitive": "choice",
       "source_refs": [

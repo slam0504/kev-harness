@@ -1112,6 +1112,126 @@ def test_b7_ah06_tech_conflict_and_negated_conflict_not_draft_conflict(repo_root
             )
 
 
+def test_b8_ah06_terminology_and_authority_order_not_draft_conflict(repo_root: Path) -> None:
+    """Regression test for B8: AH-06 excludes terminology/authority-order definitions and mention-only ruling names."""
+    # 1. Mention-only ruling terms must NOT be in DRAFT_RULING_SIGNALS
+    for mention_only in (
+        "Uria 裁示",
+        "同一裁示",
+        "有效裁示",
+        "正式裁示",
+        "升格裁示",
+        "模組裁示",
+        "逐項裁示",
+        "既有裁示",
+        "ruling id",
+    ):
+        assert mention_only not in ah_06.DRAFT_RULING_SIGNALS, (
+            f"Mention-only term {mention_only!r} must be removed from ah_06.DRAFT_RULING_SIGNALS"
+        )
+
+    # 2. Exact build-changelog-127-triage.md:65 terminology & authority-order paragraph MUST NOT be draft_conflict
+    triage_l65_text = (
+        "- 「細化」「取代」「衝突」「情境缺口」「另一條路徑（不涵蓋）」：均為本任務指定的影響判定用語，"
+        "判定時一律先比對權威順序（Uria 裁示 ＞ 七步標準(0903) ＞ 規劃書與 change-plans ＞ Build 變更紀錄）"
+        "與日期先後；「情境缺口」專指某規則完全未被現有情境的 Given/When/Then 提及"
+        "（非細化既有規則，是規則本身缺席）。"
+    )
+    res_l65 = ah_06.classify_state({"section_heading": "用詞約定", "source_excerpt": triage_l65_text})
+    assert res_l65[0] != "draft_conflict", f"Terminology/authority-order text mislabeled draft_conflict: {res_l65}"
+    assert res_l65 == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
+
+    # Also verify build_candidate filters pure terminology / authority-order definitions out of candidates
+    triage_l65_unit = TextUnit(
+        title="用詞約定",
+        start_line=65,
+        end_line=65,
+        text=triage_l65_text,
+        source_ref="@ai-harness/knowledge/modules/m09/specs/evidence/build-changelog-127-triage.md",
+        source_sha256="c" * 64,
+        split="golden",
+    )
+    assert ah_06.build_candidate(triage_l65_unit, "golden") is None
+
+    # 3. Other pure terminology / classification definitions and bare ruling-name mentions MUST NOT be draft_conflict
+    for non_conflict_text in (
+        "- 「去向」分四類：draft 條目、待核對候選、非裁示來源、歷史；一個情境的不同 Then 去向不同時，寫「draft 條目＋待核對候選」。",
+        "判定順序依權威順序（Uria 裁示 ＞ 規劃書 ＞ Build 變更紀錄）排列。",
+        "把本原則套用到列印場景，屬同一裁示的落地，不是新裁示。",
+        "建議條文均為草稿，尚未修改 harness、升格裁示或建立 PR。",
+        "內容屬單一模組裁示，依目錄邊界歸入模組資料夾。",
+    ):
+        lbl, _, _ = ah_06.classify_state({"section_heading": "說明", "source_excerpt": non_conflict_text})
+        assert lbl != "draft_conflict", f"Terminology/mention-only text falsely labeled draft_conflict: {non_conflict_text!r}"
+
+    # 4. Exhaustive check over committed data/golden/AH-06.jsonl (and all AH-06 splits):
+    #    - build-changelog-127-triage.md:65 never appears labeled draft_conflict (and is filtered from golden)
+    #    - Zero terminology/authority-order definitions labeled draft_conflict
+    ah06_golden = _read_jsonl(repo_root / "data" / "golden" / "AH-06.jsonl")
+    for sample in ah06_golden:
+        excerpt = sample["state"]["source_excerpt"]
+        assert "均為本任務指定的影響判定用語" not in excerpt, (
+            f"{sample['sample_id']} must not include build-changelog-127-triage.md:65 terminology definition"
+        )
+        assert "權威順序（Uria 裁示" not in excerpt, (
+            f"{sample['sample_id']} must not include authority-order definition"
+        )
+
+    all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
+    for sample in all_ah06:
+        st = sample["state"]
+        assert "Uria 裁示" not in st["l0_draft_signals"]
+        assert "同一裁示" not in st["l0_draft_signals"]
+        if sample["label"] == "draft_conflict":
+            assert not ah_06._is_non_finding_unit(
+                strip_metadata_headers(st["source_excerpt"]),
+                section_heading=st.get("section_heading", ""),
+            ), f"{sample['sample_id']} labeled draft_conflict is a non-finding definition unit"
+
+
+def test_b9_ah06_clause_scoped_negation_preserves_explicit_conflict_and_ux_change() -> None:
+    """Regression test for B9: negation in clause A never suppresses explicit draft_conflict or UX change in clause B."""
+    # 1. Unrelated CSS no-conflict sentence before explicit m09-R001 draft ruling violation -> draft_conflict
+    case_1 = (
+        "CSS 樣式無衝突。"
+        "本修法在未取得寫入鎖情況下直接覆寫請款狀態，違反 m09-R001 draft ruling 寫入鎖裁示，可能衝突，待核准。"
+    )
+    res_1 = ah_06.classify_state({"section_heading": "請款寫入檢查", "source_excerpt": case_1})
+    assert res_1 == ("draft_conflict", "positive", "AH06_R1_DRAFT_CONFLICT_NO_C")
+
+    # 2. Adversative comma transition ('，但') after zero-logic-change clause -> draft_conflict
+    case_2 = "本輪零邏輯改動，但發現現有程式違反 m09-R001 draft ruling，可能衝突，待核准。"
+    res_2 = ah_06.classify_state({"section_heading": "相容性核查", "source_excerpt": case_2})
+    assert res_2 == ("draft_conflict", "positive", "AH06_R1_DRAFT_CONFLICT_NO_C")
+
+    # 3. Pure CSS / no-impact clause followed by explicit UX/operation change clause -> B
+    case_3 = "純 CSS 樣式微調未改列印內容。但送出按鈕改為強制先跳出自訂確認視窗並要求同仁填寫核銷備註。"
+    res_3 = ah_06.classify_state({"section_heading": "送出互動", "source_excerpt": case_3})
+    assert res_3 == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE")
+
+    # Additional mixed UX clauses (sentence boundary and comma adversative transition) -> B
+    for mixed_ux in (
+        "視覺微調不影響操作。但送出按鈕改為先跳出確認視窗並要求同仁輸入核銷備註。",
+        "純樣式修補不改操作，但送出按鈕改為先跳出確認視窗並要求同仁輸入核銷備註。",
+    ):
+        res_ux = ah_06.classify_state({"section_heading": "操作變動", "source_excerpt": mixed_ux})
+        assert res_ux == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE"), (
+            f"Mixed UX narrative misclassified as {res_ux}: {mixed_ux!r}"
+        )
+
+    # 4. Single-clause negation cases MUST still stay neither draft_conflict nor B (i.e. A)
+    for single_neg in (
+        "實作層 race condition 修復，未見與現有情境衝突",
+        "border-collapse 造成區隔線樣式衝突，未改變列印內容或業務資料",
+        "本輪零邏輯改動，未改變列印內容。",
+    ):
+        res_neg = ah_06.classify_state({"section_heading": "技術修補", "source_excerpt": single_neg})
+        assert res_neg[0] not in ("draft_conflict", "B"), (
+            f"Single-clause negation falsely classified as {res_neg}: {single_neg!r}"
+        )
+        assert res_neg == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
+
+
 def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root: Path) -> None:
     """scenario_group_id must depend strictly on content (never split) so leakage.py independently catches reuse."""
     all_samples = _load_all_committed_samples(repo_root)
