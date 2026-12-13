@@ -589,3 +589,158 @@ def test_adapter_payload_schema_rejects_fabricated_required_key_and_missing_bloc
     res_no_schema = workflow_rag.check(doc_path=no_schema_doc, repo_root=repo_root)
     assert res_no_schema["ok"] is False
     assert any("Missing Adapter Output JSON Schema" in err for err in res_no_schema["errors"])
+
+
+def _assert_payload_instance_accepted(
+    payload_obj: dict[str, Any],
+    payload_schema: dict[str, Any],
+) -> None:
+    type_map: dict[str, type[Any]] = {
+        "object": dict,
+        "array": list,
+        "string": str,
+    }
+    assert payload_schema.get("type") == "object"
+    props = payload_schema["properties"]
+    if payload_schema.get("additionalProperties") is False:
+        assert set(payload_obj.keys()).issubset(set(props.keys()))
+    for req_key in payload_schema.get("required", []):
+        assert req_key in payload_obj
+    for key, val in payload_obj.items():
+        prop_def = props[key]
+        expected_type = prop_def["type"]
+        assert isinstance(val, type_map[expected_type])
+        if "enum" in prop_def:
+            assert val in prop_def["enum"]
+        if expected_type == "array":
+            item_type = prop_def["items"]["type"]
+            for item in val:
+                assert isinstance(item, type_map[item_type])
+
+
+def test_real_spec_warnings_accepts_upstream_warning_objects(repo_root: Path) -> None:
+    real_spec_text = (repo_root / "docs" / "workflow-rag-integration-spec.md").read_text(
+        encoding="utf-8"
+    )
+    schemas, parse_errors = workflow_rag._extract_adapter_output_schemas(real_spec_text)
+    assert not parse_errors
+    assert len(schemas) == 1
+    schema = schemas[0][1]
+
+    shared_payload = schema["properties"]["payload"]
+    shared_warnings = shared_payload["properties"]["warnings"]
+    assert shared_warnings == {"type": "array", "items": {"type": "object"}}
+
+    branches = {
+        b["if"]["properties"]["role"]["const"]: b["then"]["properties"]["payload"]
+        for b in schema["allOf"]
+    }
+    for role_name in ("explorer", "planner"):
+        branch_warnings = branches[role_name]["properties"]["warnings"]
+        assert branch_warnings == {"type": "array", "items": {"type": "object"}}
+
+    sample_warning = [{"code": "SOURCE_UNAVAILABLE", "doc_id": "M09", "source_id": "gas_docs"}]
+    explorer_payload: dict[str, Any] = {
+        "query": {"text": "M09 鎖 fence 裁示", "limit": 5},
+        "result": "HITS",
+        "index": {"schema_version": 1, "fingerprint": "894a" + "0" * 60},
+        "hits": [{"doc_id": "M09"}],
+        "warnings": sample_warning,
+    }
+    planner_payload: dict[str, Any] = {
+        "query": {"text": "M09 鎖 fence 裁示", "limit": 5},
+        "index": {"schema_version": 1, "fingerprint": "894a" + "0" * 60},
+        "constraints": [],
+        "excluded": [{"doc_id": "M09", "reason": "not_approved"}],
+        "warnings": sample_warning,
+    }
+
+    _assert_payload_instance_accepted(explorer_payload, shared_payload)
+    _assert_payload_instance_accepted(explorer_payload, branches["explorer"])
+    _assert_payload_instance_accepted(planner_payload, shared_payload)
+    _assert_payload_instance_accepted(planner_payload, branches["planner"])
+
+
+@pytest.mark.parametrize(
+    ("target_scope", "bad_item_type"),
+    [
+        ("shared", "string"),
+        ("shared", "integer"),
+        ("shared", None),
+        ("explorer", "string"),
+        ("explorer", "integer"),
+        ("planner", "string"),
+        ("planner", "integer"),
+    ],
+)
+def test_adapter_payload_schema_rejects_invalid_warnings_item_types(
+    repo_root: Path,
+    scratch_dir: Path,
+    target_scope: str,
+    bad_item_type: str | None,
+) -> None:
+    def _mutate_warnings(schema: dict[str, Any]) -> None:
+        new_def: dict[str, Any] = (
+            {"type": "array"}
+            if bad_item_type is None
+            else {"type": "array", "items": {"type": bad_item_type}}
+        )
+        if target_scope == "shared":
+            schema["properties"]["payload"]["properties"]["warnings"] = new_def
+        else:
+            for branch in schema["allOf"]:
+                if branch["if"]["properties"]["role"]["const"] == target_scope:
+                    branch["then"]["properties"]["payload"]["properties"]["warnings"] = new_def
+
+    bad_doc = scratch_dir / f"bad_warnings_{target_scope}_{bad_item_type or 'noitems'}.md"
+    bad_doc.write_text(
+        _replace_adapter_schema_in_valid_spec(repo_root, _mutate_warnings),
+        encoding="utf-8",
+    )
+    res = workflow_rag.check(doc_path=bad_doc, repo_root=repo_root)
+    assert res["ok"] is False
+    assert any("warnings" in err and "object" in err for err in res["errors"])
+
+
+def test_adapter_payload_schema_rejects_missing_allof_or_branch_required(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    def _drop_allof(schema: dict[str, Any]) -> None:
+        schema.pop("allOf", None)
+
+    bad_no_allof = scratch_dir / "bad_no_allof.md"
+    bad_no_allof.write_text(
+        _replace_adapter_schema_in_valid_spec(repo_root, _drop_allof),
+        encoding="utf-8",
+    )
+    res_no_allof = workflow_rag.check(doc_path=bad_no_allof, repo_root=repo_root)
+    assert res_no_allof["ok"] is False
+    assert any("allOf" in err for err in res_no_allof["errors"])
+
+    def _empty_allof(schema: dict[str, Any]) -> None:
+        schema["allOf"] = []
+
+    bad_empty_allof = scratch_dir / "bad_empty_allof.md"
+    bad_empty_allof.write_text(
+        _replace_adapter_schema_in_valid_spec(repo_root, _empty_allof),
+        encoding="utf-8",
+    )
+    res_empty_allof = workflow_rag.check(doc_path=bad_empty_allof, repo_root=repo_root)
+    assert res_empty_allof["ok"] is False
+    assert any("allOf" in err for err in res_empty_allof["errors"])
+
+    for role_name in ("explorer", "planner", "builder", "auditor", "sentinel"):
+        def _drop_branch_required(schema: dict[str, Any], role: str = role_name) -> None:
+            for branch in schema["allOf"]:
+                if branch["if"]["properties"]["role"]["const"] == role:
+                    branch["then"]["properties"]["payload"].pop("required", None)
+
+        bad_req = scratch_dir / f"bad_missing_required_{role_name}.md"
+        bad_req.write_text(
+            _replace_adapter_schema_in_valid_spec(repo_root, _drop_branch_required),
+            encoding="utf-8",
+        )
+        res_req = workflow_rag.check(doc_path=bad_req, repo_root=repo_root)
+        assert res_req["ok"] is False
+        assert any(role_name in err and "required" in err for err in res_req["errors"])

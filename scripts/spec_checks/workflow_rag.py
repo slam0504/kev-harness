@@ -141,6 +141,17 @@ _EXPECTED_PAYLOAD_KEY_TYPES: dict[str, str] = {
     "violations": "array",
     "violation_codes": "array",
 }
+_EXPECTED_PAYLOAD_ARRAY_ITEM_TYPES: dict[str, str] = {
+    "hits": "object",
+    "constraints": "object",
+    "excluded": "object",
+    "warnings": "object",
+    "checked": "object",
+    "failures": "object",
+    "citations": "string",
+    "violations": "object",
+    "violation_codes": "string",
+}
 _FENCE_OPEN_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 
@@ -500,7 +511,7 @@ def _validate_payload_prop_types(
     props: dict[str, Any],
     context_label: str,
 ) -> list[str]:
-    """Validate known upstream payload property types in a JSON Schema properties dict."""
+    """Validate known upstream payload property types and array item types."""
     errors: list[str] = []
     for key, prop_def in props.items():
         if key not in _EXPECTED_PAYLOAD_KEY_TYPES:
@@ -511,6 +522,21 @@ def _validate_payload_prop_types(
             errors.append(
                 f"{context_label} field {key!r} has type {actual_type!r}, expected {expected_type!r}."
             )
+        if expected_type == "array":
+            expected_item_type = _EXPECTED_PAYLOAD_ARRAY_ITEM_TYPES[key]
+            items_def = prop_def.get("items") if isinstance(prop_def, dict) else None
+            if not isinstance(items_def, dict):
+                errors.append(
+                    f"{context_label} array field {key!r} must define an 'items' object "
+                    f"with type {expected_item_type!r}."
+                )
+            else:
+                actual_item_type = items_def.get("type")
+                if actual_item_type != expected_item_type:
+                    errors.append(
+                        f"{context_label} array field {key!r} items.type is {actual_item_type!r}, "
+                        f"expected {expected_item_type!r}."
+                    )
         if key == "result" and isinstance(prop_def, dict) and "enum" in prop_def:
             enum_vals = prop_def.get("enum")
             if not isinstance(enum_vals, list) or not {"HITS", "NO_HITS"}.issubset(
@@ -566,111 +592,119 @@ def _validate_single_adapter_schema(
             _validate_payload_prop_types(payload_props, "Adapter Output Schema properties.payload")
         )
 
-    if "allOf" in schema:
-        all_of = schema.get("allOf")
-        if not isinstance(all_of, list):
-            errors.append("Adapter Output Schema 'allOf' must be a list.")
-            return errors
+    if "allOf" not in schema:
+        errors.append(
+            "Adapter Output Schema must define top-level 'allOf' covering all upstream roles."
+        )
+        return errors
 
-        role_branches: dict[str, dict[str, Any]] = {}
-        for idx, branch in enumerate(all_of):
-            if not isinstance(branch, dict):
-                continue
-            if_obj = branch.get("if")
-            if_props = if_obj.get("properties") if isinstance(if_obj, dict) else None
-            if_role = if_props.get("role") if isinstance(if_props, dict) else None
-            if not isinstance(if_role, dict) or "const" not in if_role:
-                continue
+    all_of = schema.get("allOf")
+    if not isinstance(all_of, list):
+        errors.append("Adapter Output Schema 'allOf' must be a list.")
+        return errors
 
-            role_const = if_role.get("const")
-            if not isinstance(role_const, str):
-                errors.append(f"Adapter Output Schema allOf[{idx}] role.const must be a string.")
-                continue
-            if role_const not in role_payloads:
+    role_branches: dict[str, dict[str, Any]] = {}
+    for idx, branch in enumerate(all_of):
+        if not isinstance(branch, dict):
+            continue
+        if_obj = branch.get("if")
+        if_props = if_obj.get("properties") if isinstance(if_obj, dict) else None
+        if_role = if_props.get("role") if isinstance(if_props, dict) else None
+        if not isinstance(if_role, dict) or "const" not in if_role:
+            continue
+
+        role_const = if_role.get("const")
+        if not isinstance(role_const, str):
+            errors.append(f"Adapter Output Schema allOf[{idx}] role.const must be a string.")
+            continue
+        if role_const not in role_payloads:
+            errors.append(
+                f"Adapter Output Schema allOf[{idx}] references unknown role {role_const!r}."
+            )
+            continue
+        if role_const in role_branches:
+            errors.append(
+                f"Adapter Output Schema allOf has duplicate branch for role {role_const!r}."
+            )
+            continue
+        role_branches[role_const] = branch
+
+        then_obj = branch.get("then")
+        then_props = then_obj.get("properties") if isinstance(then_obj, dict) else None
+        then_payload = then_props.get("payload") if isinstance(then_props, dict) else None
+        if not isinstance(then_payload, dict):
+            errors.append(
+                f"Adapter Output Schema allOf branch for role {role_const!r} must define "
+                "then.properties.payload."
+            )
+            continue
+
+        upstream_keys = role_payloads[role_const]
+        upstream_set = set(upstream_keys)
+        branch_props = then_payload.get("properties")
+        if then_payload.get("additionalProperties") is False:
+            if not isinstance(branch_props, dict):
                 errors.append(
-                    f"Adapter Output Schema allOf[{idx}] references unknown role {role_const!r}."
+                    f"Adapter Output Schema allOf branch for role {role_const!r} sets "
+                    "additionalProperties: false without properties."
                 )
-                continue
-            if role_const in role_branches:
-                errors.append(
-                    f"Adapter Output Schema allOf has duplicate branch for role {role_const!r}."
-                )
-                continue
-            role_branches[role_const] = branch
-
-            then_obj = branch.get("then")
-            then_props = then_obj.get("properties") if isinstance(then_obj, dict) else None
-            then_payload = then_props.get("payload") if isinstance(then_props, dict) else None
-            if not isinstance(then_payload, dict):
-                errors.append(
-                    f"Adapter Output Schema allOf branch for role {role_const!r} must define "
-                    "then.properties.payload."
-                )
-                continue
-
-            upstream_keys = role_payloads[role_const]
-            upstream_set = set(upstream_keys)
-            branch_props = then_payload.get("properties")
-            if then_payload.get("additionalProperties") is False:
-                if not isinstance(branch_props, dict):
+            else:
+                missing_branch = [k for k in upstream_keys if k not in branch_props]
+                if missing_branch:
                     errors.append(
                         f"Adapter Output Schema allOf branch for role {role_const!r} sets "
-                        "additionalProperties: false without properties."
+                        f"additionalProperties: false but omits upstream field(s): "
+                        f"{', '.join(missing_branch)}"
                     )
-                else:
-                    missing_branch = [k for k in upstream_keys if k not in branch_props]
-                    if missing_branch:
-                        errors.append(
-                            f"Adapter Output Schema allOf branch for role {role_const!r} sets "
-                            f"additionalProperties: false but omits upstream field(s): "
-                            f"{', '.join(missing_branch)}"
-                        )
-                    extra_branch = sorted(set(branch_props.keys()) - upstream_set)
-                    if extra_branch:
-                        errors.append(
-                            f"Adapter Output Schema allOf branch for role {role_const!r} defines "
-                            f"non-upstream field(s) in properties: {', '.join(extra_branch)}"
-                        )
-
-            if isinstance(branch_props, dict):
-                errors.extend(
-                    _validate_payload_prop_types(
-                        branch_props,
-                        f"Adapter Output Schema allOf[{role_const}]",
-                    )
-                )
-
-            branch_req = then_payload.get("required")
-            if branch_req is not None:
-                if not isinstance(branch_req, list) or not all(
-                    isinstance(x, str) for x in branch_req
-                ):
+                extra_branch = sorted(set(branch_props.keys()) - upstream_set)
+                if extra_branch:
                     errors.append(
-                        f"Adapter Output Schema allOf branch for role {role_const!r} "
-                        "'required' must be a list of strings."
+                        f"Adapter Output Schema allOf branch for role {role_const!r} defines "
+                        f"non-upstream field(s) in properties: {', '.join(extra_branch)}"
                     )
-                else:
-                    req_set = set(branch_req)
-                    missing_req = [k for k in upstream_keys if k not in req_set]
-                    if missing_req:
-                        errors.append(
-                            f"Adapter Output Schema allOf branch for role {role_const!r} "
-                            f"'required' omits upstream field(s): {', '.join(missing_req)}"
-                        )
-                    extra_req = sorted(req_set - upstream_set)
-                    if extra_req:
-                        errors.append(
-                            f"Adapter Output Schema allOf branch for role {role_const!r} "
-                            f"'required' includes non-upstream field(s): {', '.join(extra_req)}"
-                        )
 
-        if role_branches:
-            missing_allof_roles = [r for r in _EXPECTED_TW_ROLES if r not in role_branches]
-            if missing_allof_roles:
-                errors.append(
-                    "Adapter Output Schema allOf missing branch(es) for upstream role(s): "
-                    + ", ".join(missing_allof_roles)
+        if isinstance(branch_props, dict):
+            errors.extend(
+                _validate_payload_prop_types(
+                    branch_props,
+                    f"Adapter Output Schema allOf[{role_const}]",
                 )
+            )
+
+        branch_req = then_payload.get("required")
+        if branch_req is None:
+            errors.append(
+                f"Adapter Output Schema allOf branch for role {role_const!r} "
+                "must declare 'required' matching upstream field(s)."
+            )
+        elif not isinstance(branch_req, list) or not all(
+            isinstance(x, str) for x in branch_req
+        ):
+            errors.append(
+                f"Adapter Output Schema allOf branch for role {role_const!r} "
+                "'required' must be a list of strings."
+            )
+        else:
+            req_set = set(branch_req)
+            missing_req = [k for k in upstream_keys if k not in req_set]
+            if missing_req:
+                errors.append(
+                    f"Adapter Output Schema allOf branch for role {role_const!r} "
+                    f"'required' omits upstream field(s): {', '.join(missing_req)}"
+                )
+            extra_req = sorted(req_set - upstream_set)
+            if extra_req:
+                errors.append(
+                    f"Adapter Output Schema allOf branch for role {role_const!r} "
+                    f"'required' includes non-upstream field(s): {', '.join(extra_req)}"
+                )
+
+    missing_allof_roles = [r for r in _EXPECTED_TW_ROLES if r not in role_branches]
+    if missing_allof_roles:
+        errors.append(
+            "Adapter Output Schema allOf missing branch(es) for upstream role(s): "
+            + ", ".join(missing_allof_roles)
+        )
 
     return errors
 

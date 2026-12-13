@@ -28,7 +28,7 @@
         "hits": { "type": "array", "items": { "type": "object" } },
         "constraints": { "type": "array", "items": { "type": "object" } },
         "excluded": { "type": "array", "items": { "type": "object" } },
-        "warnings": { "type": "array", "items": { "type": "string" } },
+        "warnings": { "type": "array", "items": { "type": "object" } },
         "checked": { "type": "array", "items": { "type": "object" } },
         "failures": { "type": "array", "items": { "type": "object" } },
         "citations": { "type": "array", "items": { "type": "string" } },
@@ -52,7 +52,7 @@
               "result": { "type": "string", "enum": ["HITS", "NO_HITS"] },
               "index": { "type": "object" },
               "hits": { "type": "array", "items": { "type": "object" } },
-              "warnings": { "type": "array", "items": { "type": "string" } }
+              "warnings": { "type": "array", "items": { "type": "object" } }
             }
           }
         }
@@ -71,7 +71,7 @@
               "index": { "type": "object" },
               "constraints": { "type": "array", "items": { "type": "object" } },
               "excluded": { "type": "array", "items": { "type": "object" } },
-              "warnings": { "type": "array", "items": { "type": "string" } }
+              "warnings": { "type": "array", "items": { "type": "object" } }
             }
           }
         }
