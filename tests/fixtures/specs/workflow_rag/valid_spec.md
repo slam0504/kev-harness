@@ -1,0 +1,39 @@
+# Valid Fixture: Workflow × RAG Integration
+
+## 本地零外部相依 Adapter 契約
+
+- 退出碼對齊 `tw_adapter.py`（`0`、`1`、`2`、`3`、`4`、`64`）。
+- 嚴守 `@rag-harness/setup/rag-lib/ragcore/contracts.py:16` 的 `SCHEMA_VERSION = 1` 與 `@rag-harness/setup/rag-lib/ragcore/mcp_server.py:38-122` `additionalProperties: false` 不改動。
+- 僅吸收 `ALLOW` / `ASK` / `BLOCK` 與預算帳本模式；分離 `score` 與 `answer_confidence`。
+
+## 前後置 L0 護欄銜接
+
+- `@workflow/lib/wf-dispatch.sh:262-292`、`@workflow/install.sh:612-625`
+- `@workflow-l0-integ/git-branch-workflow/skill/scripts/verify-trailers.sh:28-39`（`WF-14`）
+- `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`（`WF-02`、`WF-04`、`WF-05`、`WF-06`、`WF-10`）
+- `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`（`WF-11`、`WF-13`）
+- `@workflow-l0-p3/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710`（`WF-07`）
+- `@workflow-l0-integ/bdd-acceptance/tools/ac_trace.py:1180-1240`
+- L1 節點：`WF-01`、`WF-03`、`WF-08`、`WF-12`、`WF-15`；L2 節點：`WF-09`、`AH-10`。
+
+## AH-05 5,427 行 RAG JSON 展平裁剪管線
+
+- 引述 `@spike06/docs/05-routing.md:58-85` 的 `5,427` 行實證。
+- 在 `AH-01` 之後執行展平，再由 `AH-05` `score` 排序、`answer_confidence < 0.75` 退回 L2。
+
+## Phase 2 Shadow Mode 與 5 分鐘回滾機制
+
+- `shadow_only: true`，`ece_max = 0.05`、`abstain_rate_max = 0.35`，區間 `0.75`–`0.85`。
+- 異常時於 5 分鐘內透過 feature flag 一鍵回滾至 `L2_llm`。
+
+## Workflow QA 與中性規範合規
+
+- 遵守 `@workflow/workflow-qa/doc-size-gate.sh:1-307` 與 `@workflow/workflow-qa/check-agent-neutrality.sh:144-149`。
+
+## 待驗證假設
+
+- Phase 1 繁中 ECE 尚待實測驗證。
+
+## 相容性風險
+
+- 上游 L0 分支合併前需保持路徑對齊。
