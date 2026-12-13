@@ -127,12 +127,20 @@ def test_roots_have_no_users_prefix_and_resolve(
     assert users_prefix not in raw_text
 
     roots = load_roots(roots_file)
+    assert len(roots) == 7
     assert set(roots.keys()) == EXPECTED_ROOT_ALIASES
     for alias, rel_path in roots.items():
         assert not os.path.isabs(rel_path)
         assert not rel_path.startswith("/")
         resolved = resolve_root(alias, repo_root=repo_root)
         assert resolved.is_dir(), f"Expected directory for {alias}: {resolved}"
+
+    # Merged into workflow/main (c32019f); legacy aliases resolve to ../workflow.
+    workflow_dir = resolve_root("workflow", repo_root=repo_root)
+    assert roots["workflow-l0-integ"] == "../workflow"
+    assert roots["workflow-l0-p3"] == "../workflow"
+    assert resolve_root("workflow-l0-integ", repo_root=repo_root) == workflow_dir
+    assert resolve_root("workflow-l0-p3", repo_root=repo_root) == workflow_dir
 
     assert find_repo_root(repo_root) == repo_root.resolve()
 
