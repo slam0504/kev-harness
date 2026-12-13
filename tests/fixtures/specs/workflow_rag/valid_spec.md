@@ -6,6 +6,133 @@
 - 嚴守 `@rag-harness/setup/rag-lib/ragcore/contracts.py:16` 的 `SCHEMA_VERSION = 1` 與 `@rag-harness/setup/rag-lib/ragcore/mcp_server.py:38-122` `additionalProperties: false` 不改動。
 - 僅吸收 `ALLOW` / `ASK` / `BLOCK` 與預算帳本模式；`l1_decision` 明確定義 `choice`（`selected_choice`、`options`）、`noul`（`probability`、`decision`）、`score`（`score`、`scale`）與共同欄位 `answer_confidence`、`entropy_confidence`、`abstained`。
 
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "node_id", "role", "ok", "policy_state", "shadow_only", "l1_decision", "budget_ledger", "payload"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "node_id": { "type": "string" },
+    "role": { "type": "string", "enum": ["explorer", "planner", "builder", "auditor", "sentinel"] },
+    "ok": { "type": "boolean" },
+    "policy_state": { "type": "string", "enum": ["ALLOW", "ASK", "BLOCK"] },
+    "shadow_only": { "type": "boolean" },
+    "l1_decision": { "type": "object" },
+    "budget_ledger": { "type": "object" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "query": { "type": "object" },
+        "result": { "type": "string", "enum": ["HITS", "NO_HITS"] },
+        "index": { "type": "object" },
+        "hits": { "type": "array", "items": { "type": "object" } },
+        "constraints": { "type": "array", "items": { "type": "object" } },
+        "excluded": { "type": "array", "items": { "type": "object" } },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "checked": { "type": "array", "items": { "type": "object" } },
+        "failures": { "type": "array", "items": { "type": "object" } },
+        "citations": { "type": "array", "items": { "type": "string" } },
+        "profile": { "type": "string" },
+        "violations": { "type": "array", "items": { "type": "object" } },
+        "violation_codes": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "role": { "const": "explorer" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["query", "result", "index", "hits", "warnings"],
+            "properties": {
+              "query": { "type": "object" },
+              "result": { "type": "string", "enum": ["HITS", "NO_HITS"] },
+              "index": { "type": "object" },
+              "hits": { "type": "array", "items": { "type": "object" } },
+              "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "role": { "const": "planner" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["query", "index", "constraints", "excluded", "warnings"],
+            "properties": {
+              "query": { "type": "object" },
+              "index": { "type": "object" },
+              "constraints": { "type": "array", "items": { "type": "object" } },
+              "excluded": { "type": "array", "items": { "type": "object" } },
+              "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "role": { "const": "builder" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["checked", "failures"],
+            "properties": {
+              "checked": { "type": "array", "items": { "type": "object" } },
+              "failures": { "type": "array", "items": { "type": "object" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "role": { "const": "auditor" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["citations", "checked", "failures"],
+            "properties": {
+              "citations": { "type": "array", "items": { "type": "string" } },
+              "checked": { "type": "array", "items": { "type": "object" } },
+              "failures": { "type": "array", "items": { "type": "object" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "role": { "const": "sentinel" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["profile", "violations", "violation_codes"],
+            "properties": {
+              "profile": { "type": "string" },
+              "violations": { "type": "array", "items": { "type": "object" } },
+              "violation_codes": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
 ## 前後置 L0 護欄銜接
 
 - `@workflow/lib/wf-dispatch.sh:262-292`、`@workflow/install.sh:612-625`

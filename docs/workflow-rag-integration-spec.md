@@ -200,20 +200,111 @@
         "constraints": { "type": "array", "items": { "type": "object" } },
         "excluded": { "type": "array", "items": { "type": "object" } },
         "warnings": { "type": "array", "items": { "type": "string" } },
-        "verified": { "type": "array", "items": { "type": "object" } },
-        "failed": { "type": "array", "items": { "type": "object" } },
-        "errors": { "type": "array", "items": { "type": "string" } },
-        "staged_path": { "type": ["string", "null"] },
-        "draft_status": { "type": ["string", "null"] }
+        "checked": { "type": "array", "items": { "type": "object" } },
+        "failures": { "type": "array", "items": { "type": "object" } },
+        "citations": { "type": "array", "items": { "type": "string" } },
+        "profile": { "type": "string" },
+        "violations": { "type": "array", "items": { "type": "object" } },
+        "violation_codes": { "type": "array", "items": { "type": "string" } }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "role": { "const": "explorer" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["query", "result", "index", "hits", "warnings"],
+            "properties": {
+              "query": { "type": "object" },
+              "result": { "type": "string", "enum": ["HITS", "NO_HITS"] },
+              "index": { "type": "object" },
+              "hits": { "type": "array", "items": { "type": "object" } },
+              "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "role": { "const": "planner" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["query", "index", "constraints", "excluded", "warnings"],
+            "properties": {
+              "query": { "type": "object" },
+              "index": { "type": "object" },
+              "constraints": { "type": "array", "items": { "type": "object" } },
+              "excluded": { "type": "array", "items": { "type": "object" } },
+              "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "role": { "const": "builder" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["checked", "failures"],
+            "properties": {
+              "checked": { "type": "array", "items": { "type": "object" } },
+              "failures": { "type": "array", "items": { "type": "object" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "role": { "const": "auditor" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["citations", "checked", "failures"],
+            "properties": {
+              "citations": { "type": "array", "items": { "type": "string" } },
+              "checked": { "type": "array", "items": { "type": "object" } },
+              "failures": { "type": "array", "items": { "type": "object" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "role": { "const": "sentinel" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["profile", "violations", "violation_codes"],
+            "properties": {
+              "profile": { "type": "string" },
+              "violations": { "type": "array", "items": { "type": "object" } },
+              "violation_codes": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    }
+  ]
 }
 ```
 
 - **三原語結果與型別化 `payload` 邊界（禁止任意欄位塞入 `payload`）**：
   - `choice` 必填 `selected_choice`（必屬輸入 `options` 之一；當 `abstained: true` 或 `BLOCK` 時為 `null`）與 `options`；`noul` 必填 `probability`（`[0.0, 1.0]` 校準機率）與 `decision`（`true`/`false`，棄權或阻斷時為 `null`）；`score` 必填 `score` 與 `scale`。
-  - 共同欄位 `answer_confidence`、`entropy_confidence`、`abstained` 與 `fallback_target` 統一置於 `l1_decision`（`additionalProperties: false`）；`payload` 僅透傳 `@rag-harness/setup/rag-lib/teamwork/INTEGRATION.md:8-18` 既有 `tw_adapter.py` 角色輸出欄位（同樣 `additionalProperties: false`），禁止實作者將未定義的 L1 決策屬性塞進 `payload`。
+  - 共同欄位 `answer_confidence`、`entropy_confidence`、`abstained` 與 `fallback_target` 統一置於 `l1_decision`（`additionalProperties: false`）；`payload` 依 `@rag-harness/setup/rag-lib/teamwork/tw_adapter.py:333-712` 五角色契約（及 `@rag-harness/setup/rag-lib/teamwork/INTEGRATION.md:8-18`）100% 透傳既有角色輸出欄位（`explorer`：`query`/`result`/`index`/`hits`/`warnings`；`planner`：`query`/`index`/`constraints`/`excluded`/`warnings`；`builder`：`checked`/`failures`；`auditor`：`citations`/`checked`/`failures`；`sentinel`：`profile`/`violations`/`violation_codes`），並以頂層 `allOf` + `additionalProperties: false` 逐角色鎖定型別與必填鍵，禁止將未定義的 L1 決策屬性塞進 `payload` 或混用他角色欄位。
 - **`Score` 原語語意分離（強制）**：依 `@spike06/docs/05-routing.md:62`，`score` 僅代表 `scale` 上之片段相關度或量表期望分數（供排序與預算裁剪），`answer_confidence`（或 `entropy_confidence`）才代表模型對自身判斷的不確定度並作為 `abstain_threshold` 棄權依據；兩者嚴禁合併或混用。
 - **Kev 多題隔離規則**：呼叫 `kev` 進行多題評分（如 `AH-05` 批次片段裁剪）時，必須走 `is_hybrid()` / `forward_rows_batch()` 或「一題一列」獨立請求，禁止將多筆 chunk 問題共享未重置的混合快取狀態。
 
@@ -403,7 +494,7 @@ flowchart LR
 
 ## 待驗證假設
 
-1. **繁體中文與領域校準假設**：`@spike06/data/quant_model.json` 中關於 `kev`（`0.8B` / `4B`）與 `laya-multilingual` 在繁體中文＋GAS／Teamwork 領域的 ECE 與 Token 節省率目前仍標註為 `UNVERIFIED`，尚待 Phase 1 黃金集離線實測驗證是否滿足 `ECE <= 0.05` 與 `abstain_rate <= 0.35`。
+1. **繁體中文與領域校準假設（已完成零微調 Phase 1 實測；條件式 LoRA 與後續驗證待測）**：`@spike06/data/quant_model.json` 原標註為 `UNVERIFIED` 之項目已完成零微調 Phase 1 黃金集（`497` 筆，11 個 L1 節點）與 `val`（`135` 筆）離線實測，詳見 `reports/phase1-ece-benchmark.md` 與 `reports/phase1-ece-benchmark.json`：溫度縮放校準後 ECE 分別為 `kev-4b` `0.0537`、`laya-multilingual` `0.0613`、`kev-0.8b` `0.0813`，三者皆未達 `ECE <= 0.05` 且棄權率偏高（`τ=0.80` 時 `kev-4b` 為 `0.8712`、`kev-0.8b` 與 `laya-multilingual` 皆為 `1.0000`），系統已依門檻誠實原則回報頂層裁決 **`TRIGGER_LORA`**、`enables_l1_traffic = false`，並因缺乏 497 筆黃金集實測 L2 基準而將 `l2_baseline_fn_rate` 誠實記為 `null`。**尚待驗證項目**：條件式 LoRA 微調後之 ECE／棄權率改善幅度、實測 L2 偽陰性基準、`AH-05` 壓縮品質與 Phase 2 Shadow Mode 線上觀察。
 2. **`AH-05` 70% 壓縮無失真假設**：原始 5,427 行 RAG JSON 已於 `tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json` 實測落盤並核實行數與查詢來源，但將該 5,427 行 JSON 經 L0 展平後再由 `AH-05` `Score` 裁剪 70%，是否會截斷跨版修訂的間接取代線索，尚待 Phase 1/2 對照實測確認。
 3. **43 條 `draft` ruling 核准進度**：目前 `ai-harness` 全庫 `approved = 0`、`draft = 43`（`m08`: 29、`m09`: 14），在完成人工審核升級前，`Planner` 有效 `constraints` 覆蓋率可能偏低且大量命中 `excluded (not_approved)`。
 4. **冷啟動延遲與記憶體預算**：在 Apple M1 Max 64GB 環境同時載入 `kev` MLX 模型與執行 `tw_adapter.py` + SQLite FTS5 查詢時，並行子代理的統一記憶體峰值需實測驗證是否低於預算上限。
