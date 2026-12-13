@@ -1365,6 +1365,149 @@ def test_b10_ah06_raw_draft_ruling_metadata_is_not_draft_conflict(repo_root: Pat
     assert prop_leak["ok"] is True, f"Cross-split finding_proposal leakage detected: {prop_leak}"
 
 
+def test_b11_ah06_entry_point_expansion_is_class_b_and_leakage_checks_finding_proposal(repo_root: Path) -> None:
+    """Regression test for B11: entry-point expansion MUST classify as B, and leakage.py natively checks finding_proposal."""
+    # 1. Exact build-changelog-127-triage.md:307 summary (and inline paraphrase) MUST classify as B
+    #    ("後端邏輯不變" MUST NEVER cancel frontend entry-point / capability expansion)
+    triage_l307_inline = (
+        "| #37 | 2026-04-23 | 1(七步) | 無較新影響 | (無對應現有情境) | 完整比對 | "
+        "編輯(F03)簽核日期功能之入口擴充(原僅無合約單可用)，後端邏輯不變。 |"
+    )
+    assert ah_06.classify_state({"section_heading": "表格二：相關條目的情境影響判定（101 筆）", "source_excerpt": triage_l307_inline}) == (
+        "B",
+        "positive",
+        "AH06_R2_FINDING_B_UX_CHANGE",
+    )
+    assert ah_06.classify_state(
+        {
+            "finding_proposal": "Build 異動審查發現：簽核日期功能之入口擴充（原僅無合約單可用），後端邏輯不變。",
+            "section_heading": "Build #37",
+            "source_excerpt": triage_l307_inline,
+        }
+    ) == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE")
+
+    # Verify live read-only build-changelog-127-triage.md line 307 AND line 197 (same Build #37) BOTH classify as B
+    ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+    triage_lines = (
+        ai_harness_root / "knowledge" / "modules" / "m09" / "specs" / "evidence" / "build-changelog-127-triage.md"
+    ).read_text(encoding="utf-8").splitlines()
+    live_l197 = triage_lines[196]
+    live_l307 = triage_lines[306]
+    assert "#37" in live_l197 and "#37" in live_l307 and "入口擴充" in live_l307
+    assert ah_06.classify_state({"section_heading": "表格一：127 筆逐筆分類", "source_excerpt": live_l197}) == (
+        "B",
+        "positive",
+        "AH06_R2_FINDING_B_UX_CHANGE",
+    )
+    assert ah_06.classify_state({"section_heading": "表格二：相關條目的情境影響判定（101 筆）", "source_excerpt": live_l307}) == (
+        "B",
+        "positive",
+        "AH06_R2_FINDING_B_UX_CHANGE",
+    )
+
+    # Additional entry-point / editing-scope expansion phrasings MUST classify as B
+    for expansion_text in (
+        "前端新增入口供有合約單編輯簽核日期，後端邏輯不變。",
+        "開放編輯無合約單列表三欄內容，後端僅補寫入分支。",
+        "開放操作能力讓採購主管直接調整期程日期。",
+        "合約單原無編輯入口，本次窄幅開啟且僅限待複核狀態。",
+        "主清單 inline編輯範圍擴充，讓同仁可直接修改用途說明。",
+    ):
+        assert ah_06.classify_state({"section_heading": "入口擴充", "source_excerpt": expansion_text}) == (
+            "B",
+            "positive",
+            "AH06_R2_FINDING_B_UX_CHANGE",
+        ), f"Entry-point expansion misclassified: {expansion_text!r}"
+
+    # Pure technical fixes / negated entry-point wording MUST stay A
+    for tech_only in (
+        "RAGIC pagination 參數修正（start→offset），未擴充操作入口亦未改變畫面。",
+        "修正 verified:false 後 nested callback 遺失造成永久 syncing 的同步狀態 bug。",
+    ):
+        assert ah_06.classify_state({"section_heading": "技術修補", "source_excerpt": tech_only}) == (
+            "A",
+            "negative",
+            "AH06_R3_FINDING_A_TECH_DEFECT",
+        )
+
+    # 2. Exhaustive audit over committed data/golden/AH-06.jsonl:
+    #    - Zero A-class samples contain entry-point/capability expansion semantics
+    #    - Zero duplicate Build IDs across golden (no contradictory Table 1 vs Table 2 duplicates)
+    ah06_golden = _read_jsonl(repo_root / "data" / "golden" / "AH-06.jsonl")
+    entry_expansion_guard_re = re.compile(
+        r"入口擴充|新增入口|入口新增|開放編輯|開放操作|窄幅開啟|原僅[^。\n；;，,]{1,16}可用|原無[^。\n；;，,]{0,8}入口|inline編輯範圍擴充"
+    )
+    seen_build_ids: dict[str, str] = {}
+    for sample in ah06_golden:
+        prop = sample["state"]["finding_proposal"]
+        if sample["label"] == "A":
+            assert not entry_expansion_guard_re.search(prop), (
+                f"{sample['sample_id']} labeled A despite entry-point expansion wording: {prop!r}"
+            )
+        m = re.search(r"\|\s*(#[0-9A-Za-z_]+)\s*\|", prop)
+        if m:
+            bid = m.group(1)
+            assert bid not in seen_build_ids, (
+                f"Duplicate Build {bid} in AH-06 golden: {seen_build_ids[bid]} and {sample['sample_id']}"
+            )
+            seen_build_ids[bid] = sample["sample_id"]
+
+    # 3. leakage.py natively includes 'finding_proposal' in _EXPLICIT_SCENARIO_KEYS and catches
+    #    cross-split identical finding_proposal even with different source_sha256, different
+    #    scenario_group_id, and long distinct source_excerpts that dilute full-state/decision_core similarity
+    from kevh.dataset.leakage import _EXPLICIT_SCENARIO_KEYS, extract_decision_core_views
+
+    assert "finding_proposal" in _EXPLICIT_SCENARIO_KEYS
+    shared_proposal = "PR 擬將核銷送出按鈕改為先跳出確認視窗並要求同仁檢核金額，未違反既有裁示。"
+    long_bg_a = (
+        "甲檔案背景摘錄：本章節詳細說明 M08 合約模組於 2026 年初導入本機快取投影與分段同步機制後的"
+        "設計演進歷程，涵蓋批次重建排程、配額監控門檻、報表匯出欄位對齊、稅額拆算驗算與多裝置登入"
+        "身分快取失效重試策略等完整架構背景說明，長度遠大於單一審查發現摘要。"
+    )
+    long_bg_b = (
+        "乙檔案背景摘錄：此規劃文件完整記載 M09 請款模組七步讀秒測試、管理員面板唯讀探針、歷史單據"
+        "安全接合台、附件權限細項矩陣、跨公司隔離通知與外部系統限流保護的歷史脈絡與檢核步驟清單，"
+        "內容與甲檔案完全無關且足以稀釋整段 state 字串相似度。"
+    )
+    proposal_leak_pair = [
+        {
+            "sample_id": "NEG-PROP-TRAIN",
+            "node_id": "AH-06",
+            "split": "train",
+            "source_sha256": "1" * 64,
+            "scenario_group_id": "AH-06:grp:aaaaaaaaaaaa",
+            "decision_core": f"{shared_proposal}\n{long_bg_a}",
+            "state": {
+                "finding_proposal": shared_proposal,
+                "section_heading": "甲背景",
+                "source_excerpt": long_bg_a,
+            },
+        },
+        {
+            "sample_id": "NEG-PROP-GOLDEN",
+            "node_id": "AH-06",
+            "split": "golden",
+            "source_sha256": "2" * 64,
+            "scenario_group_id": "AH-06:grp:bbbbbbbbbbbb",
+            "decision_core": f"{shared_proposal}\n{long_bg_b}",
+            "state": {
+                "finding_proposal": shared_proposal,
+                "section_heading": "乙背景",
+                "source_excerpt": long_bg_b,
+            },
+        },
+    ]
+    views = dict(extract_decision_core_views(proposal_leak_pair[0]))
+    assert "state_scenario_fields" in views and shared_proposal in views["state_scenario_fields"]
+    assert check_source_hash_leakage(proposal_leak_pair)["ok"] is True
+    assert check_scenario_group_leakage(proposal_leak_pair)["ok"] is True
+    assert check_near_duplicate_leakage(proposal_leak_pair)["ok"] is True
+    core_leak = check_decision_core_leakage(proposal_leak_pair)
+    assert core_leak["ok"] is False
+    assert core_leak["exact_match_count"] >= 1
+    assert check_all_leakage(proposal_leak_pair)["ok"] is False
+
+
 def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root: Path) -> None:
     """scenario_group_id must depend strictly on content (never split) so leakage.py independently catches reuse."""
     all_samples = _load_all_committed_samples(repo_root)

@@ -49,6 +49,7 @@ _BACKGROUND_OR_BOILERPLATE_KEYS: frozenset[str] = frozenset(
 _EXPLICIT_SCENARIO_KEYS: tuple[str, ...] = (
     "candidate_finding_summary",
     "change_proposal",
+    "finding_proposal",
     "issue_summary",
     "workflow_scenario",
     "diff_summary",

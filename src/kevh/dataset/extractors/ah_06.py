@@ -51,7 +51,9 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
   **絕不觸發** `draft_conflict`；因 `approved = 0` 嚴禁輸出 `C`，一律標為 `label = "draft_conflict"`
   （同時存在命中操作變動複合規則之子句時標 `boundary`，否則標 `positive`）。
 - `AH06_R2_FINDING_B_UX_CHANGE`: 未命中 draft 裁示衝突合取，且存在至少一個未命中「不改變操作／純 CSS 視覺修補／不被擋」
-  子句否定守門的子句，滿足明確的「同仁操作／互動／顯示方式變動」複合規則
+  子句否定守門的子句，滿足明確的「同仁操作／互動／顯示方式變動」或「操作入口／可用範圍擴充」複合規則
+  （如 `入口擴充`、`新增入口`、`開放編輯`、`開放操作`、`原僅…可用`、`窄幅開啟`、`入口／操作能力 + 擴充／開放／新增`；
+  「後端邏輯不變」不可抵銷前端新增操作入口）
   → `label = "B"` (`positive`)。
 - `AH06_R3_FINDING_A_TECH_DEFECT`: 兩者皆未命中（純技術實作、CSS 視覺修補、欄位驗證、斷言、資料結構或合規不衝突修補）
   → `label = "A"` (`negative`)。
@@ -280,6 +282,10 @@ UX_INTERACTION_SIGNALS: tuple[str, ...] = (
     "使用者操作",
     "操作流程",
     "操作步驟",
+    "操作能力",
+    "入口",
+    "編輯範圍",
+    "顯示邏輯",
     "按鈕",
     "對話框",
     "彈窗",
@@ -343,9 +349,11 @@ UX_CHANGE_VERBS: tuple[str, ...] = (
     "禁止使用",
     "鎖定",
     "開放",
+    "擴充",
+    "開啟",
 )
 
-# Self-contained unambiguous compound phrases denoting colleague/user operation changes
+# Self-contained unambiguous compound phrases denoting colleague/user operation or entry-point changes
 UX_COMPOUND_PHRASES: tuple[str, ...] = (
     "改變同仁操作",
     "改變操作方式",
@@ -359,15 +367,47 @@ UX_COMPOUND_PHRASES: tuple[str, ...] = (
     "跳出確認視窗",
     "跳出自訂確認視窗",
     "加確認視窗",
-    "加守門",
     "歡迎畫面等待",
     "未授權入口移除",
+    "入口擴充",
+    "入口新增",
+    "新增入口",
+    "開放編輯",
+    "開放操作",
+    "窄幅開啟",
+    "改inline可編輯",
+    "inline編輯範圍擴充",
+    "範圍的暫時性擴充",
+    "列鎖定",
+    "移除獨立panel",
+    "移除獨立內部處理panel",
+    "顯示邏輯調整",
+    "改顯示",
+    "逃逸機制",
+    "打勾功能",
+    "可留空",
+    "留空自動挑",
+    "UI重做",
+    "視覺重做",
+    "改唯讀",
+    "改一行式",
     "人工重載步驟",
     "手動重整按鈕",
     "要求使用者人工",
     "不得新增半月結選項",
     "刻意不警示",
     "使用者操作被擋",
+)
+
+# Pattern-based entry-point / capability expansion phrases (previously unavailable -> now available).
+# Note: "後端邏輯不變" NEVER cancels a frontend entry-point or operation capability expansion.
+_UX_ENTRY_EXPANSION_RE = re.compile(
+    r"原僅[^。\n；;，,]{1,16}可用|"
+    r"原無[^。\n；;，,]{0,8}入口|"
+    r"恢復[^。\n；;，,]{0,10}入口|"
+    r"也能編輯[^。\n；;，,]{1,12}|"
+    r"不再全域擋住編輯",
+    re.IGNORECASE,
 )
 
 # Explicit negation guards (evaluated per clause): a clause stating colleague operations are NOT changed/blocked
@@ -388,14 +428,14 @@ _CSS_STYLE_NOISE_RE = re.compile(
 )
 
 # Single-row triage table verdict explicitly classifying the whole row as pure CSS/layout visual tweak
-# with zero behavior impact (e.g., build-changelog-127-triage.md #34/#57/#96).
+# with zero behavior impact (e.g., build-changelog-127-triage.md #34/#57).
 _TABLE_ROW_PURE_CSS_VERDICT_RE = re.compile(
-    r"\|\s*提及但行為無關\s*\|\s*純\s*(?:CSS(?:/UI)?\s*(?:樣式|欄寬|排版|layout|視覺)|UI\s*文字與輸入框樣式調整)",
+    r"\|\s*提及但行為無關\s*\|\s*純\s*CSS(?:/UI)?\s*(?:樣式|欄寬|排版|layout|視覺)",
     re.IGNORECASE,
 )
 
 # Negated action verbs (e.g., "未改變", "不修改") must not count as positive UX-change verbs.
-_UX_NEGATED_VERB_RE = re.compile(r"(?:未|不|沒|沒有)(?:改變|變更|修改|調整|移除|新增|鎖定|開放)")
+_UX_NEGATED_VERB_RE = re.compile(r"(?:未|不|沒|沒有)(?:改變|變更|修改|調整|移除|新增|鎖定|開放|擴充|開啟)")
 
 # Non-action metadata phrases that should not count as behavior-change verbs (e.g., "Build 變更紀錄").
 _META_CHANGELOG_NOISE_RE = re.compile(r"Build\s*變更紀錄|變更紀錄|變更歷史")
@@ -882,10 +922,12 @@ def _ux_change_signal_hits(body: str) -> list[str]:
         cleaned = _CSS_STYLE_NOISE_RE.sub("", cleaned)
         cleaned = _UX_NEGATED_VERB_RE.sub("", cleaned)
         compound_hits = keyword_hits(cleaned, UX_COMPOUND_PHRASES)
+        expansion_hits = [m.group(0) for m in _UX_ENTRY_EXPANSION_RE.finditer(cleaned)]
         interaction_hits = keyword_hits(cleaned, UX_INTERACTION_SIGNALS)
         verb_hits = keyword_hits(cleaned, UX_CHANGE_VERBS)
 
         matched.update(compound_hits)
+        matched.update(expansion_hits)
         if interaction_hits and verb_hits:
             matched.update(interaction_hits)
             matched.update(verb_hits)
@@ -1015,6 +1057,10 @@ def _build_golden_candidates(units: Sequence[TextUnit]) -> list[CandidateSample]
             if cand is not None:
                 results.append(cand)
         elif unit.source_ref.endswith("build-changelog-127-triage.md"):
+            # Extract from Table 1 (full Build changelog with 原文摘要) only; skip Table 2 summary
+            # rows that omit 原文摘要 and repeat Build IDs already present in Table 1.
+            if "表格一" not in unit.title:
+                continue
             body = strip_metadata_headers(unit.text)
             if not _BUILD_TRIAGE_ROW_RE.match(body):
                 continue
