@@ -66,6 +66,35 @@ def _build_synthetic_report(
 
     models = []
     for mname in REQUIRED_MODELS:
+        curve = []
+        for tau, target_rate in (
+            (0.75, max(0.0, round(abstain_rate - 0.04, 6))),
+            (0.775, max(0.0, round(abstain_rate - 0.02, 6))),
+            (0.80, abstain_rate),
+            (0.825, min(1.0, round(abstain_rate + 0.02, 6))),
+            (0.85, min(1.0, round(abstain_rate + 0.04, 6))),
+        ):
+            abstained_cnt = max(0, min(497, int(round(497 * target_rate))))
+            covered_cnt = 497 - abstained_cnt
+            exact_rate = round(abstained_cnt / 497, 6)
+            exact_cov = round(covered_cnt / 497, 6)
+            curve.append(
+                {
+                    "threshold": tau,
+                    "confidence_field": "answer_confidence",
+                    "total_count": 497,
+                    "covered_count": covered_cnt,
+                    "abstained_count": abstained_cnt,
+                    "abstain_rate": exact_rate,
+                    "coverage": exact_cov,
+                    "covered_accuracy": 0.90 if covered_cnt > 0 else None,
+                    "high_risk_positive_count": 200,
+                    "fn_count": int(round(200 * fn_rate)),
+                    "false_negative_rate": fn_rate,
+                }
+            )
+        op_abstain_rate = curve[2]["abstain_rate"]
+
         per_node = {}
         for node, cnt in zip(l1_nodes, counts):
             nid = str(node["id"])
@@ -77,7 +106,7 @@ def _build_synthetic_report(
                 "accuracy": 0.85,
                 "ece_raw": 0.08,
                 "ece_calibrated": ece_cal,
-                "abstain_rate_at_node_threshold": abstain_rate,
+                "abstain_rate_at_node_threshold": op_abstain_rate,
                 "covered_accuracy_at_node_threshold": 0.90,
                 "false_negative_rate_at_node_threshold": fn_rate,
                 "latency_p50_ms": 20.0,
@@ -93,29 +122,6 @@ def _build_synthetic_report(
                     "separation_verified": True,
                 }
             per_node[nid] = nd
-
-        curve = [
-            {
-                "threshold": tau,
-                "confidence_field": "answer_confidence",
-                "total_count": 497,
-                "covered_count": int(round(497 * (1.0 - rate))),
-                "abstained_count": int(round(497 * rate)),
-                "abstain_rate": rate,
-                "coverage": round(1.0 - rate, 6),
-                "covered_accuracy": 0.90,
-                "high_risk_positive_count": 200,
-                "fn_count": int(round(200 * fn_rate)),
-                "false_negative_rate": fn_rate,
-            }
-            for tau, rate in (
-                (0.75, max(0.0, round(abstain_rate - 0.04, 6))),
-                (0.775, max(0.0, round(abstain_rate - 0.02, 6))),
-                (0.80, abstain_rate),
-                (0.825, min(1.0, round(abstain_rate + 0.02, 6))),
-                (0.85, min(1.0, round(abstain_rate + 0.04, 6))),
-            )
-        ]
 
         models.append(
             {
@@ -135,7 +141,7 @@ def _build_synthetic_report(
                 "peak_unified_memory_mb": 512.0,
                 "operating_threshold": 0.80,
                 "abstain_curve": curve,
-                "abstain_rate": abstain_rate,
+                "abstain_rate": op_abstain_rate,
                 "false_negative_rate": fn_rate,
                 "l2_baseline_fn_rate": l2_baseline_fn_rate,
                 "verdict": model_verdict,
@@ -679,3 +685,90 @@ def test_s2_laya_worker_readline_timeouts_and_terminates(tmp_path: Path) -> None
             request_timeout_s=0.25,
             worker_script=hang_req,
         )
+
+
+def test_b3_blocks_abstain_count_exceeding_hard_gate_with_declared_035_go(tmp_path: Path) -> None:
+    # B3 regression: abstained_count=174 / 497 = 0.350101 > 0.35, while declared abstain_rate=0.35 and verdict=GO.
+    # Verifier MUST reject both count-vs-rate drift and the hard-threshold GO verdict.
+    report = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.35,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    for m in report["models"]:
+        op_pt = m["abstain_curve"][2]
+        assert op_pt["threshold"] == 0.80
+        assert op_pt["abstained_count"] == 174
+        assert op_pt["covered_count"] == 323
+        # Tamper declared abstain_rate/coverage down to 0.35/0.65 to try to sneak past the 0.35 gate
+        op_pt["abstain_rate"] = 0.35
+        op_pt["coverage"] = 0.65
+        m["abstain_rate"] = 0.35
+
+    errs = _verify_in_memory(report)
+    assert errs, "Expected verify_report_dict to reject GO when 174/497 > 0.35 despite declared abstain_rate=0.35"
+    assert any("abstained_count/497" in e and "disagrees" in e for e in errs)
+    assert any("ABSTAIN_RATE_EXCEEDED" in e and "verdict mismatch" in e for e in errs)
+    assert any("Top-level verdict mismatch" in e and "ABSTAIN_RATE_EXCEEDED" in e for e in errs)
+    proc = _run_verify(tmp_path, report)
+    assert proc.returncode == 1
+
+    # Sub-1e-6 rounding boundary: even if round(abstained_count / N, 6) == 0.350000 passes
+    # the 1e-6 precision check, exact abstained_count / N = 700001 / 2000001 > 0.35 MUST reject GO.
+    big_n = 2_000_001
+    big_abs = 700_001  # 700001 / 2000001 = 0.350000325... -> rounds to 0.350000 at 6 decimals
+    big_cov = big_n - big_abs
+    big_report = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    big_report["dataset"]["golden_count"] = big_n
+    for m in big_report["models"]:
+        m["sample_count"] = big_n
+        node_ids = list(m["per_node"].keys())
+        base_cnt = big_n // len(node_ids)
+        for idx_n, nid in enumerate(node_ids):
+            m["per_node"][nid]["count"] = base_cnt + (big_n - base_cnt * len(node_ids) if idx_n == 0 else 0)
+        for pt_idx, delta in enumerate((-20000, -10000, 0, 10000, 20000)):
+            pt = m["abstain_curve"][pt_idx]
+            a_cnt = big_abs + delta
+            c_cnt = big_n - a_cnt
+            pt["total_count"] = big_n
+            pt["abstained_count"] = a_cnt
+            pt["covered_count"] = c_cnt
+            pt["abstain_rate"] = round(a_cnt / big_n, 6)
+            pt["coverage"] = round(c_cnt / big_n, 6)
+        assert m["abstain_curve"][2]["abstain_rate"] == 0.35
+        m["abstain_rate"] = 0.35
+
+    errs_big = verify_report_dict(
+        big_report,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=big_n,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+    )
+    assert errs_big, "Expected exact count-ratio > 0.35 to reject GO even when 6-decimal rounded rate is 0.35"
+    assert any("ABSTAIN_RATE_EXCEEDED" in e and "verdict mismatch" in e for e in errs_big)
+    assert any("Top-level verdict mismatch" in e and "ABSTAIN_RATE_EXCEEDED" in e for e in errs_big)
+    assert not any("disagrees" in e for e in errs_big)
+
+    # Valid boundary GO just below 0.35: 173 / 497 = 0.348089 <= 0.35 passes cleanly.
+    valid_go = _build_synthetic_report(
+        ece_cal=0.04,
+        abstain_rate=173 / 497,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.05,
+        model_verdict="GO",
+        top_verdict="GO",
+    )
+    assert valid_go["models"][0]["abstain_curve"][2]["abstained_count"] == 173
+    assert _verify_in_memory(valid_go) == []
+    proc_valid = _run_verify(tmp_path, valid_go)
+    assert proc_valid.returncode == 0, proc_valid.stderr

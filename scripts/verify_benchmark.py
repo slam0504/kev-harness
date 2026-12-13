@@ -51,6 +51,7 @@ _VALID_OFFLINE_PROOF_MODES = frozenset(
         "env_offline_plus_lsof_audit",
     }
 )
+_RATE_PRECISION_TOL = 1e-6
 
 
 def _is_non_negative_int(val: Any) -> bool:
@@ -279,6 +280,7 @@ def verify_report_dict(
     )
 
     valid_for_overall = True
+    effective_models: list[dict[str, Any]] = []
     for idx, model_entry in enumerate(models):
         if not isinstance(model_entry, Mapping):
             errors.append(f"models[{idx}] must be a JSON object.")
@@ -349,6 +351,7 @@ def verify_report_dict(
 
         # Abstain curve check: cover [0.75, 0.85], monotonic thresholds & abstain_rate,
         # required fields per point, exact operating_threshold match & summary consistency
+        actual_op_abstain_rate: float | None = None
         curve = model_entry.get("abstain_curve")
         if not isinstance(curve, list) or len(curve) < 2:
             errors.append(f"Model {mname!r} abstain_curve must contain at least 2 points.")
@@ -397,18 +400,20 @@ def verify_report_dict(
                             f"!= {expected_golden_count}."
                         )
                     if expected_golden_count > 0 and _is_finite_number(pt.get("abstain_rate")):
-                        rate_tol = (1.0 / expected_golden_count) + 1e-4
-                        if abs((int(abstained_cnt) / expected_golden_count) - float(pt["abstain_rate"])) > rate_tol:
+                        actual_pt_abstain = int(abstained_cnt) / expected_golden_count
+                        if abs(actual_pt_abstain - float(pt["abstain_rate"])) > _RATE_PRECISION_TOL:
                             errors.append(
                                 f"Model {mname!r} abstain_curve[{pt_idx}] abstained_count/{expected_golden_count} "
-                                f"disagrees with abstain_rate={pt['abstain_rate']}."
+                                f"({actual_pt_abstain:.6f}) disagrees with abstain_rate={pt['abstain_rate']} "
+                                f"(tolerance {_RATE_PRECISION_TOL:g})."
                             )
                     if expected_golden_count > 0 and _is_finite_number(pt.get("coverage")):
-                        rate_tol = (1.0 / expected_golden_count) + 1e-4
-                        if abs((int(covered_cnt) / expected_golden_count) - float(pt["coverage"])) > rate_tol:
+                        actual_pt_coverage = int(covered_cnt) / expected_golden_count
+                        if abs(actual_pt_coverage - float(pt["coverage"])) > _RATE_PRECISION_TOL:
                             errors.append(
                                 f"Model {mname!r} abstain_curve[{pt_idx}] covered_count/{expected_golden_count} "
-                                f"disagrees with coverage={pt['coverage']}."
+                                f"({actual_pt_coverage:.6f}) disagrees with coverage={pt['coverage']} "
+                                f"(tolerance {_RATE_PRECISION_TOL:g})."
                             )
 
                 # Mandatory covered_accuracy field (null permitted ONLY when covered_count == 0 & coverage == 0)
@@ -437,7 +442,7 @@ def verify_report_dict(
                     if op_tau is not None and abs(tau_v - op_tau) <= 1e-9:
                         matched_op = pt
                 if _is_finite_number(pt.get("abstain_rate")) and _is_finite_number(pt.get("coverage")):
-                    if abs((float(pt["abstain_rate"]) + float(pt["coverage"])) - 1.0) > 1e-4:
+                    if abs((float(pt["abstain_rate"]) + float(pt["coverage"])) - 1.0) > 1e-5:
                         errors.append(
                             f"Model {mname!r} abstain_curve[{pt_idx}] abstain_rate + coverage != 1.0."
                         )
@@ -460,13 +465,22 @@ def verify_report_dict(
                     )
                 else:
                     if _is_finite_number(matched_op.get("abstain_rate")) and _is_finite_number(model_entry.get("abstain_rate")):
-                        if abs(float(matched_op["abstain_rate"]) - float(model_entry["abstain_rate"])) > 1e-6:
+                        if abs(float(matched_op["abstain_rate"]) - float(model_entry["abstain_rate"])) > _RATE_PRECISION_TOL:
                             errors.append(
                                 f"Model {mname!r} abstain_rate ({model_entry['abstain_rate']}) disagrees with "
                                 f"abstain_curve at operating_threshold={op_tau} ({matched_op['abstain_rate']})."
                             )
+                    if expected_golden_count > 0 and _is_non_negative_int(matched_op.get("abstained_count")):
+                        actual_op_abstain_rate = int(matched_op["abstained_count"]) / expected_golden_count
+                        if _is_finite_number(model_entry.get("abstain_rate")):
+                            if abs(actual_op_abstain_rate - float(model_entry["abstain_rate"])) > _RATE_PRECISION_TOL:
+                                errors.append(
+                                    f"Model {mname!r} abstain_rate ({model_entry['abstain_rate']}) disagrees with "
+                                    f"count-derived abstained_count/{expected_golden_count} "
+                                    f"({actual_op_abstain_rate:.6f}) at operating_threshold={op_tau}."
+                                )
                     if _is_finite_number(matched_op.get("false_negative_rate")) and _is_finite_number(model_entry.get("false_negative_rate")):
-                        if abs(float(matched_op["false_negative_rate"]) - float(model_entry["false_negative_rate"])) > 1e-6:
+                        if abs(float(matched_op["false_negative_rate"]) - float(model_entry["false_negative_rate"])) > _RATE_PRECISION_TOL:
                             errors.append(
                                 f"Model {mname!r} false_negative_rate ({model_entry['false_negative_rate']}) disagrees with "
                                 f"abstain_curve at operating_threshold={op_tau} ({matched_op['false_negative_rate']})."
@@ -510,14 +524,30 @@ def verify_report_dict(
                             f"Model {mname!r} node {sc_node!r} missing verified score/answer_confidence separation check."
                         )
 
-        # Independent recomputation of per-model verdict using canonical config/thresholds.json
+        # Independent recomputation of per-model verdict using canonical config/thresholds.json.
+        # Use count-derived actual_op_abstain_rate when available so rounded summary rates cannot
+        # bypass the abstain_rate_max hard gate (e.g. 174 / 497 = 0.350101 > 0.35).
+        effective_abstain_rate = (
+            actual_op_abstain_rate
+            if actual_op_abstain_rate is not None
+            else (
+                float(model_entry["abstain_rate"])
+                if _is_finite_number(model_entry.get("abstain_rate"))
+                else None
+            )
+        )
+        if valid_for_overall and effective_abstain_rate is not None:
+            eff_entry = dict(model_entry)
+            eff_entry["abstain_rate"] = effective_abstain_rate
+            effective_models.append(eff_entry)
+
         declared_verdict = model_entry.get("verdict")
         if declared_verdict not in VALID_VERDICTS:
             errors.append(f"Model {mname!r} invalid verdict {declared_verdict!r}.")
-        elif valid_for_overall:
+        elif valid_for_overall and effective_abstain_rate is not None:
             recomputed = evaluate_model_verdict(
                 ece_calibrated=float(model_entry["ece_calibrated"]),
-                abstain_rate=float(model_entry["abstain_rate"]),
+                abstain_rate=effective_abstain_rate,
                 false_negative_rate=float(model_entry["false_negative_rate"]),
                 l2_baseline_fn_rate=l2_fn,
                 thresholds=expected_thresholds,
@@ -535,12 +565,12 @@ def verify_report_dict(
     if missing_models:
         errors.append(f"Missing required model(s): {missing_models!r}")
 
-    # Independent recomputation of top-level verdict
+    # Independent recomputation of top-level verdict (using count-derived abstain_rate)
     declared_top = report.get("verdict")
     if declared_top not in VALID_VERDICTS:
         errors.append(f"Invalid top-level verdict: {declared_top!r}")
-    elif valid_for_overall:
-        recomputed_top = evaluate_overall_verdict(models, expected_thresholds)
+    elif valid_for_overall and effective_models:
+        recomputed_top = evaluate_overall_verdict(effective_models, expected_thresholds)
         if declared_top != recomputed_top["verdict"]:
             errors.append(
                 f"Top-level verdict mismatch: declared {declared_top!r}, "
