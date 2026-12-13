@@ -63,6 +63,10 @@ def test_real_workflow_rag_spec_passes_both_pythons(repo_root: Path) -> None:
         (repo_root / payload["raw_rag_json_path"]).read_bytes()
     ).hexdigest()
     assert payload["raw_rag_json_sha256"] == expected_sha
+    assert (
+        payload["raw_rag_json_index_fingerprint"]
+        == "894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c"
+    )
 
     py3 = shutil.which("python3")
     if py3:
@@ -102,6 +106,9 @@ def test_valid_fixture_passes(repo_root: Path) -> None:
         ("bad_raw_evidence_unavailable_rejected.md", "RAW_EVIDENCE_UNAVAILABLE"),
         ("bad_ah05_wrong_lines.md", "expected 5427"),
         ("bad_ah05_forged_5427_wrong_query.md", "query.text"),
+        ("bad_ah05_forged_zero_fingerprint.md", "non-zero 64-hex"),
+        ("bad_ah05_mismatched_sha256.md", "SHA-256"),
+        ("bad_ah05_mismatched_fingerprint.md", "index.fingerprint"),
     ],
 )
 def test_bad_fixtures_fail_with_exit_1(
@@ -302,13 +309,22 @@ def test_workflow_rag_ah05_evidence_edge_cases(
         / "bad_missing_raw_evidence_disclosure.md"
     ).read_text(encoding="utf-8")
 
-    # 1. Valid 5,427-line JSON with exact provenance passes
-    (fake_root / ev_rel).write_text(_make_padded_rag_json(target_lines=5427), encoding="utf-8")
+    # 1. Valid 5,427-line JSON with exact provenance, SHA-256, and fingerprint passes
+    raw_ok = _make_padded_rag_json(target_lines=5427)
+    (fake_root / ev_rel).write_text(raw_ok, encoding="utf-8")
+    ok_sha = hashlib.sha256(raw_ok.encode("utf-8")).hexdigest()
+    ok_fp = "894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c"
     doc_ok = fake_root / "spec_ok.md"
-    doc_ok.write_text(base_no_ev + f"\n- 原始 JSON：`{ev_rel}`\n", encoding="utf-8")
+    doc_ok.write_text(
+        base_no_ev
+        + f"\n- 原始 JSON：`{ev_rel}`（SHA-256 `{ok_sha}`、`index.fingerprint` `{ok_fp}`）\n",
+        encoding="utf-8",
+    )
     res_ok = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
     assert res_ok["ok"] is True, res_ok["errors"]
     assert res_ok["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
+    assert res_ok["raw_rag_json_sha256"] == ok_sha
+    assert res_ok["raw_rag_json_index_fingerprint"] == ok_fp
 
     # 2. Off-by-one 5,426-line JSON fails even with valid provenance
     (fake_root / ev_rel).write_text(_make_padded_rag_json(target_lines=5426), encoding="utf-8")
@@ -341,7 +357,24 @@ def test_workflow_rag_ah05_evidence_edge_cases(
     assert res_schema["ok"] is False
     assert any("schema_version" in err for err in res_schema["errors"])
 
-    # 6. External @alias/*.json (even 5,427 lines with valid payload) cannot spoof repo-local evidence
+    # 6. Forged all-zero index.fingerprint fails (anti-S1)
+    (fake_root / ev_rel).write_text(
+        _make_padded_rag_json(target_lines=5427, fingerprint="0" * 64), encoding="utf-8"
+    )
+    res_zero_fp = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_zero_fp["ok"] is False
+    assert any("non-zero 64-hex" in err for err in res_zero_fp["errors"])
+
+    # 7. Valid JSON whose SHA-256 or fingerprint does not match spec declaration fails (anti-S1)
+    other_fp = "a" * 64
+    raw_other_fp = _make_padded_rag_json(target_lines=5427, fingerprint=other_fp)
+    (fake_root / ev_rel).write_text(raw_other_fp, encoding="utf-8")
+    res_mismatch = workflow_rag.check(doc_path=doc_ok, repo_root=fake_root)
+    assert res_mismatch["ok"] is False
+    assert any("SHA-256" in err for err in res_mismatch["errors"])
+    assert any("index.fingerprint" in err for err in res_mismatch["errors"])
+
+    # 8. External @alias/*.json (even 5,427 lines with valid payload) cannot spoof repo-local evidence
     (ext_dir / "spoof_5427.json").write_text(
         _make_padded_rag_json(target_lines=5427), encoding="utf-8"
     )

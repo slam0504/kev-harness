@@ -9,17 +9,17 @@
 ## 前後置 L0 護欄銜接
 
 - `@workflow/lib/wf-dispatch.sh:262-292`、`@workflow/install.sh:612-625`
-- `@workflow-l0-integ/git-branch-workflow/skill/scripts/verify-trailers.sh:28-39`（`WF-14`）
-- `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`（`WF-02`、`WF-04`、`WF-05`、`WF-06`、`WF-10`）
-- `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`（`WF-11`、`WF-13`）
-- `@workflow-l0-p3/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710`（`WF-07`）
-- `@workflow-l0-integ/bdd-acceptance/tools/ac_trace.py:1180-1240`
+- `@workflow/git-branch-workflow/skill/scripts/verify-trailers.sh:28-39`（`WF-14`）
+- `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`（`WF-02`、`WF-04`、`WF-05`、`WF-06`、`WF-10`）
+- `@workflow/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`（`WF-11`、`WF-13`）
+- `@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710`（`WF-07`）
+- `@workflow/bdd-acceptance/tools/ac_trace.py:1180-1240`
 - `@gas-modules-private/m09/程式碼.js:23816-23857`（中文檔名有效路徑與行號回歸驗證）
 - L1 節點：`WF-01`、`WF-03`、`WF-08`、`WF-12`、`WF-15`；L2 節點：`WF-09`、`AH-10`。
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線
 
-- 引用落盤之實測原始證據檔 `tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json`（5,427 行、`M09 鎖 fence 裁示`、`limit=5`），並與 `@spike06/REPORT.md:25` 及 `@spike06/docs/05-routing.md:60` 互相印證。
+- 引用落盤之實測原始證據檔 `tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json`（5,427 行、`M09 鎖 fence 裁示`、`limit=5`、SHA-256 `888474d20dceee61daded31769514c0f57c4090d050c06d88aaccf3e7e2167dc`、`index.fingerprint` `894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c`），並與 `@spike06/REPORT.md:25` 及 `@spike06/docs/05-routing.md:60` 互相印證。
 - 在 `AH-01` 之後執行展平，再由 `AH-05` `score` 排序、`answer_confidence < 0.75` 退回 L2。
 
 ## Phase 2 Shadow Mode 與 5 分鐘回滾機制
@@ -37,4 +37,4 @@
 
 ## 相容性風險
 
-- 上游 L0 分支合併前需保持路徑對齊。
+- `@workflow` `main` @ `c32019f` 已合併 `feat/workflow-l0-gates`，後續調整需保持路徑對齊。

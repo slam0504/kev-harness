@@ -7,8 +7,11 @@
 ## 前後置 L0 護欄銜接
 
 - `@workflow/lib/wf-dispatch.sh:262-292`
-- `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`
-- `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`
+- `@workflow/git-branch-workflow/skill/scripts/verify-trailers.sh:28-39`
+- `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`
+- `@workflow/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`
+- `@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710`
+- `@workflow/bdd-acceptance/tools/ac_trace.py:1180-1240`
 - `@rag-harness/setup/rag-lib/teamwork/tw_adapter.py:1-50`
 - `WF-01`、`WF-02`、`WF-03`、`WF-04`、`WF-05`、`WF-06`、`WF-07`、`WF-08`、`WF-09`、`WF-10`、`WF-11`、`WF-12`、`WF-13`、`WF-14`、`WF-15`、`AH-01`、`AH-05`、`AH-10`。
 

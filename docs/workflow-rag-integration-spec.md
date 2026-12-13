@@ -13,11 +13,11 @@
 
 | 別名 | 角色與定位 | 分支 / 基準 Commit | 核心引用檔案 |
 |---|---|---|---|
-| `@workflow` | 上游工作流主幹（調度器、安裝器、QA 門禁） | `main` @ `cf3a6bc` | `@workflow/lib/wf-dispatch.sh`、`@workflow/install.sh` |
-| `@workflow-l0-integ` | L0 閘門整合分支（P1–P3 全階段整合） | `feat/workflow-l0-gates` @ `84766a4`（`workflow-l0-gates-base-v3`；worktree HEAD `cfbfc36`） | `@workflow-l0-integ/git-branch-workflow/skill/scripts/verify-trailers.sh`、`@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py` |
-| `@workflow-l0-p3` | P3 審計引用與 `skip` 差集閘門工作樹 | `feat/workflow-l0-gates-p3-audit-artifact-e2e` @ `44a6398`（worktree HEAD `c4674a0`） | `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py`、`@workflow-l0-p3/teamwork-workflow/skill/scripts/check-artifacts.sh` |
+| `@workflow` | 上游工作流主幹（調度器、安裝器、L0 閘門與 QA 門禁） | `main` @ `c32019f`（已合併 `feat/workflow-l0-gates`） | `@workflow/lib/wf-dispatch.sh`、`@workflow/install.sh`、`@workflow/git-branch-workflow/skill/scripts/verify-trailers.sh`、`@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py`、`@workflow/teamwork-workflow/skill/scripts/l0-audit-gates.py`、`@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh`、`@workflow/bdd-acceptance/tools/ac_trace.py` |
 | `@rag-harness` | 通用 SQLite FTS5 RAG 引擎與 Teamwork Adapter | `main` @ `afa991c` | `@rag-harness/setup/rag-lib/CONTRACTS.md`、`@rag-harness/setup/rag-lib/teamwork/tw_adapter.py` |
 | `@spike06` | 三層路由矩陣、5,427 行 RAG 實證與量化基線 | `main` @ `dd01793` | `@spike06/REPORT.md`、`@spike06/docs/05-routing.md`、`@spike06/docs/07-roadmap.md` |
+
+> **歷史脈絡說明**：`feat/workflow-l0-gates`（原開發期間曾分別於暫存 worktree `workflow-l0-integ` @ `84766a4`/`cfbfc36` 與 `workflow-l0-p3` @ `44a6398`/`c4674a0` 驗證）已於 `c32019f` 合併進 `@workflow` `main`（取代原施工前基準 `cf3a6bc`），舊暫存 worktree 已清除；本規格書所有 L0 閘門引用均已統一對齊 `@workflow` 主幹路徑。
 
 ### 知識庫狀態與紅線前提
 
@@ -258,15 +258,15 @@ flowchart LR
 
 | 節點 ID | 層級 | 對應實作腳本與行號 | 銜接時機與契約說明 |
 |---|---|---|---|
-| `WF-02` | `L0` | `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:361-425`、`962-964` | `route-plan`：解析里程碑數與相依 DAG 平行軌，不交由 L1 |
-| `WF-04` | `L0` | `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:427-471`、`966-968` | `audit-route`：單一非 `skipped-audit` 里程碑直接切 `--mode final` |
-| `WF-05` | `L0` | `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:473-573`、`970-972` | `escalation`：依退回輪次計數確定性升級（`fast -> default -> high`） |
-| `WF-06` | `L0` | `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:575-863`、`974-996` | `succession`：四門檻計數判定，達標產出 `handover.md` |
-| `WF-07` | `L0` | `@workflow-l0-p3/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710` | `skip --workdir`：比對真實 `git diff` 與 untracked 差集，嚴格白名單驗證 |
-| `WF-10` | `L0` | `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:865-952`、`998-1008` | `confirm-gate`：`3C` 確認輪資格硬閘門 |
-| `WF-11` | `L0` | `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1305` | `verify-refs`：驗證審計報告 `[阻塞]` `<path>:<line>` 與命令證據 |
-| `WF-13` | `L0` | `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py:1308-1407` | `audit-preflight`：核對 `[ac:...]` 登記、`SOURCE_HASH_MISMATCH`、`draft` 禁 Class C 與唯讀回寫禁止 |
-| `WF-14` | `L0` | `@workflow-l0-integ/git-branch-workflow/skill/scripts/verify-trailers.sh:28-39`、`220-310` | `git interpret-trailers` 驗證 `Reviewed-SHA` / `Skip-Review`、`Refs`、`Phase`；搭配 `@workflow-l0-integ/bdd-acceptance/tools/ac_trace.py:1180-1240` `--red --phase` 驗證紅燈 commit `Phase` trailer |
+| `WF-02` | `L0` | `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:361-425`、`962-964` | `route-plan`：解析里程碑數與相依 DAG 平行軌，不交由 L1 |
+| `WF-04` | `L0` | `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:427-471`、`966-968` | `audit-route`：單一非 `skipped-audit` 里程碑直接切 `--mode final` |
+| `WF-05` | `L0` | `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:473-573`、`970-972` | `escalation`：依退回輪次計數確定性升級（`fast -> default -> high`） |
+| `WF-06` | `L0` | `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:575-863`、`974-996` | `succession`：四門檻計數判定，達標產出 `handover.md` |
+| `WF-07` | `L0` | `@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710` | `skip --workdir`：比對真實 `git diff` 與 untracked 差集，嚴格白名單驗證 |
+| `WF-10` | `L0` | `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:865-952`、`998-1008` | `confirm-gate`：`3C` 確認輪資格硬閘門 |
+| `WF-11` | `L0` | `@workflow/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1305` | `verify-refs`：驗證審計報告 `[阻塞]` `<path>:<line>` 與命令證據 |
+| `WF-13` | `L0` | `@workflow/teamwork-workflow/skill/scripts/l0-audit-gates.py:1308-1407` | `audit-preflight`：核對 `[ac:...]` 登記、`SOURCE_HASH_MISMATCH`、`draft` 禁 Class C 與唯讀回寫禁止 |
+| `WF-14` | `L0` | `@workflow/git-branch-workflow/skill/scripts/verify-trailers.sh:28-39`、`220-310` | `git interpret-trailers` 驗證 `Reviewed-SHA` / `Skip-Review`、`Refs`、`Phase`；搭配 `@workflow/bdd-acceptance/tools/ac_trace.py:1180-1240` `--red --phase` 驗證紅燈 commit `Phase` trailer |
 | `WF-01` | `L1` | `@spike06/docs/02-nodes-workflow.md:39` | 任務分級（`choice`，`threshold: 0.85`）；L0 先統計檔數與高風險詞，低信心退回 `L2_llm` |
 | `WF-03` | `L1` | `@spike06/docs/02-nodes-workflow.md:40` | 高風險操作獨立切片檢核（`noul`，`threshold: 0.85`）；低信心退回 `L2_llm` |
 | `WF-08` | `L1` | `@spike06/docs/02-nodes-workflow.md:41` | `.md` diff `SKIP` 操作語意檢核（`noul`，`threshold: 0.85`）；信心不足禁 `SKIP` |
@@ -412,8 +412,8 @@ flowchart LR
 
 ## 相容性風險
 
-1. **`workflow` L0 分支整合狀態落差**：`@workflow` `main`（`cf3a6bc`）尚未合併 `@workflow-l0-integ`（`feat/workflow-l0-gates`）與 `@workflow-l0-p3` 的 L0 腳本（`l0-state-gate.py`、`l0-audit-gates.py`、`verify-trailers.sh`、`check-artifacts.sh skip --workdir`、`ac_trace.py --phase`）；若上游合併前路徑或旗標微調，外層 adapter 需同步對齊。
+1. **`workflow` L0 整合基準對齊與後續上游演進風險**：`feat/workflow-l0-gates`（原暫存於 `workflow-l0-integ` 與 `workflow-l0-p3` worktree）已於 `c32019f` 合併進 `@workflow` `main`（取代原施工前基準 `cf3a6bc`），舊暫存 worktree 已清除，現行 L0 腳本（`l0-state-gate.py`、`l0-audit-gates.py`、`verify-trailers.sh`、`check-artifacts.sh skip --workdir`、`ac_trace.py --phase`）已統一駐留於 `@workflow`；若未來上游 `main` 調整路徑或旗標，外層 adapter 與規格引用須同步對齊並重跑 `verify_specs.py`。
 2. **`gas_docs_path` 缺漏與來源過期**：`.harness-last-pull`（`2026-12-10`）可能過期且 `gas_docs_path` 為 `SOURCE_UNAVAILABLE`，可能導致 `tw_adapter.py` 頻繁輸出 `warnings` 或 `SOURCE_UNAVAILABLE`，進而使 L1 觸發保守棄權（`abstain_rate` 升高）。
 3. **MCP `additionalProperties: false` 擴充限制**：`rag_query` 與 `rag_verify` 契約已凍結，若未來需要在遠端 MCP 模式下直接回傳 L1 `score` 與 `answer_confidence`，無法直接擴充既有 MCP 工具回傳鍵，必須維持 CLI / Sidecar 外層通道。
 4. **`kev` 混合架構批次狀態污染風險**：若呼叫端誤用非隔離批次路徑或對 `jaredpalmer/kev` 使用錯誤的 PyPI 套件安裝，將導致 logits 校準失真或產生靜默推論錯誤（必須鎖定 source 安裝與 `is_hybrid()` / `forward_rows_batch()` 隔離）。
-5. **macOS Bash 3.2 與 GNU/BSD 工具差異**：如 `@workflow-l0-p3/teamwork-workflow/skill/scripts/check-artifacts.sh:5` 註記，macOS BSD `awk` 在 UTF-8 locale 下 `strcoll()` 可能誤判中文標題相等，任何與 `workflow` 共用之 shell 檢查皆須顯式設定 `LC_ALL=C`。
+5. **macOS Bash 3.2 與 GNU/BSD 工具差異**：如 `@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh:5` 註記，macOS BSD `awk` 在 UTF-8 locale 下 `strcoll()` 可能誤判中文標題相等，任何與 `workflow` 共用之 shell 檢查皆須顯式設定 `LC_ALL=C`。

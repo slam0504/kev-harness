@@ -31,10 +31,16 @@ _REQUIRED_HEADING_KEYWORDS: tuple[str, ...] = (
 
 _REQUIRED_ALIASES: tuple[str, ...] = (
     "workflow",
-    "workflow-l0-integ",
-    "workflow-l0-p3",
     "rag-harness",
     "spike06",
+)
+
+_REQUIRED_WORKFLOW_L0_GATES: tuple[str, ...] = (
+    "git-branch-workflow/skill/scripts/verify-trailers.sh",
+    "teamwork-workflow/skill/scripts/l0-state-gate.py",
+    "teamwork-workflow/skill/scripts/l0-audit-gates.py",
+    "teamwork-workflow/skill/scripts/check-artifacts.sh",
+    "bdd-acceptance/tools/ac_trace.py",
 )
 
 _REQUIRED_NODE_TIERS: dict[str, str] = {
@@ -90,6 +96,16 @@ EXPECTED_AH05_HITS_COUNT = 5
 EXPECTED_AH05_SCHEMA_VERSION = 1
 
 _LINE_5427_RE = re.compile(r"5,?427")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_ZERO_HEX64 = "0" * 64
+_DECLARED_SHA256_RE = re.compile(
+    r"SHA-?256[^0-9a-fA-F\n]{0,20}([0-9a-fA-F]{64})(?![0-9a-fA-F])",
+    re.IGNORECASE,
+)
+_DECLARED_FINGERPRINT_RE = re.compile(
+    r"(?:index\.)?fingerprint[^0-9a-fA-F\n]{0,20}([0-9a-fA-F]{64})(?![0-9a-fA-F])",
+    re.IGNORECASE,
+)
 _AH05_EVIDENCE_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./@-])"
     r"(tests/fixtures/specs/workflow_rag/[A-Za-z0-9_.-]+\.json)"
@@ -111,6 +127,7 @@ def _validate_ah05_json_file(
         "path": rel_str,
         "line_count": None,
         "sha256": None,
+        "index_fingerprint": None,
     }
     errors: list[str] = []
 
@@ -196,10 +213,17 @@ def _validate_ah05_json_file(
                 f"expected {EXPECTED_AH05_SCHEMA_VERSION}."
             )
         fingerprint = index.get("fingerprint")
-        if not isinstance(fingerprint, str) or not fingerprint.strip():
+        if (
+            not isinstance(fingerprint, str)
+            or not _HEX64_RE.fullmatch(fingerprint)
+            or fingerprint == _ZERO_HEX64
+        ):
             errors.append(
-                f"AH-05 raw RAG JSON {rel_str!r} missing non-empty index.fingerprint."
+                f"AH-05 raw RAG JSON {rel_str!r} index.fingerprint must be a "
+                f"non-zero 64-hex string (got {fingerprint!r})."
             )
+        else:
+            meta["index_fingerprint"] = fingerprint
 
     result_state = data.get("result")
     if result_state != "HITS":
@@ -210,6 +234,60 @@ def _validate_ah05_json_file(
     return (meta, errors)
 
 
+def _verify_spec_hash_and_fingerprint(
+    text: str,
+    rel_str: str,
+    meta: dict[str, Any],
+) -> list[str]:
+    """Ensure spec-declared SHA-256 and index.fingerprint match the on-disk file."""
+    errors: list[str] = []
+    actual_sha = meta.get("sha256")
+    if isinstance(actual_sha, str) and actual_sha:
+        sha_present = bool(
+            re.search(
+                rf"(?<![0-9a-fA-F]){re.escape(actual_sha)}(?![0-9a-fA-F])",
+                text,
+                re.IGNORECASE,
+            )
+        )
+        if not sha_present:
+            errors.append(
+                f"Spec does not declare matching SHA-256 {actual_sha} for "
+                f"AH-05 raw RAG JSON {rel_str!r}."
+            )
+        for match in _DECLARED_SHA256_RE.finditer(text):
+            declared_sha = match.group(1).lower()
+            if declared_sha != actual_sha:
+                errors.append(
+                    f"Spec declared SHA-256 {match.group(1)!r} does not match "
+                    f"AH-05 raw RAG JSON {rel_str!r} SHA-256 {actual_sha!r}."
+                )
+
+    actual_fp = meta.get("index_fingerprint")
+    if isinstance(actual_fp, str) and actual_fp:
+        fp_present = bool(
+            re.search(
+                rf"(?<![0-9a-fA-F]){re.escape(actual_fp)}(?![0-9a-fA-F])",
+                text,
+                re.IGNORECASE,
+            )
+        )
+        if not fp_present:
+            errors.append(
+                f"Spec does not declare matching index.fingerprint {actual_fp} for "
+                f"AH-05 raw RAG JSON {rel_str!r}."
+            )
+        for match in _DECLARED_FINGERPRINT_RE.finditer(text):
+            declared_fp = match.group(1).lower()
+            if declared_fp != actual_fp:
+                errors.append(
+                    f"Spec declared index.fingerprint {match.group(1)!r} does not match "
+                    f"AH-05 raw RAG JSON {rel_str!r} index.fingerprint {actual_fp!r}."
+                )
+
+    return errors
+
+
 def _verify_ah05_raw_evidence(
     text: str,
     refs: Sequence[_common.AliasRef],
@@ -217,7 +295,12 @@ def _verify_ah05_raw_evidence(
     repo_root: Path,
 ) -> tuple[str, dict[str, Any], list[str]]:
     """Strictly verify AH-05 5,427-line raw RAG JSON file, line count, and query provenance."""
-    empty_meta: dict[str, Any] = {"path": None, "line_count": None, "sha256": None}
+    empty_meta: dict[str, Any] = {
+        "path": None,
+        "line_count": None,
+        "sha256": None,
+        "index_fingerprint": None,
+    }
     errors: list[str] = []
 
     if not _LINE_5427_RE.search(text):
@@ -261,6 +344,7 @@ def _verify_ah05_raw_evidence(
     file_errors: list[str] = []
     for idx, rel_str in enumerate(evidence_paths):
         meta, cur_errors = _validate_ah05_json_file(rel_str, repo_root=repo_root)
+        cur_errors.extend(_verify_spec_hash_and_fingerprint(text, rel_str, meta))
         if idx == 0:
             primary_meta = meta
         file_errors.extend(cur_errors)
@@ -316,6 +400,12 @@ def check(
                 errors.append(
                     f"Missing required root alias reference @{req_alias}/... in spec."
                 )
+        workflow_paths = {ref.rel_path for ref in refs if ref.alias == "workflow"}
+        for gate_rel in _REQUIRED_WORKFLOW_L0_GATES:
+            if gate_rel not in workflow_paths:
+                errors.append(
+                    f"Missing required merged L0 gate reference @workflow/{gate_rel} in spec."
+                )
 
     # 4. Node ID registry and required node coverage
     node_ids = _common.extract_node_ids(text)
@@ -368,5 +458,6 @@ def check(
         "raw_rag_json_path": raw_evidence_meta["path"],
         "raw_rag_json_lines": raw_evidence_meta["line_count"],
         "raw_rag_json_sha256": raw_evidence_meta["sha256"],
+        "raw_rag_json_index_fingerprint": raw_evidence_meta["index_fingerprint"],
         "errors": errors,
     }

@@ -7,14 +7,17 @@
 ## 前後置 L0 護欄銜接
 
 - `@workflow/lib/不存在.sh`
-- `@workflow-l0-integ/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`
-- `@workflow-l0-p3/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`
+- `@workflow/git-branch-workflow/skill/scripts/verify-trailers.sh:28-39`
+- `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`
+- `@workflow/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`
+- `@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710`
+- `@workflow/bdd-acceptance/tools/ac_trace.py:1180-1240`
 - `@rag-harness/setup/rag-lib/teamwork/tw_adapter.py:1-50`
 - `WF-01`、`WF-02`、`WF-03`、`WF-04`、`WF-05`、`WF-06`、`WF-07`、`WF-08`、`WF-09`、`WF-10`、`WF-11`、`WF-12`、`WF-13`、`WF-14`、`WF-15`、`AH-01`、`AH-05`、`AH-10`。
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線
 
-- 引用 `tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json` 與 `@spike06/REPORT.md:25`、`@spike06/docs/05-routing.md:58-85` 的 `5,427` 行實證。
+- 引用 `tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json`（SHA-256 `888474d20dceee61daded31769514c0f57c4090d050c06d88aaccf3e7e2167dc`、`index.fingerprint` `894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c`）與 `@spike06/REPORT.md:25`、`@spike06/docs/05-routing.md:58-85` 的 `5,427` 行實證。
 
 ## Phase 2 Shadow Mode 與 5 分鐘回滾機制
 
