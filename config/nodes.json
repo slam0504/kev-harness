@@ -1,0 +1,347 @@
+{
+  "schema_version": 1,
+  "source_ref": "@spike06/data/routing_matrix.json",
+  "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83",
+  "nodes": [
+    {
+      "id": "WF-01",
+      "project": "workflow",
+      "tier": "L1",
+      "primitive": "choice",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-02",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-03",
+      "project": "workflow",
+      "tier": "L1",
+      "primitive": "noul",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-04",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-05",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-06",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-07",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-08",
+      "project": "workflow",
+      "tier": "L1",
+      "primitive": "noul",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-09",
+      "project": "workflow",
+      "tier": "L2",
+      "primitive": "cot_llm",
+      "threshold": null,
+      "token_class": "system2_full",
+      "fallback": "human_review",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-10",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-11",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-12",
+      "project": "workflow",
+      "tier": "L1",
+      "primitive": "noul",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-13",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-14",
+      "project": "workflow",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "WF-15",
+      "project": "workflow",
+      "tier": "L1",
+      "primitive": "choice",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-01",
+      "project": "ai_harness",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-02",
+      "project": "ai_harness",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-03",
+      "project": "ai_harness",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-04",
+      "project": "ai_harness",
+      "tier": "L1",
+      "primitive": "choice",
+      "threshold": 0.75,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-05",
+      "project": "ai_harness",
+      "tier": "L1",
+      "primitive": "score",
+      "threshold": 0.75,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-06",
+      "project": "ai_harness",
+      "tier": "L1",
+      "primitive": "choice",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-07",
+      "project": "ai_harness",
+      "tier": "L1",
+      "primitive": "noul",
+      "threshold": 0.8,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-08",
+      "project": "ai_harness",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-09",
+      "project": "ai_harness",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "AH-10",
+      "project": "ai_harness",
+      "tier": "L2",
+      "primitive": "cot_llm",
+      "threshold": null,
+      "token_class": "system2_full",
+      "fallback": "human_review",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-01",
+      "project": "gas_modules_private",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-02",
+      "project": "gas_modules_private",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-03",
+      "project": "gas_modules_private",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-04",
+      "project": "gas_modules_private",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-05",
+      "project": "gas_modules_private",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-06",
+      "project": "gas_modules_private",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-07",
+      "project": "gas_modules_private",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-08",
+      "project": "gas_modules_private",
+      "tier": "L1",
+      "primitive": "noul",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    },
+    {
+      "id": "GAS-09",
+      "project": "gas_modules_private",
+      "tier": "L1",
+      "primitive": "score",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm",
+      "source_sha256": "de14d2b15589afe0e79710b0d97432751838ee4ce3baecc89ff1f7f46c3e0c83"
+    }
+  ]
+}

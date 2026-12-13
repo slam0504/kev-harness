@@ -1,0 +1,5 @@
+{
+  "ece_max": 0.05,
+  "abstain_rate_max": 0.35,
+  "abstain_threshold_range": [0.75, 0.85]
+}

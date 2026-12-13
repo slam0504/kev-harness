@@ -1,0 +1,9 @@
+{
+  "spike06": "../ai-spikes-2026q4/spike-06-jev-ai-analysis",
+  "workflow": "../workflow",
+  "workflow-l0-integ": "../workflow-l0-integ",
+  "workflow-l0-p3": "../workflow-l0-p3",
+  "rag-harness": "../rag-harness",
+  "ai-harness": "../external/ai-harness",
+  "gas-modules-private": "../external/gas-modules-private"
+}
