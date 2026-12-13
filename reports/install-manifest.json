@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "updated_at_utc": "2026-12-13T11:23:14Z",
+  "env": {
+    "os": "Darwin",
+    "os_release": "27.2.0",
+    "machine": "arm64",
+    "cpu_brand": "Apple M1 Max",
+    "memory_bytes": 68719476736,
+    "node_version": "v26.14.0",
+    "macos_product_version": "27.2.1",
+    "macos_build_version": "26B131",
+    "python_version": "3.13.18"
+  },
+  "laya": {
+    "package": "@receptron/laya",
+    "version": "0.2.0",
+    "onnxruntime_node_version": "1.31.1",
+    "model_source": "hf:duration465/laya-onnx/multilingual@94d8afa4944520285b8ccebc174be4d24896d796",
+    "local_model_dir_rel": ".models/laya-multilingual",
+    "laya_config_sha256": "7de12d5029e6834fa6ce19939380488cf9012e164fe2da91568b23d4075a2ddb",
+    "max_len": 1024,
+    "head_max_len": 256,
+    "bundle_bytes": {
+      "onnx": 2958425,
+      "onnx_data": 1287635968
+    },
+    "api_method": "systemOne",
+    "has_decide_method": false,
+    "offline_model_dir_load_ok": true,
+    "has_answer_confidence_all_primitives": true,
+    "score_separate_from_answer_confidence": true,
+    "cold_load_ms": 1050.3
+  },
+  "notes": {
+    "A1": "VERIFIED: jaredpalmer/kev@63cb7e57b5df installed via `uv sync --extra serve` on Python 3.13.18 / macOS 27.2.1 (arm64). mlx==0.32.2, mlx-lm==0.31.3, torch==2.8.0. Both jaredpalmer/kev-0.8b (Qwen3.5-0.8B-Base, hybrid=True) and jaredpalmer/kev-4b (Qwen3.5-4B-Base, hybrid=True) warm-cached and served offline via MLX on mps.",
+    "A2": "VERIFIED (with API-name & repo nuances): @receptron/laya@0.2.0 loads .models/laya-multilingual offline via Laya.load({modelDir}) in 1050.3 ms. Upstream receptron/laya-onnx only hosts the English ModernBERT checkpoint; multilingual mmBERT-base ONNX bundle is pinned to hf:duration465/laya-onnx/multilingual@94d8afa4944520285b8ccebc174be4d24896d796 (Apache-2.0). The JS method is laya.systemOne(state, questions) (laya.decide does not exist in v0.2.0; laya_runner.mjs wraps it via decide()). All three primitives (choice/score/noul) return answer_confidence (max(p)) separately from score and entropy-based confidence.",
+    "offline_proof": "VERIFIED: scripts/smoke_test.sh passed for kev-0.8b, kev-4b, and laya-multilingual under macOS sandbox-exec (strict deny network* for Laya ONNX; deny network* except localhost loopback for Kev MLX) plus HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1, and lsof loopback-only socket audit."
+  },
+  "kev": {
+    "source": "github:jaredpalmer/kev",
+    "install_method": "git-clone + uv sync --extra serve (never pip install kev)",
+    "vendor_dir_rel": "vendor/kev",
+    "commit_sha": "63cb7e57b5dfb017908c10b32267e6c01f8bba97",
+    "package_version": "0.1.0",
+    "mlx_available": true,
+    "versions": {
+      "python": "3.13.18",
+      "mlx": "0.32.2",
+      "mlx_lm": "0.31.3",
+      "mlx_metal": "0.32.2",
+      "torch": "2.8.0",
+      "transformers": "5.17.0",
+      "fastapi": "0.141.1",
+      "uvicorn": "0.53.0"
+    },
+    "offline_cache_ready_all": true,
+    "models": {
+      "jaredpalmer/kev-0.8b": {
+        "base": "Qwen/Qwen3.5-0.8B-Base",
+        "base_revision": "dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68",
+        "weights_mode": "lora",
+        "lora_rank": 16,
+        "temperature": 2.351096,
+        "is_hybrid": true,
+        "offline_cache_ready": true
+      },
+      "jaredpalmer/kev-4b": {
+        "base": "Qwen/Qwen3.5-4B-Base",
+        "base_revision": "1001bb4d826a52d1f399e183466143f4da7b741b",
+        "weights_mode": "lora",
+        "lora_rank": 16,
+        "temperature": 2.40605,
+        "is_hybrid": true,
+        "offline_cache_ready": true
+      }
+    }
+  }
+}

@@ -1,0 +1,432 @@
+"""Offline unit tests for KevClient, laya_runner.mjs, and health_check.sh.
+
+These tests do not require downloaded Kev or Laya model weights.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Any
+import urllib.error
+
+import pytest
+
+from kevh.clients import (
+    HYBRID_ISOLATION_NOTE,
+    KevClient,
+    KevConnectionError,
+    KevHTTPError,
+    KevResponseError,
+    compute_answer_confidence,
+    compute_entropy_confidence,
+    normalize_answer,
+    requires_row_isolation,
+)
+from kevh.clients import kev_client as kev_client_mod
+
+
+def _sample_questions() -> dict[str, dict[str, Any]]:
+    return {
+        "q_choice": {
+            "type": "choice",
+            "instructions": "Classify task complexity.",
+            "criteria": {
+                "simple": "Single file tweak",
+                "medium": "Multi-file feature",
+                "complex": "Cross-module architecture change",
+            },
+        },
+        "q_score": {
+            "type": "score",
+            "instructions": "Rate chunk relevance.",
+            "criteria": ["irrelevant", "weak", "relevant", "highly_relevant"],
+        },
+        "q_noul": {
+            "type": "noul",
+            "instructions": "Does this change alter user-visible behavior?",
+        },
+    }
+
+
+def _stub_kev_response(questions: dict[str, Any]) -> dict[str, Any]:
+    answers: dict[str, Any] = {}
+    for qid, qspec in questions.items():
+        qtype = qspec["type"]
+        if qtype == "choice":
+            answers[qid] = {
+                "type": "choice",
+                "choice": "simple",
+                "confidence": 0.85,
+                "probabilities": {"simple": 0.9, "medium": 0.07, "complex": 0.03},
+            }
+        elif qtype == "score":
+            # Deliberately give a low relevance score (0.15) with high confidence (0.90)
+            answers[qid] = {
+                "type": "score",
+                "score": 0.15,
+                "legend": {"0": "irrelevant", "1": "weak", "2": "relevant", "3": "highly_relevant"},
+                "probabilities": {"0": 0.9, "1": 0.05, "2": 0.05, "3": 0.0},
+                "confidence": 0.85,
+            }
+        elif qtype == "noul":
+            answers[qid] = {
+                "type": "noul",
+                "noul": 0.12,
+            }
+    return {
+        "model": "kev-latest",
+        "answers": answers,
+        "usage": {"input_tokens": 42, "output_tokens": 12},
+        "latency_ms": 9.5,
+    }
+
+
+def test_kev_client_defaults_to_one_question_per_request_isolation() -> None:
+    recorded: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def stub_transport(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        recorded.append((method, path, payload))
+        assert payload is not None
+        return _stub_kev_response(payload["questions"])
+
+    client = KevClient(transport=stub_transport)
+    state = {"diff": "Update README wording only"}
+    result = client.system_one(state, _sample_questions())
+
+    assert client.one_question_per_request is True
+    assert result["isolation_mode"] == "one_question_per_request"
+    assert result["request_count"] == 3
+    assert len(recorded) == 3
+
+    seen_qids: list[str] = []
+    for method, path, payload in recorded:
+        assert method == "POST"
+        assert path == "/v1/systemone"
+        assert payload is not None
+        assert payload["state"] == state
+        assert len(payload["questions"]) == 1
+        seen_qids.extend(payload["questions"].keys())
+    assert seen_qids == ["q_choice", "q_score", "q_noul"]
+    assert set(result["answers"].keys()) == {"q_choice", "q_score", "q_noul"}
+    assert result["usage"]["input_tokens"] == 42 * 3
+
+
+def test_kev_client_packed_mode_sends_single_request_when_opted_in() -> None:
+    recorded: list[dict[str, Any]] = []
+
+    def stub_transport(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        assert payload is not None
+        recorded.append(payload)
+        return _stub_kev_response(payload["questions"])
+
+    client = KevClient(one_question_per_request=False, transport=stub_transport)
+    result = client.system_one({"x": 1}, _sample_questions())
+
+    assert result["isolation_mode"] == "server_packed_rows_batch"
+    assert result["request_count"] == 1
+    assert len(recorded) == 1
+    assert set(recorded[0]["questions"].keys()) == {"q_choice", "q_score", "q_noul"}
+
+
+def test_hybrid_isolation_note_and_detection() -> None:
+    assert "is_hybrid()" in HYBRID_ISOLATION_NOTE
+    assert "forward_rows_batch()" in HYBRID_ISOLATION_NOTE
+    assert "DeltaNet" in HYBRID_ISOLATION_NOTE
+
+    assert requires_row_isolation({"base": "Qwen/Qwen3.5-4B", "run": "jaredpalmer/kev-4b"}) is True
+    assert requires_row_isolation({"base": "Qwen/Qwen3.5-0.8B", "run": "jaredpalmer/kev-0.8b"}) is True
+    assert requires_row_isolation({"is_hybrid": True}) is True
+    assert requires_row_isolation(None) is True
+    assert requires_row_isolation({"is_hybrid": False, "base": "pure-attn"}) is False
+
+
+def test_score_and_answer_confidence_are_strictly_separated() -> None:
+    # Case 1: Low relevance score (0.15) with very high certainty (p0=0.90)
+    low_score_high_conf = normalize_answer(
+        "ah05_irrelevant",
+        {
+            "type": "score",
+            "score": 0.15,
+            "legend": {"0": "irrelevant", "1": "weak", "2": "relevant", "3": "high"},
+            "probabilities": {"0": 0.90, "1": 0.05, "2": 0.05, "3": 0.00},
+            "confidence": 0.85,
+        },
+    ).to_dict()
+
+    assert low_score_high_conf["score"] == pytest.approx(0.15)
+    assert low_score_high_conf["answer_confidence"] == pytest.approx(0.90)
+    assert low_score_high_conf["score"] != low_score_high_conf["answer_confidence"]
+    assert 0.0 <= low_score_high_conf["entropy_confidence"] <= 1.0
+    assert low_score_high_conf["raw_confidence"] == pytest.approx(0.85)
+    assert "choice" not in low_score_high_conf
+    assert "noul" not in low_score_high_conf
+
+    # Case 2: Mid/high expected score (1.5) with completely uniform (zero-confidence) distribution
+    mid_score_low_conf = normalize_answer(
+        "gas09_ambiguous",
+        {
+            "type": "score",
+            "score": 1.5,
+            "legend": {"0": "l0", "1": "l1", "2": "l2", "3": "l3"},
+            "probabilities": {"0": 0.25, "1": 0.25, "2": 0.25, "3": 0.25},
+            "confidence": 0.0,
+        },
+    ).to_dict()
+
+    assert mid_score_low_conf["score"] == pytest.approx(1.5)
+    assert mid_score_low_conf["answer_confidence"] == pytest.approx(0.25)
+    assert mid_score_low_conf["entropy_confidence"] == pytest.approx(0.0)
+
+
+def test_noul_and_choice_normalization_and_entropy_bounds() -> None:
+    noul_ans = normalize_answer("wf12", {"type": "noul", "noul": 0.12}).to_dict()
+    assert noul_ans["noul"] == pytest.approx(0.12)
+    assert noul_ans["probabilities"]["true"] == pytest.approx(0.12)
+    assert noul_ans["probabilities"]["false"] == pytest.approx(0.88)
+    assert noul_ans["answer_confidence"] == pytest.approx(0.88)
+    assert 0.0 < noul_ans["entropy_confidence"] < 1.0
+    assert "score" not in noul_ans
+    assert "choice" not in noul_ans
+
+    assert compute_answer_confidence([0.25, 0.75]) == pytest.approx(0.75)
+    assert compute_entropy_confidence([0.5, 0.5]) == pytest.approx(0.0)
+    assert compute_entropy_confidence([1.0, 0.0]) == pytest.approx(1.0)
+
+
+def test_kev_client_validation_and_error_handling() -> None:
+    def bad_transport(method: str, path: str, payload: dict[str, Any] | None, timeout: float) -> dict[str, Any]:
+        return {"answers": {}}
+
+    client = KevClient(transport=bad_transport)
+
+    with pytest.raises(ValueError):
+        client.system_one("s", {})
+    with pytest.raises(ValueError):
+        client.system_one("s", {"q": {"type": "invalid"}})
+    with pytest.raises(ValueError):
+        client.system_one("s", {"q": {"type": "choice", "criteria": {}}})
+    with pytest.raises(ValueError):
+        client.system_one("s", {"q": {"type": "score", "criteria": []}})
+    with pytest.raises(KevResponseError):
+        client.system_one("s", {"q": {"type": "noul", "instructions": "yes?"}})
+    with pytest.raises(KevResponseError):
+        normalize_answer("q", {"type": "score", "probabilities": {"0": 1.0}})
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+
+def test_kev_client_default_transport_http_and_error_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    received_bodies: list[dict[str, Any]] = []
+
+    def fake_open(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+        if req.get_method() == "GET" and req.full_url.endswith("/v1/models"):
+            return _FakeHTTPResponse(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "name": "kev-latest",
+                                "run": "jaredpalmer/kev-0.8b",
+                                "base": "Qwen/Qwen3.5-0.8B-Base",
+                                "backend": "mlx",
+                                "device": "mps",
+                                "dtype": "bfloat16",
+                                "temperature": 1.12,
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            )
+        if req.get_method() == "POST" and req.full_url.endswith("/v1/systemone"):
+            payload = json.loads(req.data.decode("utf-8"))
+            received_bodies.append(payload)
+            if payload.get("state") == "TRIGGER_422":
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    422,
+                    "Unprocessable Entity",
+                    hdrs={},  # type: ignore[arg-type]
+                    fp=io.BytesIO(json.dumps({"detail": "state too long"}).encode("utf-8")),
+                )
+            if payload.get("state") == "TRIGGER_CONN":
+                raise urllib.error.URLError("connection refused")
+            if payload.get("state") == "TRIGGER_BAD_JSON":
+                return _FakeHTTPResponse(b"not-valid-json")
+            return _FakeHTTPResponse(
+                json.dumps(_stub_kev_response(payload["questions"])).encode("utf-8")
+            )
+        raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
+
+    client = KevClient(host="127.0.0.1", port=18008, timeout=5.0)
+    monkeypatch.setattr(client._opener, "open", fake_open)
+
+    health = client.health()
+    assert health["status"] == "ok"
+    assert health["backend"] == "mlx"
+    assert health["requires_row_isolation"] is True
+
+    res = client.system_one({"item": "test"}, _sample_questions())
+    assert res["request_count"] == 3
+    assert len(received_bodies) == 3
+
+    with pytest.raises(KevHTTPError) as exc_info:
+        client.system_one("TRIGGER_422", {"q": {"type": "noul", "instructions": "?"}})
+    assert exc_info.value.status == 422
+    assert "state too long" in exc_info.value.detail
+
+    with pytest.raises(KevConnectionError):
+        client.system_one("TRIGGER_CONN", {"q": {"type": "noul", "instructions": "?"}})
+
+    with pytest.raises(KevResponseError):
+        client.system_one("TRIGGER_BAD_JSON", {"q": {"type": "noul", "instructions": "?"}})
+
+
+def test_kev_client_cli_main_with_mocked_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    def stub_transport(
+        self: KevClient,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        assert method == "POST" and path == "/v1/systemone" and payload is not None
+        return _stub_kev_response(payload["questions"])
+
+    monkeypatch.setattr(KevClient, "_default_transport", stub_transport)
+    inp = tmp_path / "req.json"
+    inp.write_text(json.dumps({"state": {"item": "cli"}, "questions": _sample_questions()}), encoding="utf-8")
+
+    rc = kev_client_mod.main(["--port", "18008", "--input", str(inp)])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["request_count"] == 3
+    assert cli_out["answers"]["q_score"]["score"] != cli_out["answers"]["q_score"]["answer_confidence"]
+
+    # Invalid input JSON returns exit code 2
+    bad_inp = tmp_path / "bad.json"
+    bad_inp.write_text("{broken", encoding="utf-8")
+    assert kev_client_mod.main(["--input", str(bad_inp)]) == 2
+
+
+def _node_bin() -> str:
+    if Path("/opt/homebrew/bin/node").is_file():
+        return "/opt/homebrew/bin/node"
+    found = shutil.which("node")
+    assert found, "node binary required to test laya_runner.mjs"
+    return found
+
+
+def test_laya_runner_cli_validation_and_error_codes(repo_root: Path, tmp_path: Path) -> None:
+    runner = repo_root / "src" / "kevh" / "clients" / "laya_runner.mjs"
+    node = _node_bin()
+
+    # 1. --help returns 0
+    help_proc = subprocess.run([node, str(runner), "--help"], text=True, capture_output=True, check=False)
+    assert help_proc.returncode == 0
+
+    # 2. Unknown argument returns 2
+    bad_arg = subprocess.run([node, str(runner), "--unknown-flag"], text=True, capture_output=True, check=False)
+    assert bad_arg.returncode == 2
+
+    # 3. Invalid JSON returns 2
+    bad_json = subprocess.run(
+        [node, str(runner), "--validate-only", "--json", "{not-json"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_json.returncode == 2
+
+    # 4. Missing questions returns 2
+    bad_schema = subprocess.run(
+        [node, str(runner), "--validate-only", "--json", json.dumps({"state": "hello", "questions": {}})],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_schema.returncode == 2
+
+    # 5. Valid payload with --validate-only returns 0 without touching ONNX model
+    valid_payload = json.dumps({"state": {"msg": "test"}, "questions": _sample_questions()})
+    ok_val = subprocess.run(
+        [node, str(runner), "--validate-only", "--json", valid_payload],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert ok_val.returncode == 0, ok_val.stderr
+    parsed = json.loads(ok_val.stdout)
+    assert parsed["status"] == "valid"
+    assert parsed["question_ids"] == ["q_choice", "q_score", "q_noul"]
+
+    # 6. Missing offline bundle returns 1 (never attempts network download)
+    empty_dir = tmp_path / "missing-laya"
+    empty_dir.mkdir()
+    missing_bundle = subprocess.run(
+        [node, str(runner), "--model-dir", str(empty_dir), "--json", valid_payload],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert missing_bundle.returncode == 1
+    assert "Offline ONNX bundle incomplete" in missing_bundle.stderr
+
+
+def test_health_check_script_usage_and_timeout(repo_root: Path) -> None:
+    script = repo_root / "scripts" / "health_check.sh"
+    env = dict(os.environ)
+    env["PATH"] = f"/opt/homebrew/bin:{env.get('PATH', '')}"
+
+    # Invalid port -> exit 2
+    bad_port = subprocess.run(
+        ["bash", str(script), "not-a-port", "1"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_port.returncode == 2
+
+    # Unbound port with 1s timeout -> exit 1
+    timeout_proc = subprocess.run(
+        ["bash", str(script), "59997", "1"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert timeout_proc.returncode == 1
+    assert "timed out" in timeout_proc.stderr
