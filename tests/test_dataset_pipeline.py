@@ -28,6 +28,7 @@ from kevh.dataset.extractors import (
     wf_12,
     wf_15,
 )
+from kevh.dataset.extractors._common import make_scenario_group_id
 from kevh.dataset.leakage import (
     check_all_leakage,
     check_decision_core_leakage,
@@ -501,10 +502,31 @@ def test_independent_handcrafted_rules_all_11_nodes() -> None:
     assert ah_06.classify_state({"section_heading": "介面調整", "source_excerpt": "儲存失敗時跳出確認視窗並要求同仁重新操作"}) == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE")
     assert ah_06.classify_state({"section_heading": "型別保護", "source_excerpt": "數值解析前補上空字串檢查避免 NaN"}) == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
 
-    # AH-07
-    assert ah_07.classify_state({"section_heading": "跨模組取捨", "source_excerpt": "雙版本待裁示且直接阻塞本次驗收"}) == ("true", "positive", "AH07_R1_ESCALATE_RULING")
-    assert ah_07.classify_state({"section_heading": "缺口紀錄", "source_excerpt": "有一筆未同步口頭說明尚待確認"}) == ("true", "boundary", "AH07_R2_ESCALATE_INFO")
-    assert ah_07.classify_state({"section_heading": "系統總覽", "source_excerpt": "表單結構與欄位清單已於規格書記載"}) == ("false", "negative", "AH07_R3_NO_ESCALATE_KNOWN")
+    # AH-07 (strict four-condition conjunction aligned with ai-operations.md:105-106)
+    assert ah_07.classify_state(
+        {
+            "section_heading": "跨模組取捨",
+            "source_excerpt": "已窮盡搜尋規劃書、裁示、change-plans、會議紀錄與 Build 變更紀錄仍查無明確答案；此跨模組權限設計決策直接阻塞本次驗收且尚未定案，需請 Uria 裁示。",
+        }
+    ) == ("true", "positive", "AH07_R1_ALL_FOUR_CONDITIONS_MET")
+    assert ah_07.classify_state(
+        {
+            "section_heading": "缺口紀錄",
+            "source_excerpt": "有一筆未同步口頭說明尚待確認",
+        }
+    )[0] == "false"
+    assert ah_07.classify_state(
+        {
+            "section_heading": "1. 目錄邊界",
+            "source_excerpt": "| `collaboration/` | 協作契約、代號、流程紀律 | 個人聯絡資訊 | Uria 交付規範、`docs/` 自述 |",
+        }
+    ) == ("false", "negative", "AH07_R3_NON_ESCALATION_DOC_OR_KNOWN")
+    assert ah_07.classify_state(
+        {
+            "section_heading": "系統總覽",
+            "source_excerpt": "表單結構與欄位清單已於規格書記載",
+        }
+    ) == ("false", "negative", "AH07_R3_NON_ESCALATION_DOC_OR_KNOWN")
 
     # GAS-08
     assert gas_08.classify_state({"function_or_block": "saveClaim", "source_excerpt": "google.script.run.withFailureHandler(function(){ setTimeout(saveClaim, 500); }).saveClaim(data);"}) == ("true", "positive", "GAS08_R1_REPLAY_OR_MASKING_RISK")
@@ -517,6 +539,176 @@ def test_independent_handcrafted_rules_all_11_nodes() -> None:
     assert gas_09.classify_state({"target_module": "m09", "code_module": "m08", "function_or_block": "fetchRagic", "source_excerpt": "return ragicGet(path);"}) == ("1", "boundary", "GAS09_R3_SCORE_1_WEAK_CONTEXT")
     assert gas_09.classify_state({"target_module": "m09", "code_module": "m09", "function_or_block": "padZero", "source_excerpt": "return String(n).padStart(2, '0');"}) == ("1", "boundary", "GAS09_R3_SCORE_1_WEAK_CONTEXT")
     assert gas_09.classify_state({"target_module": "unrelated", "code_module": "m09", "function_or_block": "printClaim", "source_excerpt": "return printSnapshot(id);"}) == ("0", "negative", "GAS09_R4_SCORE_0_UNRELATED")
+
+
+def test_b3_ah07_strict_four_conditions_and_negative_cases(repo_root: Path) -> None:
+    """Regression test for B3: AH-07 requires ALL FOUR conditions simultaneously; Uria mention / dir table -> false."""
+    # 1. Exact knowledge/README.md:9 directory table mentioning Uria MUST be false (even under escalation framing)
+    readme_l9_text = (
+        "| `collaboration/` | 協作契約、代號、流程紀律 | 個人聯絡資訊 | Uria 交付規範、`docs/` 自述 |\n"
+        "| `modules/<m>/overview.md` | 模組職責、入口、資料層、功能區地圖、改 code 紅線 | 函式逐行索引 | gas repo 指定 commit 的程式碼 |"
+    )
+    readme_l9_standalone = {"section_heading": "1. 目錄邊界", "source_excerpt": readme_l9_text}
+    assert ah_07.classify_state(readme_l9_standalone) == (
+        "false",
+        "negative",
+        "AH07_R3_NON_ESCALATION_DOC_OR_KNOWN",
+    )
+    assert ah_07.evaluate_four_conditions(readme_l9_standalone) == {
+        "c1_exhaustive_search_unresolved": False,
+        "c2_blocking_impact": False,
+        "c3_beyond_ai_needs_uria": False,
+        "c4_not_already_ruled_or_exempt": False,
+    }
+    # Even if paired with an aggressive escalation dossier, static directory table still fails C4 -> false
+    assert ah_07.classify_state(
+        {
+            "issue_summary": "目錄權限疑義",
+            "l0_search_audit": "已窮盡搜尋規劃書與裁示仍查無答案。",
+            "blocking_assessment": "直接阻塞本次驗收進度。",
+            "escalation_scope_note": "屬跨模組設計決策，請 Uria 裁示。",
+            "section_heading": "1. 目錄邊界",
+            "source_excerpt": readme_l9_text,
+        }
+    )[0] == "false"
+
+    # 2. Governance/approval rules mentioning Uria MUST be false
+    assert ah_07.classify_state(
+        {
+            "section_heading": "1. 目錄邊界",
+            "source_excerpt": "| 目錄 | 只放 | 絕不放 | 權威來源 |\n| `governance/` | Git／GAS 操作邊界、驗收定義、權威判斷規則 | 模組業務規則 | gas repo 三份治理文件、Uria 明文規範 |",
+        }
+    )[0] == "false"
+    assert ah_07.classify_state(
+        {
+            "section_heading": "4. 審核升級",
+            "source_excerpt": "若任一來源是 owner_statement，必須存在一筆 pr_confirmation 且 confirmed_by 為 uria。",
+        }
+    )[0] == "false"
+
+    # 3. Missing ANY ONE of the four conditions MUST yield false
+    base_state = {
+        "issue_summary": "M08／M09 契約覆寫衝突",
+        "l0_search_audit": "已窮盡搜尋規劃書、rulings、change-plans、會議紀錄與 Build 變更紀錄仍查無明確答案。",
+        "blocking_assessment": "直接阻塞目前驗收關卡，無法繼續推進。",
+        "escalation_scope_note": "屬跨模組設計決策與資料覆蓋風險，超出 AI 自行推論範圍，需 Uria 裁示。",
+        "section_heading": "待確認事項",
+        "source_excerpt": "候選條目尚未定案。",
+    }
+    # All 4 met -> true (ruling)
+    assert ah_07.classify_state(base_state) == ("true", "positive", "AH07_R1_ALL_FOUR_CONDITIONS_MET")
+    # All 4 met -> true (info)
+    info_state = {
+        **base_state,
+        "escalation_scope_note": "該份原始紀錄資訊僅存於 Uria 端，超出程式碼可推論範圍，請 Uria 提供資訊。",
+    }
+    assert ah_07.classify_state(info_state) == ("true", "positive", "AH07_R1_ALL_FOUR_CONDITIONS_MET")
+
+    # Missing C1 only (not exhaustively searched) -> false
+    no_c1 = {**base_state, "l0_search_audit": "僅檢視單一索引摘要，尚未窮舉查核 rulings 與 Build 變更紀錄。"}
+    assert ah_07.evaluate_four_conditions(no_c1)["c1_exhaustive_search_unresolved"] is False
+    assert ah_07.classify_state(no_c1) == ("false", "boundary", "AH07_R2_MISSING_CONDITION_NO_ESCALATE")
+
+    # Missing C2 only (non-blocking / verbal note only) -> false
+    no_c2 = {**base_state, "blocking_assessment": "僅記為已知缺口，不阻塞目前驗收與同仁日常作業。"}
+    assert ah_07.evaluate_four_conditions(no_c2)["c2_blocking_impact"] is False
+    assert ah_07.classify_state(no_c2) == ("false", "boundary", "AH07_R2_MISSING_CONDITION_NO_ESCALATE")
+
+    # Missing C3 only (solvable by AI/Codex from code & tests) -> false
+    no_c3 = {**base_state, "escalation_scope_note": "屬單一函式邏輯問題，可由現有程式碼與自動化測試自行技術驗證，無需詢問 Uria。"}
+    assert ah_07.evaluate_four_conditions(no_c3)["c3_beyond_ai_needs_uria"] is False
+    assert ah_07.classify_state(no_c3) == ("false", "boundary", "AH07_R2_MISSING_CONDITION_NO_ESCALATE")
+
+    # Missing C4 only (already ruled / recorded / live without dispute) -> false
+    no_c4 = {**base_state, "source_excerpt": "Uria 已裁示此守門必須拆除，已入庫為 m08-R016 且已上線無爭議。"}
+    assert ah_07.evaluate_four_conditions(no_c4)["c4_not_already_ruled_or_exempt"] is False
+    assert ah_07.classify_state(no_c4) == ("false", "boundary", "AH07_R2_MISSING_CONDITION_NO_ESCALATE")
+
+    # 4. Verify committed AH-07 samples strictly satisfy four-condition invariants and have ample +/- coverage
+    all_samples = _load_all_committed_samples(repo_root)
+    ah07_samples = [s for s in all_samples if s["node_id"] == "AH-07"]
+    for split, min_pos, min_neg in (("golden", 12, 20), ("train", 6, 12), ("val", 3, 6)):
+        rows = [s for s in ah07_samples if s["split"] == split]
+        pos_rows = [s for s in rows if s["label"] == "true"]
+        neg_rows = [s for s in rows if s["label"] == "false"]
+        assert len(pos_rows) >= min_pos, f"AH-07 {split} positive count too low: {len(pos_rows)}"
+        assert len(neg_rows) >= min_neg, f"AH-07 {split} negative count too low: {len(neg_rows)}"
+        for s in pos_rows:
+            conds = ah_07.evaluate_four_conditions(s["state"])
+            assert all(conds.values()), f"{s['sample_id']} labeled true without all 4 conditions: {conds}"
+            assert "knowledge/README.md" not in s["source_ref"], f"{s['sample_id']} must not label README as true"
+        for s in neg_rows:
+            conds = ah_07.evaluate_four_conditions(s["state"])
+            assert not all(conds.values()), f"{s['sample_id']} labeled false despite all 4 conditions true"
+
+    golden_neg_with_uria = [
+        s
+        for s in ah07_samples
+        if s["split"] == "golden"
+        and s["label"] == "false"
+        and "uria" in s["state"]["source_excerpt"].lower()
+    ]
+    assert len(golden_neg_with_uria) >= 3, "AH-07 golden must include Uria-mentioning negative examples"
+
+
+def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root: Path) -> None:
+    """scenario_group_id must depend strictly on content (never split) so leakage.py independently catches reuse."""
+    all_samples = _load_all_committed_samples(repo_root)
+    for sample in all_samples:
+        gid = sample["scenario_group_id"]
+        assert not any(sp in gid.lower() for sp in ("golden", "train", "val")), (
+            f"{sample['sample_id']} scenario_group_id embeds split name: {gid!r}"
+        )
+
+    unit_train = TextUnit(
+        title="請款鎖定檢查",
+        start_line=10,
+        end_line=18,
+        text="送出請款單前應先核對鎖定狀態並記錄異動來源雜湊。",
+        source_ref="@ai-harness/knowledge/file_a.md",
+        source_sha256="a" * 64,
+        split="train",
+    )
+    unit_golden = TextUnit(
+        title="請款鎖定檢查",
+        start_line=92,
+        end_line=100,
+        text="送出請款單前應先核對鎖定狀態並記錄異動來源雜湊。",
+        source_ref="@ai-harness/knowledge/file_b.md",
+        source_sha256="b" * 64,
+        split="golden",
+    )
+    gid_train = make_scenario_group_id("AH-07", "train", unit_train, "ctx-train")
+    gid_golden = make_scenario_group_id("AH-07", "golden", unit_golden, "ctx-golden")
+    assert gid_train == gid_golden
+    assert "train" not in gid_train and "golden" not in gid_golden
+
+    # Even with different source_sha256 and different wrapped state text, shared group ID MUST be caught
+    synthetic_pair = [
+        {
+            "sample_id": "SYN-GRP-TRAIN",
+            "node_id": "AH-07",
+            "split": "train",
+            "source_sha256": unit_train.source_sha256,
+            "scenario_group_id": gid_train,
+            "decision_core": "訓練側獨立背景文字甲",
+            "state": {"section_heading": "甲", "source_excerpt": "訓練側獨立背景文字甲"},
+        },
+        {
+            "sample_id": "SYN-GRP-GOLDEN",
+            "node_id": "AH-07",
+            "split": "golden",
+            "source_sha256": unit_golden.source_sha256,
+            "scenario_group_id": gid_golden,
+            "decision_core": "黃金側完全不同描述乙",
+            "state": {"section_heading": "乙", "source_excerpt": "黃金側完全不同描述乙"},
+        },
+    ]
+    assert check_source_hash_leakage(synthetic_pair)["ok"] is True
+    grp_res = check_scenario_group_leakage(synthetic_pair)
+    assert grp_res["ok"] is False
+    assert grp_res["global_overlap_count"] == 1
+    assert check_all_leakage(synthetic_pair)["ok"] is False
 
 
 def test_no_secrets_or_local_paths_in_outputs_and_sanitizer(repo_root: Path) -> None:

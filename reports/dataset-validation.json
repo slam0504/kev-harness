@@ -199,17 +199,17 @@
     },
     "AH-07": {
       "case_kind_distribution": {
-        "boundary": 40,
-        "negative": 20,
-        "positive": 20
+        "boundary": 27,
+        "negative": 26,
+        "positive": 27
       },
       "distinct_scenario_groups": 80,
-      "distinct_source_files": 10,
-      "distinct_source_sha256": 10,
+      "distinct_source_files": 9,
+      "distinct_source_sha256": 9,
       "golden_min_met": true,
       "label_distribution": {
-        "false": 40,
-        "true": 40
+        "false": 53,
+        "true": 27
       },
       "primitive": "noul",
       "source_refs": [
@@ -218,14 +218,13 @@
         "@ai-harness/docs/superpowers/specs/2026-09-05-uria-confirmations.md",
         "@ai-harness/knowledge/README.md",
         "@ai-harness/knowledge/collaboration/uria-qa-format.md",
-        "@ai-harness/knowledge/governance/acceptance.md",
         "@ai-harness/knowledge/modules/m08/overview.md",
         "@ai-harness/knowledge/modules/m08/plans-index.md",
         "@ai-harness/knowledge/modules/m09/overview.md",
         "@ai-harness/knowledge/modules/m09/plans-index.md"
       ],
       "source_role_distribution": {
-        "direct_decision_excerpt": 80
+        "paired_target_and_excerpt": 80
       },
       "splits": {
         "golden": 44,
@@ -512,8 +511,8 @@
     "paired_target_and_excerpt": "真實唯讀來源摘錄與各 split 互斥之查詢／BDD 目標情境配對，相關度分數由純確定性規則計算，零序號依賴。"
   },
   "source_role_distribution": {
-    "direct_decision_excerpt": 729,
-    "paired_target_and_excerpt": 168
+    "direct_decision_excerpt": 649,
+    "paired_target_and_excerpt": 248
   },
   "totals": {
     "all": 897,

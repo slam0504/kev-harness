@@ -61,11 +61,23 @@ def make_unit_key(unit: TextUnit) -> str:
     return f"{unit.source_sha256[:12]}:L{unit.start_line}-L{unit.end_line}"
 
 
-def make_scenario_group_id(node_id: str, split: str, unit: TextUnit, extra: str = "") -> str:
-    """Build a deterministic, split-disjoint scenario group identifier."""
-    digest_input = f"{unit.source_sha256}:{unit.title}:{unit.start_line}-{unit.end_line}:{extra}"
-    short_hash = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:10]
-    return f"{node_id}:{split}:{unit.source_sha256[:8]}:{short_hash}"
+def make_scenario_group_id(
+    node_id: str,
+    split: str,
+    unit: TextUnit,
+    extra: str = "",
+) -> str:
+    """Build a deterministic, content-derived scenario group ID independent of `split`.
+
+    `split` is kept only for call-site compatibility and is intentionally excluded from
+    both the hash input and returned identifier so identical content placed in different
+    splits resolves to the exact same `scenario_group_id` and is caught by `leakage.py`.
+    """
+    del split, extra
+    norm_content = normalize_for_similarity(f"{unit.title}\n{unit.text}")
+    digest_input = f"{node_id}:{norm_content}"
+    short_hash = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:12]
+    return f"{node_id}:grp:{short_hash}"
 
 
 def _shingle_pair(candidate: CandidateSample) -> tuple[frozenset[str], frozenset[str]]:
