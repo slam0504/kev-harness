@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import pickle
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -2363,3 +2364,348 @@ def test_peft_model_card_guard_blocks_template_readme_while_scanner_still_reject
             allowed_scratch_root=scratch_root,
             repo_root=repo_root,
         )
+
+
+def test_scan_pytorch_zip_head_pt_ignores_tensor_blobs_and_blocks_tainted_metadata(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    scratch_root = tmp_path / ".scratch"
+    home_prefix = "/" + "Users/"
+    tainted_path = home_prefix + "alice/secret"
+    tainted_email = "analyst" + "@" + "example.com"
+    accidental_float_email = ("fp32" + "@" + "w.bin").encode("ascii")
+
+    # 1. Clean PyTorch ZIP with archive/data.pkl + archive/version + archive/byteorder + archive/data/0
+    #    where archive/data/0 contains raw bytes that accidentally match SEC003 email format -> 0 findings.
+    clean_dir = scratch_root / "ckpt_pytorch_zip_clean"
+    _write_fake_checkpoint_artifacts(clean_dir)
+    with zipfile.ZipFile(clean_dir / "head.pt", "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/data.pkl", pickle.dumps({"base": PINNED_BASE_MODEL, "r": 16}, protocol=4))
+        zf.writestr("archive/version", "3\n")
+        zf.writestr("archive/byteorder", "little")
+        zf.writestr("archive/constants.pkl", pickle.dumps({"ok": True}, protocol=4))
+        zf.writestr("archive/data/0", b"\x00\x00\x80\x3f" + accidental_float_email + b"\x00\x00\x00\x40")
+        zf.writestr("archive/data/12", b"\x01\x02\x03\x04" + accidental_float_email + b"\x05\x06\x07\x08")
+
+    scanned = _scan_all_checkpoint_artifacts(
+        clean_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+    )
+    assert any(p.endswith("head.pt") for p in scanned)
+
+    # 2. Tainted archive/data.pkl (both ZIP_STORED and ZIP_DEFLATED) containing SEC004 local path or SEC003 email
+    #    must always raise ValueError.
+    for compress_mode, compression in (("stored", zipfile.ZIP_STORED), ("deflated", zipfile.ZIP_DEFLATED)):
+        for rule_id, secret_val in (("SEC004", tainted_path), ("SEC003", tainted_email)):
+            tainted_dir = scratch_root / f"ckpt_pytorch_zip_{compress_mode}_{rule_id.lower()}"
+            _write_fake_checkpoint_artifacts(tainted_dir)
+            with zipfile.ZipFile(tainted_dir / "head.pt", "w", compression=compression) as zf:
+                zf.writestr(
+                    "archive/data.pkl",
+                    pickle.dumps({"base": PINNED_BASE_MODEL, "leaked": secret_val}, protocol=4),
+                )
+                zf.writestr("archive/version", "3\n")
+                zf.writestr("archive/data/0", b"\x00\x00\x80\x3f\x00\x00\x00\x40")
+            with pytest.raises(ValueError, match=rule_id):
+                _scan_all_checkpoint_artifacts(
+                    tainted_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+                )
+
+    # 3. Non-data/<digits> member (e.g. archive/version or archive/constants.pkl) is still scanned
+    meta_dir = scratch_root / "ckpt_pytorch_zip_tainted_constants"
+    _write_fake_checkpoint_artifacts(meta_dir)
+    with zipfile.ZipFile(meta_dir / "head.pt", "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/data.pkl", pickle.dumps({"base": PINNED_BASE_MODEL}, protocol=4))
+        zf.writestr("archive/constants.pkl", pickle.dumps({"owner": tainted_email}, protocol=4))
+        zf.writestr("archive/data/0", b"\x00\x00\x80\x3f")
+    with pytest.raises(ValueError, match="SEC003"):
+        _scan_all_checkpoint_artifacts(
+            meta_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+        )
+
+    # 4. Duplicate ZIP member names (first tainted with SEC004, second clean) must not mask earlier payload
+    for compress_mode, compression in (("stored", zipfile.ZIP_STORED), ("deflated", zipfile.ZIP_DEFLATED)):
+        dup_dir = scratch_root / f"ckpt_pytorch_zip_dup_{compress_mode}"
+        _write_fake_checkpoint_artifacts(dup_dir)
+        with zipfile.ZipFile(dup_dir / "head.pt", "w", compression=compression) as zf:
+            zf.writestr(
+                "archive/data.pkl",
+                pickle.dumps({"base": PINNED_BASE_MODEL, "leaked": tainted_path}, protocol=4),
+            )
+            zf.writestr(
+                "archive/data.pkl",
+                pickle.dumps({"base": PINNED_BASE_MODEL, "ok": True}, protocol=4),
+            )
+            zf.writestr("archive/data/0", b"\x00\x00\x80\x3f")
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                dup_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )
+
+
+def test_scan_pytorch_zip_blocks_zip_container_metadata_and_allows_clean_tensors(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    scratch_root = tmp_path / ".scratch"
+    home_prefix = "/" + "Users/"
+    tainted_path = home_prefix + "alice/secret"
+    tainted_bytes = tainted_path.encode("utf-8")
+    tainted_extra = struct.pack("<HH", 0x9999, len(tainted_bytes)) + tainted_bytes
+    accidental_tensor_email = ("a" + "@" + "b.cd").encode("ascii")
+    clean_pkl = pickle.dumps({"base": PINNED_BASE_MODEL, "r": 16}, protocol=4)
+
+    def _assert_valid_zip(zip_path: Path) -> None:
+        with zipfile.ZipFile(zip_path, "r") as check_zf:
+            assert check_zf.testzip() is None
+
+    for compress_mode, compression in (("stored", zipfile.ZIP_STORED), ("deflated", zipfile.ZIP_DEFLATED)):
+        # 1. Clean PyTorch ZIP (only archive/data/0 tensor bytes contain accidental email-shaped bytes) passes with 0 findings.
+        clean_dir = scratch_root / f"ckpt_meta_clean_{compress_mode}"
+        _write_fake_checkpoint_artifacts(clean_dir)
+        clean_pt = clean_dir / "head.pt"
+        with zipfile.ZipFile(clean_pt, "w", compression=compression) as zf:
+            zf.writestr(zipfile.ZipInfo("archive/"), b"")
+            zf.writestr("archive/data.pkl", clean_pkl)
+            zf.writestr("archive/version", "3\n")
+            zf.writestr("archive/data/0", b"\x00\x00\x80\x3f" + accidental_tensor_email + b"\x00\x00\x00\x40")
+        _assert_valid_zip(clean_pt)
+        scanned = _scan_all_checkpoint_artifacts(
+            clean_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+        )
+        assert any(p.endswith("head.pt") for p in scanned)
+
+        # 2. Archive comment (`zf.comment`) containing SEC004 is blocked.
+        arch_comment_dir = scratch_root / f"ckpt_meta_arch_comment_{compress_mode}"
+        _write_fake_checkpoint_artifacts(arch_comment_dir)
+        arch_comment_pt = arch_comment_dir / "head.pt"
+        with zipfile.ZipFile(arch_comment_pt, "w", compression=compression) as zf:
+            zf.writestr("archive/data.pkl", clean_pkl)
+            zf.writestr("archive/version", "3\n")
+            zf.writestr("archive/data/0", b"\x00\x00\x80\x3f")
+            zf.comment = tainted_bytes
+        _assert_valid_zip(arch_comment_pt)
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                arch_comment_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )
+
+        # 3. Entry comment (`info.comment`) on tensor member `archive/data/0` is blocked.
+        tensor_comment_dir = scratch_root / f"ckpt_meta_tensor_comment_{compress_mode}"
+        _write_fake_checkpoint_artifacts(tensor_comment_dir)
+        tensor_comment_pt = tensor_comment_dir / "head.pt"
+        with zipfile.ZipFile(tensor_comment_pt, "w", compression=compression) as zf:
+            zf.writestr("archive/data.pkl", clean_pkl)
+            zf.writestr("archive/version", "3\n")
+            tensor_info = zipfile.ZipInfo("archive/data/0")
+            tensor_info.compress_type = compression
+            tensor_info.comment = tainted_bytes
+            zf.writestr(tensor_info, b"\x00\x00\x80\x3f")
+        _assert_valid_zip(tensor_comment_pt)
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                tensor_comment_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )
+
+        # 4. Entry comment (`info.comment`) on directory entry `archive/` is blocked.
+        dir_comment_dir = scratch_root / f"ckpt_meta_dir_comment_{compress_mode}"
+        _write_fake_checkpoint_artifacts(dir_comment_dir)
+        dir_comment_pt = dir_comment_dir / "head.pt"
+        with zipfile.ZipFile(dir_comment_pt, "w", compression=compression) as zf:
+            dir_info = zipfile.ZipInfo("archive/")
+            dir_info.comment = tainted_bytes
+            zf.writestr(dir_info, b"")
+            zf.writestr("archive/data.pkl", clean_pkl)
+            zf.writestr("archive/data/0", b"\x00\x00\x80\x3f")
+        _assert_valid_zip(dir_comment_pt)
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                dir_comment_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )
+
+        # 5. Entry extra (`info.extra`) containing SEC004 on tensor member `archive/data/0` is blocked.
+        tensor_extra_dir = scratch_root / f"ckpt_meta_tensor_extra_{compress_mode}"
+        _write_fake_checkpoint_artifacts(tensor_extra_dir)
+        tensor_extra_pt = tensor_extra_dir / "head.pt"
+        with zipfile.ZipFile(tensor_extra_pt, "w", compression=compression) as zf:
+            zf.writestr("archive/data.pkl", clean_pkl)
+            zf.writestr("archive/version", "3\n")
+            tensor_info = zipfile.ZipInfo("archive/data/0")
+            tensor_info.compress_type = compression
+            tensor_info.extra = tainted_extra
+            zf.writestr(tensor_info, b"\x00\x00\x80\x3f")
+        _assert_valid_zip(tensor_extra_pt)
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                tensor_extra_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )
+
+        # 6. Entry extra (`info.extra`) containing SEC004 on metadata member `archive/version` is blocked.
+        meta_extra_dir = scratch_root / f"ckpt_meta_version_extra_{compress_mode}"
+        _write_fake_checkpoint_artifacts(meta_extra_dir)
+        meta_extra_pt = meta_extra_dir / "head.pt"
+        with zipfile.ZipFile(meta_extra_pt, "w", compression=compression) as zf:
+            zf.writestr("archive/data.pkl", clean_pkl)
+            ver_info = zipfile.ZipInfo("archive/version")
+            ver_info.compress_type = compression
+            ver_info.extra = tainted_extra
+            zf.writestr(ver_info, b"3\n")
+            zf.writestr("archive/data/0", b"\x00\x00\x80\x3f")
+        _assert_valid_zip(meta_extra_pt)
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                meta_extra_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )
+
+        # 7. Directory entry filename (`info.filename`) containing SEC004 is blocked.
+        dir_name_dir = scratch_root / f"ckpt_meta_dir_name_{compress_mode}"
+        _write_fake_checkpoint_artifacts(dir_name_dir)
+        dir_name_pt = dir_name_dir / "head.pt"
+        with zipfile.ZipFile(dir_name_pt, "w", compression=compression) as zf:
+            zf.writestr(zipfile.ZipInfo("archive" + tainted_path + "/"), b"")
+            zf.writestr("archive/data.pkl", clean_pkl)
+            zf.writestr("archive/data/0", b"\x00\x00\x80\x3f")
+        _assert_valid_zip(dir_name_pt)
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                dir_name_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )
+
+        # 8. Non-PyTorch ZIP archive/entry metadata (`zf.comment`, `info.comment`, `info.extra`) is also blocked.
+        for field_name in ("archive_comment", "entry_comment", "entry_extra"):
+            non_pt_dir = scratch_root / f"ckpt_non_pt_{field_name}_{compress_mode}"
+            _write_fake_checkpoint_artifacts(non_pt_dir)
+            non_pt_path = non_pt_dir / "head.pt"
+            with zipfile.ZipFile(non_pt_path, "w", compression=compression) as zf:
+                entry = zipfile.ZipInfo("payload.bin")
+                entry.compress_type = compression
+                if field_name == "entry_comment":
+                    entry.comment = tainted_bytes
+                elif field_name == "entry_extra":
+                    entry.extra = tainted_extra
+                zf.writestr(entry, b"clean-payload")
+                if field_name == "archive_comment":
+                    zf.comment = tainted_bytes
+            _assert_valid_zip(non_pt_path)
+            with pytest.raises(ValueError, match="SEC004"):
+                _scan_all_checkpoint_artifacts(
+                    non_pt_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+                )
+
+
+def test_scan_pytorch_zip_blocks_local_header_extra_preamble_and_trailing_bytes(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    scratch_root = tmp_path / ".scratch"
+    home_prefix = "/" + "Users/"
+    tainted_path = home_prefix + "alice/secret"
+    tainted_bytes = tainted_path.encode("utf-8")
+    tainted_extra = struct.pack("<HH", 0x9999, len(tainted_bytes)) + tainted_bytes
+    clean_extra = struct.pack("<HH", 0x9999, len(tainted_bytes)) + (b"x" * len(tainted_bytes))
+    accidental_tensor_email = ("a" + "@" + "b.cd").encode("ascii")
+    tensor_payload = b"\x00\x00\x80\x3f" + accidental_tensor_email + b"\x00\x00\x00\x40"
+    clean_pkl = pickle.dumps({"base": PINNED_BASE_MODEL, "r": 16}, protocol=4)
+
+    def _build_pytorch_zip_bytes(
+        compression: int,
+        *,
+        extra_member: str | None = None,
+        extra_bytes: bytes = b"",
+    ) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=compression) as zf:
+            pkl_info = zipfile.ZipInfo("archive/data.pkl")
+            pkl_info.compress_type = compression
+            if extra_member == "archive/data.pkl":
+                pkl_info.extra = extra_bytes
+            zf.writestr(pkl_info, clean_pkl)
+
+            ver_info = zipfile.ZipInfo("archive/version")
+            ver_info.compress_type = compression
+            zf.writestr(ver_info, b"3\n")
+
+            tensor_info = zipfile.ZipInfo("archive/data/0")
+            tensor_info.compress_type = compression
+            if extra_member == "archive/data/0":
+                tensor_info.extra = extra_bytes
+            zf.writestr(tensor_info, tensor_payload)
+        return buf.getvalue()
+
+    def _patch_only_local_header_extra(
+        zip_bytes: bytes,
+        member_name: str,
+        replacement_extra: bytes,
+    ) -> bytes:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            info = zf.getinfo(member_name)
+            offset = info.header_offset
+        assert zip_bytes[offset : offset + 4] == b"PK\x03\x04"
+        local_fname_len, local_extra_len = struct.unpack_from("<HH", zip_bytes, offset + 26)
+        assert local_extra_len == len(replacement_extra)
+        extra_start = offset + 30 + local_fname_len
+        patched = bytearray(zip_bytes)
+        patched[extra_start : extra_start + local_extra_len] = replacement_extra
+        return bytes(patched)
+
+    for compress_mode, compression in (("stored", zipfile.ZIP_STORED), ("deflated", zipfile.ZIP_DEFLATED)):
+        # 1. Control: clean PyTorch ZIP with clean local extra + accidental email-shaped bytes inside tensor payload -> 0 findings.
+        clean_dir = scratch_root / f"ckpt_local_hdr_clean_{compress_mode}"
+        _write_fake_checkpoint_artifacts(clean_dir)
+        clean_pt = clean_dir / "head.pt"
+        clean_zip_bytes = _build_pytorch_zip_bytes(
+            compression,
+            extra_member="archive/data/0",
+            extra_bytes=clean_extra,
+        )
+        clean_pt.write_bytes(clean_zip_bytes)
+        with zipfile.ZipFile(clean_pt, "r") as check_zf:
+            assert check_zf.testzip() is None
+            assert check_zf.read("archive/data.pkl") == clean_pkl
+        scanned = _scan_all_checkpoint_artifacts(
+            clean_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+        )
+        assert any(p.endswith("head.pt") for p in scanned)
+
+        # 2. Adversarial B1 cases (4 total: archive/data.pkl & archive/data/0 x STORED & DEFLATED):
+        #    ONLY local header `extra` carries SEC004 while central directory `extra` stays clean.
+        for member_label, member_name in (("data_pkl", "archive/data.pkl"), ("tensor_0", "archive/data/0")):
+            base_bytes = _build_pytorch_zip_bytes(
+                compression,
+                extra_member=member_name,
+                extra_bytes=clean_extra,
+            )
+            patched_bytes = _patch_only_local_header_extra(base_bytes, member_name, tainted_extra)
+            case_dir = scratch_root / f"ckpt_local_extra_{member_label}_{compress_mode}"
+            _write_fake_checkpoint_artifacts(case_dir)
+            case_pt = case_dir / "head.pt"
+            case_pt.write_bytes(patched_bytes)
+            with zipfile.ZipFile(case_pt, "r") as check_zf:
+                assert check_zf.testzip() is None
+                assert check_zf.getinfo(member_name).extra == clean_extra
+                assert check_zf.read("archive/data.pkl") == clean_pkl
+            with pytest.raises(ValueError, match="SEC004"):
+                _scan_all_checkpoint_artifacts(
+                    case_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+                )
+
+        # 3. ZIP preamble bytes containing SEC004 before first local header must be blocked.
+        preamble_dir = scratch_root / f"ckpt_zip_preamble_{compress_mode}"
+        _write_fake_checkpoint_artifacts(preamble_dir)
+        preamble_pt = preamble_dir / "head.pt"
+        preamble_pt.write_bytes(tainted_bytes + b"\n" + clean_zip_bytes)
+        with zipfile.ZipFile(preamble_pt, "r") as check_zf:
+            assert check_zf.testzip() is None
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                preamble_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )
+
+        # 4. ZIP trailing bytes containing SEC004 after EOCD must be blocked.
+        trailing_dir = scratch_root / f"ckpt_zip_trailing_{compress_mode}"
+        _write_fake_checkpoint_artifacts(trailing_dir)
+        trailing_pt = trailing_dir / "head.pt"
+        trailing_pt.write_bytes(clean_zip_bytes + b"\n" + tainted_bytes)
+        with zipfile.ZipFile(trailing_pt, "r") as check_zf:
+            assert check_zf.testzip() is None
+        with pytest.raises(ValueError, match="SEC004"):
+            _scan_all_checkpoint_artifacts(
+                trailing_dir, allowed_scratch_root=scratch_root, repo_root=repo_root
+            )

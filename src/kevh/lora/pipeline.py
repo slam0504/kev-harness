@@ -56,6 +56,9 @@ _MAX_SCANNABLE_BINARY_BYTES = 10 * 1024 * 1024
 _MAX_SAFETENSORS_HEADER_BYTES = 4 * 1024 * 1024
 _ASCII_PRINTABLE_RUN_RE = re.compile(rb"[\x20-\x7e]{4,}")
 _CONTROL_BYTES_SPLIT_RE = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]+")
+_PYTORCH_ZIP_DATA_PKL_RE = re.compile(r"^[^/]+/data\.pkl$")
+_PYTORCH_ZIP_TENSOR_BLOB_RE = re.compile(r"^[^/]+/data/[0-9]+$")
+_MAX_PYTORCH_ZIP_MEMBER_BYTES = 256 * 1024 * 1024
 _DEFAULT_READY_TIMEOUT_SECONDS = 60.0
 _DEFAULT_INFER_TIMEOUT_SECONDS = 1800.0
 
@@ -229,24 +232,168 @@ def _extract_scannable_text_from_bytes(raw_bytes: bytes) -> str:
     return "\n".join(chunks)
 
 
+def _append_scannable_bytes(parts: list[str], raw_bytes: bytes) -> None:
+    """Append extracted printable/UTF-8 text from raw bytes when non-empty."""
+    if not raw_bytes:
+        return
+    extracted = _extract_scannable_text_from_bytes(raw_bytes)
+    if extracted:
+        parts.append(extracted)
+
+
+def _append_zip_entry_metadata(parts: list[str], info: zipfile.ZipInfo) -> None:
+    """Append scannable ZIP entry header metadata (filename, comment, extra) without reading payload bytes."""
+    if info.filename:
+        parts.append(info.filename)
+    _append_scannable_bytes(parts, info.comment)
+    _append_scannable_bytes(parts, info.extra)
+
+
+def _compute_zip_entry_bounds(
+    raw_bytes: bytes,
+    info: zipfile.ZipInfo,
+) -> tuple[int, int, int] | None:
+    """Return (header_start, payload_start, payload_end) for a valid local ZIP header, else None."""
+    raw_len = len(raw_bytes)
+    offset = info.header_offset
+    if offset < 0 or offset + 30 > raw_len:
+        return None
+    if raw_bytes[offset : offset + 4] != b"PK\x03\x04":
+        return None
+    local_fname_len, local_extra_len = struct.unpack_from("<HH", raw_bytes, offset + 26)
+    payload_start = offset + 30 + local_fname_len + local_extra_len
+    if info.compress_size < 0:
+        return None
+    payload_end = payload_start + info.compress_size
+    if not (0 <= payload_start <= payload_end <= raw_len):
+        return None
+    return (offset, payload_start, payload_end)
+
+
+def _extract_pytorch_zip_non_tensor_bytes(
+    raw_bytes: bytes,
+    zf: zipfile.ZipFile,
+    infos: Sequence[zipfile.ZipInfo],
+) -> bytes:
+    """Return raw ZIP bytes with only validated, non-overlapping pure tensor payloads masked out."""
+    raw_len = len(raw_bytes)
+    cd_start = getattr(zf, "start_dir", None)
+    cd_limit = cd_start if isinstance(cd_start, int) and 0 <= cd_start <= raw_len else raw_len
+
+    all_bounds = [_compute_zip_entry_bounds(raw_bytes, info) for info in infos]
+    masked_ranges: list[tuple[int, int]] = []
+
+    for idx, (info, bounds) in enumerate(zip(infos, all_bounds)):
+        if info.is_dir() or not _PYTORCH_ZIP_TENSOR_BLOB_RE.match(info.filename):
+            continue
+        if bounds is None:
+            continue
+        header_start, payload_start, payload_end = bounds
+        if payload_start >= payload_end or payload_end > cd_limit:
+            continue
+
+        # Verify local header filename matches central directory filename (fail-closed on mismatch).
+        local_fname_len = struct.unpack_from("<H", raw_bytes, header_start + 26)[0]
+        local_fname_bytes = raw_bytes[header_start + 30 : header_start + 30 + local_fname_len]
+        encoding = "utf-8" if (info.flag_bits & 0x800) else "cp437"
+        try:
+            expected_fname_bytes = info.filename.encode(encoding)
+        except UnicodeEncodeError:
+            continue
+        if local_fname_bytes != expected_fname_bytes:
+            continue
+
+        # Refuse masking if this tensor payload overlaps any other entry's local header or payload.
+        has_overlap = False
+        for other_idx, (other_info, other_bounds) in enumerate(zip(infos, all_bounds)):
+            if other_idx == idx:
+                continue
+            if other_bounds is not None:
+                other_start, _, other_end = other_bounds
+                if payload_start < other_end and other_start < payload_end:
+                    has_overlap = True
+                    break
+            elif payload_start <= other_info.header_offset < payload_end:
+                has_overlap = True
+                break
+        if has_overlap:
+            continue
+
+        masked_ranges.append((payload_start, payload_end))
+
+    if not masked_ranges:
+        return raw_bytes
+
+    masked_ranges.sort()
+    segments: list[bytes] = []
+    cursor = 0
+    for start, end in masked_ranges:
+        if start < cursor:
+            return raw_bytes
+        if cursor < start:
+            segments.append(raw_bytes[cursor:start])
+        cursor = end
+    if cursor < raw_len:
+        segments.append(raw_bytes[cursor:])
+    return b"\n".join(segments)
+
+
 def _extract_checkpoint_binary_text(path: Path) -> str:
     """Extract scannable text from `head.pt` or other binary checkpoint artifacts (including ZIP members)."""
     raw_bytes = path.read_bytes()
-    parts: list[str] = [_extract_scannable_text_from_bytes(raw_bytes)]
     if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-                for info in zf.infolist():
+                infos = zf.infolist()
+                is_pytorch_zip = any(
+                    not info.is_dir() and _PYTORCH_ZIP_DATA_PKL_RE.match(info.filename)
+                    for info in infos
+                )
+                if is_pytorch_zip:
+                    masked_container_bytes = _extract_pytorch_zip_non_tensor_bytes(
+                        raw_bytes,
+                        zf,
+                        infos,
+                    )
+                    parts: list[str] = []
+                    _append_scannable_bytes(parts, masked_container_bytes)
+                    _append_scannable_bytes(parts, zf.comment)
+                    for info in infos:
+                        _append_zip_entry_metadata(parts, info)
+                        if info.is_dir():
+                            continue
+                        if _PYTORCH_ZIP_TENSOR_BLOB_RE.match(info.filename):
+                            continue
+                        if info.file_size > _MAX_PYTORCH_ZIP_MEMBER_BYTES:
+                            raise ValueError(
+                                f"Checkpoint ZIP member {info.filename!r} exceeds maximum scannable "
+                                f"size ({info.file_size} > {_MAX_PYTORCH_ZIP_MEMBER_BYTES} bytes)"
+                            )
+                        member_bytes = zf.read(info)
+                        if len(member_bytes) > _MAX_PYTORCH_ZIP_MEMBER_BYTES:
+                            raise ValueError(
+                                f"Checkpoint ZIP member {info.filename!r} decompressed size exceeds "
+                                f"maximum scannable size ({len(member_bytes)} > {_MAX_PYTORCH_ZIP_MEMBER_BYTES} bytes)"
+                            )
+                        _append_scannable_bytes(parts, member_bytes)
+                    return "\n".join(parts)
+
+                parts = [_extract_scannable_text_from_bytes(raw_bytes)]
+                _append_scannable_bytes(parts, zf.comment)
+                for info in infos:
+                    _append_zip_entry_metadata(parts, info)
                     if info.is_dir():
                         continue
                     if info.file_size > _MAX_SCANNABLE_BINARY_BYTES:
                         continue
                     if info.compress_type != zipfile.ZIP_STORED:
-                        member_bytes = zf.read(info.filename)
-                        parts.append(_extract_scannable_text_from_bytes(member_bytes))
+                        member_bytes = zf.read(info)
+                        _append_scannable_bytes(parts, member_bytes)
+                return "\n".join(part for part in parts if part)
         except zipfile.BadZipFile:
             pass
-    return "\n".join(part for part in parts if part)
+
+    return _extract_scannable_text_from_bytes(raw_bytes)
 
 
 def _extract_safetensors_header_text(path: Path) -> str:
