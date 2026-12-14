@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "forbidden_path_globs": [
+    "data/golden/GAS-*.jsonl",
+    "data/golden/AH-*.jsonl",
+    "data/golden/all.jsonl",
+    "data/lora/*",
+    "docs/gas-review-pr-kev-spec.md",
+    "scripts/spec_checks/gas_review_pr.py",
+    "reports/ruling-audit-pack.*",
+    "reports/human-audit-sheet.csv",
+    "reports/phase1-*.json",
+    "reports/phase1-*.md",
+    "reports/l2-baseline-benchmark.*",
+    "reports/dataset-validation.json",
+    "config/*.local.json",
+    ".private/**"
+  ],
+  "forbidden_terms": [
+    "gas-modules-private",
+    "請款鎖",
+    "請款核准",
+    "請款寫入鎖",
+    "enforceActionPermission_",
+    "M8_ACTION_PERM_MAP",
+    "M09_CWR2_",
+    "_m09AcquireClaimWriteFence_",
+    "ai-spikes-2026q4",
+    "external/ai-harness",
+    "external/gas-modules-private"
+  ],
+  "term_scan_exclude_paths": [
+    "config/public_boundary.json",
+    "scripts/check_public_boundary.py",
+    "tests/test_public_boundary.py"
+  ]
+}
