@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -410,10 +411,18 @@ def test_checkpoint_resume_rejects_mismatched_provenance(
         assert expected_sha != "0" * 64
 
 
+def _snapshot_bytes(path: Path) -> bytes | None:
+    return path.read_bytes() if path.exists() else None
+
+
 def test_dry_run_cli_does_not_call_external_cli_or_write_prod_report(tmp_path: Path) -> None:
-    records = _all_11_l1_samples(22)
-    input_file = tmp_path / "syn22.jsonl"
-    _write_jsonl(input_file, records)
+    prod_json = _REPO_ROOT / "reports" / "l2-baseline-benchmark.json"
+    prod_md = _REPO_ROOT / "reports" / "l2-baseline-benchmark.md"
+    before_json = _snapshot_bytes(prod_json)
+    before_md = _snapshot_bytes(prod_md)
+
+    tmp_out_json = tmp_path / "l2-baseline-benchmark.json"
+    tmp_out_md = tmp_path / "l2-baseline-benchmark.md"
 
     proc = subprocess.run(
         [
@@ -421,7 +430,11 @@ def test_dry_run_cli_does_not_call_external_cli_or_write_prod_report(tmp_path: P
             str(_RUN_SCRIPT),
             "--dry-run",
             "--input",
-            str(input_file),
+            "data/golden/all.jsonl",
+            "--output-json",
+            str(tmp_out_json),
+            "--output-md",
+            str(tmp_out_md),
             "--executor",
             "codex",
         ],
@@ -432,7 +445,83 @@ def test_dry_run_cli_does_not_call_external_cli_or_write_prod_report(tmp_path: P
     )
     assert proc.returncode == 0, proc.stderr
     assert "DRY-RUN" in proc.stdout
-    assert not (_REPO_ROOT / "reports" / "l2-baseline-benchmark.json").exists()
+    assert not tmp_out_json.exists()
+    assert not tmp_out_md.exists()
+    assert _snapshot_bytes(prod_json) == before_json
+    assert _snapshot_bytes(prod_md) == before_md
+
+
+def test_dry_run_cli_preserves_existing_output_file(tmp_path: Path) -> None:
+    existing_report = tmp_path / "existing_report.json"
+    sentinel_bytes = b'{"sentinel": "must-stay-untouched-in-dry-run", "count": 123}\n'
+    existing_report.write_bytes(sentinel_bytes)
+
+    prod_json = _REPO_ROOT / "reports" / "l2-baseline-benchmark.json"
+    prod_md = _REPO_ROOT / "reports" / "l2-baseline-benchmark.md"
+    before_json = _snapshot_bytes(prod_json)
+    before_md = _snapshot_bytes(prod_md)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_RUN_SCRIPT),
+            "--dry-run",
+            "--output-json",
+            str(existing_report),
+        ],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "DRY-RUN" in proc.stdout
+    assert existing_report.read_bytes() == sentinel_bytes
+    assert _snapshot_bytes(prod_json) == before_json
+    assert _snapshot_bytes(prod_md) == before_md
+
+
+def _load_run_l2_cli_module():
+    spec = importlib.util.spec_from_file_location("run_l2_baseline_mod", _RUN_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_dry_run_default_report_path_when_l2_report_already_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli_mod = _load_run_l2_cli_module()
+
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    default_json = reports_dir / "l2-baseline-benchmark.json"
+    default_md = reports_dir / "l2-baseline-benchmark.md"
+
+    sentinel_json = b'{"sentinel": "default-l2-json-must-stay-untouched", "n": 497}\n'
+    sentinel_md = b"# L2 Baseline Benchmark Sentinel\nMust stay untouched on dry-run.\n"
+    default_json.write_bytes(sentinel_json)
+    default_md.write_bytes(sentinel_md)
+    assert default_json.exists()
+    assert default_md.exists()
+
+    monkeypatch.setattr(cli_mod, "_REPO_ROOT", tmp_path)
+    assert cli_mod._resolve_path("reports/l2-baseline-benchmark.json") == default_json
+    assert cli_mod._resolve_path("reports/l2-baseline-benchmark.md") == default_md
+
+    rc = cli_mod.main(
+        ["--dry-run", "--input", str(_REPO_ROOT / "data" / "golden" / "all.jsonl")]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "DRY-RUN" in captured.out
+    assert default_json.exists()
+    assert default_md.exists()
+    assert default_json.read_bytes() == sentinel_json
+    assert default_md.read_bytes() == sentinel_md
 
 
 def test_verifier_passes_valid_497_and_rejects_contract_violations(tmp_path: Path) -> None:
