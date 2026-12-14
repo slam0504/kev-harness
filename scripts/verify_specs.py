@@ -4,10 +4,9 @@
 from __future__ import annotations
 
 import argparse
-import importlib
+import inspect
 import json
 from pathlib import Path
-import re
 import sys
 from typing import Any, Sequence
 
@@ -19,7 +18,15 @@ for _extra_dir in (str(_SCRIPTS_DIR), str(_SRC_DIR)):
     if _extra_dir not in sys.path:
         sys.path.insert(0, _extra_dir)
 
-_SPEC_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+from kevh import overlay, registry  # noqa: E402
+from spec_checks import _common  # noqa: E402
+
+
+def _resolve_repo_root() -> Path:
+    try:
+        return registry.find_repo_root()
+    except FileNotFoundError:
+        return _REPO_ROOT
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -29,13 +36,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--spec",
-        required=True,
-        help="Specification checker name (e.g. workflow-rag -> spec_checks/workflow_rag.py).",
+        default="all",
+        help=(
+            "Specification checker name (e.g. workflow-rag), or 'all' (default) "
+            "to run all active checkers."
+        ),
     )
     parser.add_argument(
         "--doc",
         default=None,
-        help="Optional Markdown spec path override (useful for fixture tests).",
+        help="Optional Markdown spec path override (useful for fixture tests; single --spec only).",
     )
     parser.add_argument(
         "--json",
@@ -46,30 +56,108 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_checker(spec_name: str) -> Any:
-    if not _SPEC_NAME_RE.match(spec_name):
-        raise ValueError(f"Invalid --spec name: {spec_name!r}")
-    module_short = spec_name.replace("-", "_")
-    if module_short.startswith("_"):
-        raise ValueError(f"Invalid --spec name: {spec_name!r}")
-    module_path = _SCRIPTS_DIR / "spec_checks" / f"{module_short}.py"
-    if not module_path.is_file():
-        raise LookupError(
-            f"Unknown spec checker {spec_name!r} (expected {module_path.relative_to(_REPO_ROOT)})"
+def _load_checker(spec_name: str, *, repo_root: Path | None = None) -> Any:
+    return _common.load_spec_checker(spec_name, repo_root=repo_root)
+
+
+def _invoke_check(
+    check_fn: Any,
+    *,
+    doc_path: Path | None,
+    repo_root: Path,
+) -> dict[str, Any]:
+    sig = inspect.signature(check_fn)
+    params = sig.parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    kwargs: dict[str, Any] = {"doc_path": doc_path}
+    if "repo_root" in params or accepts_kwargs:
+        kwargs["repo_root"] = repo_root
+    result = check_fn(**kwargs)
+    if not isinstance(result, dict):
+        raise ValueError(f"Spec checker must return dict, got {type(result).__name__}")
+    return result
+
+
+def _print_single_human_result(spec_name: str, result: dict[str, Any]) -> None:
+    ok = bool(result.get("ok"))
+    errors = list(result.get("errors") or ())
+    if ok:
+        print(
+            f"[OK] Spec '{spec_name}' passed "
+            f"({result.get('refs_checked', 0)} ref(s), "
+            f"{result.get('nodes_checked', 0)} node(s))."
         )
-    mod = importlib.import_module(f"spec_checks.{module_short}")
-    check_fn = getattr(mod, "check", None)
-    if not callable(check_fn):
-        raise LookupError(f"Spec checker module 'spec_checks.{module_short}' lacks callable check()")
-    return check_fn
+    else:
+        for err in errors:
+            print(f"[FAIL] {err}", file=sys.stderr)
+        print(
+            f"[ERROR] Spec '{spec_name}' failed with {len(errors)} error(s).",
+            file=sys.stderr,
+        )
+
+
+def _run_all_specs(*, repo_root: Path, as_json: bool) -> int:
+    private_active = overlay.is_private_mode(repo_root)
+    descriptors = _common.discover_spec_checkers(repo_root=repo_root)
+    results: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    all_ok = True
+
+    for desc in descriptors:
+        if not desc.available:
+            reason = "private-only" if (desc.private_only and not private_active) else "unavailable"
+            skipped.append({"spec": desc.name, "reason": reason})
+            if not as_json:
+                print(f"[SKIP] {desc.name} ({reason})")
+            continue
+
+        try:
+            check_fn = _load_checker(desc.name, repo_root=repo_root)
+            result = _invoke_check(check_fn, doc_path=None, repo_root=repo_root)
+        except (ValueError, LookupError, ImportError, FileNotFoundError, OSError) as exc:
+            print(f"[ERROR] Spec '{desc.name}': {exc}", file=sys.stderr)
+            return 2
+
+        results.append(result)
+        if not bool(result.get("ok")):
+            all_ok = False
+        if not as_json:
+            _print_single_human_result(desc.name, result)
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": all_ok,
+                    "spec": "all",
+                    "private_mode": private_active,
+                    "results": results,
+                    "skipped": skipped,
+                },
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
+
+    return 0 if all_ok else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    repo_root = _resolve_repo_root()
+
+    if args.spec == "all":
+        if args.doc is not None:
+            print("[ERROR] --doc cannot be used with --spec all.", file=sys.stderr)
+            return 2
+        return _run_all_specs(repo_root=repo_root, as_json=args.as_json)
 
     try:
-        check_fn = _load_checker(args.spec)
+        check_fn = _load_checker(args.spec, repo_root=repo_root)
     except (ValueError, LookupError, ImportError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
@@ -82,30 +170,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
     try:
-        result = check_fn(doc_path=doc_override)
+        result = _invoke_check(check_fn, doc_path=doc_override, repo_root=repo_root)
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
     ok = bool(result.get("ok"))
-    errors = list(result.get("errors") or ())
-
     if args.as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     else:
-        if ok:
-            print(
-                f"[OK] Spec '{args.spec}' passed "
-                f"({result.get('refs_checked', 0)} ref(s), "
-                f"{result.get('nodes_checked', 0)} node(s))."
-            )
-        else:
-            for err in errors:
-                print(f"[FAIL] {err}", file=sys.stderr)
-            print(
-                f"[ERROR] Spec '{args.spec}' failed with {len(errors)} error(s).",
-                file=sys.stderr,
-            )
+        _print_single_human_result(args.spec, result)
 
     return 0 if ok else 1
 

@@ -35,14 +35,19 @@ def _run_verify_specs(
     repo_root: Path,
     *args: str,
     python_exe: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     script = repo_root / "scripts" / "verify_specs.py"
     exe = python_exe or sys.executable
+    run_env = os.environ.copy()
+    if env is not None:
+        run_env.update(env)
     return subprocess.run(
         [exe, str(script), *args],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
+        env=run_env,
         check=False,
     )
 
@@ -198,34 +203,140 @@ def test_common_extract_and_validate_helpers(repo_root: Path) -> None:
     assert _common.validate_node_ids(nodes, nodes_path=repo_root / "config" / "nodes.json") == []
 
 
-def test_common_unicode_chinese_alias_refs(repo_root: Path) -> None:
+def test_common_unicode_chinese_alias_refs(tmp_path: Path) -> None:
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "pyproject.toml").write_text('[project]\nname = "kevh"\n', encoding="utf-8")
+    ext_unicode = tmp_path / "unicode-repo"
+    (ext_unicode / "m09").mkdir(parents=True)
+    (ext_unicode / "m09" / "程式碼.js").write_text(
+        "\n".join(f"// line {i}" for i in range(1, 21)) + "\n",
+        encoding="utf-8",
+    )
+    ext_wf = tmp_path / "wf-repo"
+    (ext_wf / "lib").mkdir(parents=True)
+    (fake_repo / "config" / "roots.json").write_text(
+        json.dumps(
+            {
+                "unicode-repo": os.path.relpath(ext_unicode, fake_repo),
+                "workflow": os.path.relpath(ext_wf, fake_repo),
+            }
+        ),
+        encoding="utf-8",
+    )
+
     sample = (
-        "（`@gas-modules-private/m09/程式碼.js:23816-23857`）、"
+        "（`@unicode-repo/m09/程式碼.js:5-12`）、"
         "「@workflow/lib/不存在.sh」，以及"
-        "<@gas-modules-private/m09/程式碼.js:999999>。\n"
+        "<@unicode-repo/m09/程式碼.js:999999>。\n"
     )
     refs = _common.extract_alias_refs(sample)
     assert len(refs) == 3
 
-    assert refs[0].alias == "gas-modules-private"
+    assert refs[0].alias == "unicode-repo"
     assert refs[0].rel_path == "m09/程式碼.js"
-    assert refs[0].start_line == 23816
-    assert refs[0].end_line == 23857
-    assert _common.validate_alias_refs([refs[0]], repo_root=repo_root) == []
+    assert refs[0].start_line == 5
+    assert refs[0].end_line == 12
+    assert _common.validate_alias_refs([refs[0]], repo_root=fake_repo) == []
 
     assert refs[1].alias == "workflow"
     assert refs[1].rel_path == "lib/不存在.sh"
-    missing_errors = _common.validate_alias_refs([refs[1]], repo_root=repo_root)
+    missing_errors = _common.validate_alias_refs([refs[1]], repo_root=fake_repo)
     assert len(missing_errors) == 1
     assert "不存在.sh" in missing_errors[0]
     assert "does not exist" in missing_errors[0]
 
-    assert refs[2].alias == "gas-modules-private"
+    assert refs[2].alias == "unicode-repo"
     assert refs[2].rel_path == "m09/程式碼.js"
     assert refs[2].start_line == 999999
-    oob_errors = _common.validate_alias_refs([refs[2]], repo_root=repo_root)
+    oob_errors = _common.validate_alias_refs([refs[2]], repo_root=fake_repo)
     assert len(oob_errors) == 1
     assert "out of bounds" in oob_errors[0]
+
+
+def test_verify_specs_public_mode_default_all_skips_private_and_rejects_explicit_private(
+    repo_root: Path,
+) -> None:
+    pub_env = {"KEV_HARNESS_PRIVATE_DIR": ""}
+
+    # 1. Default (no --spec) and explicit --spec all both run workflow-rag and explicitly skip gas-review-pr
+    for extra_args in ((), ("--spec", "all")):
+        proc = _run_verify_specs(repo_root, *extra_args, env=pub_env)
+        assert proc.returncode == 0, proc.stderr
+        assert "[OK] Spec 'workflow-rag' passed" in proc.stdout
+        assert "[SKIP] gas-review-pr (private-only)" in proc.stdout
+
+    proc_json = _run_verify_specs(repo_root, "--spec", "all", "--json", env=pub_env)
+    assert proc_json.returncode == 0, proc_json.stderr
+    payload = json.loads(proc_json.stdout)
+    assert payload["ok"] is True
+    assert payload["spec"] == "all"
+    assert payload["private_mode"] is False
+    assert [r["spec"] for r in payload["results"]] == ["workflow-rag"]
+    assert payload["skipped"] == [{"spec": "gas-review-pr", "reason": "private-only"}]
+
+    # 2. Explicit --spec gas-review-pr in public mode MUST fail loudly (non-zero exit)
+    proc_priv = _run_verify_specs(repo_root, "--spec", "gas-review-pr", env=pub_env)
+    assert proc_priv.returncode != 0
+    assert "private-only" in proc_priv.stderr
+
+
+def test_verify_specs_private_overlay_discovery_precedence_and_fallback(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    syn_repo = tmp_path / "repo"
+    (syn_repo / "config").mkdir(parents=True)
+    (syn_repo / "pyproject.toml").write_text('[project]\nname = "kevh"\n', encoding="utf-8")
+    (syn_repo / "scripts" / "spec_checks").mkdir(parents=True)
+    (syn_repo / "scripts" / "spec_checks" / "__init__.py").write_text("", encoding="utf-8")
+    (syn_repo / "scripts" / "spec_checks" / "workflow_rag.py").write_text(
+        "def check(doc_path=None, *, repo_root=None):\n"
+        "    return {'ok': True, 'spec': 'workflow-rag', 'refs_checked': 1, 'nodes_checked': 1, 'errors': []}\n",
+        encoding="utf-8",
+    )
+    (syn_repo / "scripts" / "spec_checks" / "gas_review_pr.py").write_text(
+        "def check(doc_path=None, *, repo_root=None):\n"
+        "    return {'ok': True, 'spec': 'gas-review-pr', 'source': 'repo-fallback', 'refs_checked': 2, 'nodes_checked': 3, 'errors': []}\n",
+        encoding="utf-8",
+    )
+
+    priv_dir = tmp_path / "priv_overlay"
+    ov_checks = priv_dir / "scripts" / "spec_checks"
+    ov_checks.mkdir(parents=True)
+    ov_gas = ov_checks / "gas_review_pr.py"
+    ov_gas.write_text(
+        "def check(doc_path=None, *, repo_root=None):\n"
+        "    return {'ok': True, 'spec': 'gas-review-pr', 'source': 'overlay', 'refs_checked': 4, 'nodes_checked': 5, 'errors': []}\n",
+        encoding="utf-8",
+    )
+
+    # Public mode on synthetic repo skips gas-review-pr and rejects explicit --spec gas-review-pr
+    pub_env = {"KEVH_REPO_ROOT": str(syn_repo), "KEV_HARNESS_PRIVATE_DIR": ""}
+    proc_pub = _run_verify_specs(repo_root, "--spec", "all", env=pub_env)
+    assert proc_pub.returncode == 0, proc_pub.stderr
+    assert "[SKIP] gas-review-pr (private-only)" in proc_pub.stdout
+    assert _run_verify_specs(repo_root, "--spec", "gas-review-pr", env=pub_env).returncode != 0
+
+    # Private mode prefers overlay_path('scripts/spec_checks/gas_review_pr.py') via importlib.util
+    priv_env = {"KEVH_REPO_ROOT": str(syn_repo), "KEV_HARNESS_PRIVATE_DIR": str(priv_dir)}
+    proc_ov = _run_verify_specs(repo_root, "--spec", "all", "--json", env=priv_env)
+    assert proc_ov.returncode == 0, proc_ov.stderr
+    ov_payload = json.loads(proc_ov.stdout)
+    assert ov_payload["ok"] is True
+    assert ov_payload["private_mode"] is True
+    assert ov_payload["skipped"] == []
+    by_spec = {r["spec"]: r for r in ov_payload["results"]}
+    assert set(by_spec.keys()) == {"workflow-rag", "gas-review-pr"}
+    assert by_spec["gas-review-pr"]["source"] == "overlay"
+
+    # Without overlay gas_review_pr.py, private mode falls back to repo scripts/spec_checks/gas_review_pr.py
+    ov_gas.unlink()
+    proc_fb = _run_verify_specs(repo_root, "--spec", "gas-review-pr", "--json", env=priv_env)
+    assert proc_fb.returncode == 0, proc_fb.stderr
+    fb_payload = json.loads(proc_fb.stdout)
+    assert fb_payload["ok"] is True
+    assert fb_payload["source"] == "repo-fallback"
 
 
 def test_workflow_rag_direct_check_reports_stats(repo_root: Path) -> None:

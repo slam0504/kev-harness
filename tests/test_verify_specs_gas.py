@@ -3,19 +3,50 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from typing import Any
 import uuid
 
 import pytest
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+for _extra_dir in (str(_SCRIPTS_DIR), str(_SRC_DIR)):
+    if _extra_dir not in sys.path:
+        sys.path.insert(0, _extra_dir)
 
-from spec_checks import gas_review_pr  # noqa: E402
+from spec_checks import _common  # noqa: E402
+
+gas_review_pr: Any = None
+
+
+@pytest.fixture(autouse=True)
+def _private_overlay_for_gas_specs(
+    request: pytest.FixtureRequest,
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Activate private overlay mode for private gas-review-pr tests unless marked public."""
+    global gas_review_pr
+    if "public_mode" in request.node.name:
+        monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+        gas_review_pr = None
+        return
+
+    priv_dir = tmp_path / "priv_overlay"
+    priv_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    try:
+        gas_review_pr = _common.load_spec_module("gas-review-pr", repo_root=repo_root)
+    except LookupError:
+        pytest.skip("Private gas-review-pr spec checker is not present in overlay or repo.")
+    if not (repo_root / "docs" / "gas-review-pr-kev-spec.md").is_file():
+        pytest.skip("Private gas-review-pr spec document is not present.")
 
 
 @pytest.fixture()
@@ -32,16 +63,76 @@ def _run_verify_specs(
     repo_root: Path,
     *args: str,
     python_exe: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     script = repo_root / "scripts" / "verify_specs.py"
     exe = python_exe or sys.executable
+    run_env = os.environ.copy()
+    if env is not None:
+        run_env.update(env)
     return subprocess.run(
         [exe, str(script), *args],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
+        env=run_env,
         check=False,
     )
+
+
+def test_gas_review_pr_fails_loud_in_public_mode(repo_root: Path) -> None:
+    with pytest.raises(LookupError, match="private-only"):
+        _common.load_spec_module("gas-review-pr", repo_root=repo_root)
+
+    proc_explicit = _run_verify_specs(repo_root, "--spec", "gas-review-pr")
+    assert proc_explicit.returncode != 0
+    assert "private-only" in proc_explicit.stderr
+
+    proc_all = _run_verify_specs(repo_root, "--spec", "all")
+    assert proc_all.returncode == 0, proc_all.stderr
+    assert "[SKIP] gas-review-pr (private-only)" in proc_all.stdout
+
+
+@pytest.mark.parametrize(
+    "spec_alias",
+    ["gas-review-pr", "gas_review_pr", "gas-review_pr", "GAS_REVIEW_PR"],
+)
+def test_gas_review_pr_aliases_fail_with_exit_2_in_public_mode(
+    repo_root: Path,
+    spec_alias: str,
+) -> None:
+    with pytest.raises(LookupError, match="private-only"):
+        _common.load_spec_module(spec_alias, repo_root=repo_root)
+
+    proc = _run_verify_specs(repo_root, "--spec", spec_alias, "--json")
+    assert proc.returncode == 2
+    assert "private-only" in proc.stderr
+
+
+def test_gas_review_pr_overlay_path_precedence(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priv_dir = tmp_path / "custom_priv"
+    ov_dir = priv_dir / "scripts" / "spec_checks"
+    ov_dir.mkdir(parents=True)
+    ov_mod = ov_dir / "gas_review_pr.py"
+    ov_mod.write_text(
+        "def check(doc_path=None, *, repo_root=None):\n"
+        "    return {'ok': True, 'spec': 'gas-review-pr', 'from_overlay': True, 'refs_checked': 1, 'nodes_checked': 1, 'errors': []}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+
+    resolved = _common.resolve_spec_checker_path("gas-review-pr", repo_root=repo_root)
+    assert resolved == ov_mod.resolve()
+
+    proc = _run_verify_specs(repo_root, "--spec", "gas-review-pr", "--json")
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["from_overlay"] is True
 
 
 def test_real_gas_review_pr_spec_passes_both_pythons(repo_root: Path) -> None:

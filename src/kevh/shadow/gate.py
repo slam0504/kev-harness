@@ -12,13 +12,47 @@ import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from kevh import redline, secrets
+from kevh import redline, registry, secrets
 from kevh.redline import RedlineViolation
 from kevh.secrets import SecretPattern
 
-SHADOW_ALLOWED_NODES: frozenset[str] = frozenset(
-    {"AH-04", "AH-05", "AH-06", "AH-07", "GAS-08", "GAS-09"}
-)
+
+def resolve_shadow_allowed_nodes(
+    repo_root: Path | str | None = None,
+    *,
+    path: Path | str | None = None,
+) -> frozenset[str]:
+    """Derive Shadow Mode allowed node IDs dynamically from effective L1 nodes.
+
+    Nodes explicitly marked ``"shadow_allowed": False`` are excluded.
+    Delegates to ``registry.load_nodes()`` / ``registry.l1_nodes()`` so forced
+    public mode (``KEV_HARNESS_PRIVATE_DIR=""``) excludes ``*.local.json``
+    overlays while unset or active overlay modes include valid local/overlay
+    nodes consistently with ``redline.assert_l1()``.
+    """
+    nodes = (
+        registry.l1_nodes(registry.load_nodes(repo_root=repo_root, path=path))
+        if path is not None
+        else registry.l1_nodes(repo_root=repo_root)
+    )
+
+    return frozenset(
+        str(node["id"])
+        for node in nodes
+        if isinstance(node.get("id"), str)
+        and node["id"].strip()
+        and node.get("shadow_allowed") is not False
+    )
+
+
+def _default_shadow_allowed_nodes() -> frozenset[str]:
+    try:
+        return resolve_shadow_allowed_nodes()
+    except FileNotFoundError:
+        return frozenset()
+
+
+SHADOW_ALLOWED_NODES: frozenset[str] = _default_shadow_allowed_nodes()
 
 FIXED_SHADOW_FLAGS: Mapping[str, bool] = MappingProxyType(
     {
@@ -729,13 +763,19 @@ def unfreeze_value(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
-def assert_shadow_node(node_id: str, path: Path | str | None = None) -> dict[str, Any]:
-    """Enforce L1 redline check and restrict Shadow Mode to AH-04..07 and GAS-08..09."""
-    node = redline.assert_l1(node_id, path=path)
-    if node_id not in SHADOW_ALLOWED_NODES:
-        allowed = ", ".join(sorted(SHADOW_ALLOWED_NODES))
+def assert_shadow_node(
+    node_id: str,
+    path: Path | str | None = None,
+    *,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Enforce L1 redline check and restrict Shadow Mode to resolved shadow-allowed L1 nodes."""
+    node = redline.assert_l1(node_id, path=path, repo_root=repo_root)
+    allowed_nodes = resolve_shadow_allowed_nodes(repo_root=repo_root, path=path)
+    if node_id not in allowed_nodes:
+        allowed = ", ".join(sorted(allowed_nodes))
         raise RedlineViolation(
-            f"Node {node_id!r} is not permitted in Phase 2 Shadow Mode (allowed: {allowed})."
+            f"Node {node_id!r} is not permitted in Shadow Mode (allowed: {allowed})."
         )
     return node
 
@@ -869,11 +909,7 @@ class ShadowComparisonReport:
     )
 
     def __post_init__(self) -> None:
-        if self.node_id not in SHADOW_ALLOWED_NODES:
-            allowed = ", ".join(sorted(SHADOW_ALLOWED_NODES))
-            raise RedlineViolation(
-                f"Node {self.node_id!r} is not permitted in Shadow Mode (allowed: {allowed})."
-            )
+        assert_shadow_node(self.node_id)
         validate_shadow_flags(
             shadow_only=self.shadow_only,
             enables_l1_traffic=self.enables_l1_traffic,

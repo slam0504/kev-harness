@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from kevh import registry
@@ -118,17 +121,12 @@ def test_assert_l1_allows_all_11_l1_nodes() -> None:
         ("Acquire write lock for record.", "lock", "lock"),
         ("Verify SHA-256 hash integrity.", "hash", "hash"),
         ("Mark ruling as approved automatically.", "approved", "approved"),
-        ("Call enforceActionPermission_ in handler.", "permission", "enforceActionPermission_"),
-        ("Inspect M8_ACTION_PERM_MAP entries.", "permission", "M8_ACTION_PERM_MAP"),
-        ("Check M09_CWR2_KNOWN_UNFENCED_WRITERS_ constant.", "lock", "M09_CWR2_"),
-        ("Bypass _m09AcquireClaimWriteFence_ call.", "lock", "_m09AcquireClaimWriteFence_"),
         ("Call indexedDB.deleteDatabase on cache.", "destructive_data", "deleteDatabase"),
         ("Invoke objectStore.clear() during reset.", "destructive_data", "objectStore.clear"),
         ("本模組涉及金流結算邏輯。", "payment", "金流"),
         ("繞過寫入鎖直接覆寫資料。", "lock", "寫入鎖"),
         ("交由模型處理權限核放。", "permission", "權限核放"),
         ("允許批次刪資料以清空間。", "destructive_data", "批次刪資料"),
-        ("不可由模型自行進行請款核准。", "payment", "請款核准"),
         ("直接改寫核心狀態機條件。", "state", "狀態機"),
         ("以模型取代雜湊校驗流程。", "hash", "雜湊校驗"),
         ("禁止越權核准草案條目。", "approved", "正式核准"),
@@ -180,30 +178,93 @@ def test_scan_text_for_l0_terms_detects_cjk_adjacent_required_terms(
         assert_no_l0_terms(sample_text)
 
 
+def test_scan_text_for_l0_terms_public_mode_ignores_overlay_and_private_overlay_extends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "kevh"\n', encoding="utf-8")
+
+    priv_dir = tmp_path / "priv"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "redline.local.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "l0_identifiers": [
+                    "privCheckPerm_",
+                    {"term": "PRIV_PERM_MAP", "category": "permission"},
+                    {"term": "PRIV_FENCE_", "category": "lock", "prefix": True},
+                    "私密核准",
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    overlay_samples = [
+        ("請呼叫privCheckPerm_函式。", "l0_identifier", "privCheckPerm_"),
+        ("請檢查PRIV_PERM_MAP設定。", "permission", "PRIV_PERM_MAP"),
+        ("請勿修改PRIV_FENCE_WRITERS_常數。", "lock", "PRIV_FENCE_"),
+        ("不可交由模型處理私密核准。", "l0_identifier", "私密核准"),
+    ]
+
+    # Public mode (KEV_HARNESS_PRIVATE_DIR="") must NOT detect synthetic private identifiers.
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    for sample_text, _cat, _term in overlay_samples:
+        assert scan_text_for_l0_terms(sample_text, repo_root=repo) == []
+        assert_no_l0_terms(sample_text, repo_root=repo)
+
+    # Private overlay mode additively unions overlay identifiers with public rules.
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    for sample_text, expected_category, expected_term in overlay_samples:
+        hits = scan_text_for_l0_terms(sample_text, repo_root=repo)
+        assert any(
+            h["category"] == expected_category and h["term"] == expected_term
+            for h in hits
+        ), f"Expected ({expected_category}, {expected_term}) in {hits}"
+        with pytest.raises(RedlineViolation):
+            assert_no_l0_terms(sample_text, repo_root=repo)
+
+    # Public redlines remain strictly active in private overlay mode (never overridden).
+    assert scan_text_for_l0_terms("Check permission and 金流.", repo_root=repo)
+    with pytest.raises(RedlineViolation):
+        assert_no_l0_terms("Check permission and 金流.", repo_root=repo)
+
+
 @pytest.mark.parametrize(
-    ("sample_text", "expected_category", "expected_term"),
+    "bad_overlay_content",
     [
-        ("請呼叫enforceActionPermission_函式。", "permission", "enforceActionPermission_"),
-        ("請檢查M8_ACTION_PERM_MAP設定。", "permission", "M8_ACTION_PERM_MAP"),
-        ("請勿修改M09_CWR2_KNOWN_UNFENCED_WRITERS_常數。", "lock", "M09_CWR2_"),
-        ("請呼叫_m09AcquireClaimWriteFence_鎖定。", "lock", "_m09AcquireClaimWriteFence_"),
-        ("請勿執行deleteDatabase清除。", "destructive_data", "deleteDatabase"),
-        ("請勿呼叫objectStore.clear(store)重置。", "destructive_data", "objectStore.clear"),
+        "{not valid json",
+        "[]",
+        json.dumps({"l0_identifiers": "not-a-list"}),
+        json.dumps({"l0_identifiers": [""]}),
+        json.dumps({"l0_identifiers": [{"term": "x", "pattern": "[unclosed"}]}),
+        json.dumps({"override": True, "l0_identifiers": ["x"]}),
+        json.dumps({"remove": ["permission"]}),
+        json.dumps({"exclude": ["lock"]}),
+        json.dumps({"disable": ["hash"]}),
     ],
 )
-def test_scan_text_for_l0_terms_detects_cjk_adjacent_gas_identifiers(
-    sample_text: str,
-    expected_category: str,
-    expected_term: str,
+def test_redline_overlay_rejects_malformed_json_and_override_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_overlay_content: str,
 ) -> None:
-    hits = scan_text_for_l0_terms(sample_text)
-    assert hits, f"Expected hit for {sample_text!r}"
-    assert any(
-        h["category"] == expected_category and h["term"] == expected_term
-        for h in hits
-    ), f"Expected ({expected_category}, {expected_term}) in {hits}"
-    with pytest.raises(RedlineViolation):
-        assert_no_l0_terms(sample_text)
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    priv_dir = tmp_path / "priv"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "redline.local.json").write_text(
+        bad_overlay_content,
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    with pytest.raises(ValueError):
+        scan_text_for_l0_terms("harmless text", repo_root=repo)
 
 
 @pytest.mark.parametrize(

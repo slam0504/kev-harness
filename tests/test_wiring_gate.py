@@ -26,7 +26,43 @@ from kevh import registry, secrets as kevh_secrets  # noqa: E402
 from kevh.clients import kev_client as kev_client_module  # noqa: E402
 from kevh.clients.kev_client import KevClient  # noqa: E402
 from kevh.shadow import ShadowLogger, SlidingWindowAnomalyDetector  # noqa: E402
-from spec_checks import gas_review_pr  # noqa: E402
+from spec_checks import _common  # noqa: E402
+
+gas_review_pr: Any = None
+
+
+@pytest.fixture(autouse=True)
+def _private_overlay_for_wiring_gate(
+    request: pytest.FixtureRequest,
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Load private gas_review_pr module dynamically under active private overlay mode."""
+    global gas_review_pr
+    if "public_mode" in request.node.name:
+        monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+        gas_review_pr = None
+        return
+
+    priv_dir = tmp_path / "priv_overlay"
+    priv_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    try:
+        gas_review_pr = _common.load_spec_module("gas-review-pr", repo_root=repo_root)
+    except LookupError:
+        pytest.skip("Private gas-review-pr checker is not present in overlay or repo.")
+    try:
+        review_pr_path = _resolve_real_review_pr(repo_root)
+    except KeyError:
+        pytest.skip("Private ai-harness root alias is not configured.")
+    if not review_pr_path.is_file():
+        pytest.skip("Private review-pr.md is not present.")
+
+
+def test_wiring_gate_module_blocked_in_public_mode(repo_root: Path) -> None:
+    with pytest.raises(LookupError, match="private-only"):
+        _common.load_spec_module("gas-review-pr", repo_root=repo_root)
 
 
 @pytest.fixture()

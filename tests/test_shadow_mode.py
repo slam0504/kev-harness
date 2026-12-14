@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from kevh import registry
+from kevh import redline, registry
 from kevh.redline import RedlineViolation
 from kevh.shadow import (
     SHADOW_ALLOWED_NODES,
@@ -24,13 +24,8 @@ from kevh.shadow import (
     run_shadow_comparison,
     validate_shadow_flags,
 )
+from kevh.shadow.gate import resolve_shadow_allowed_nodes
 
-EXPECTED_SHADOW_NODES = frozenset(
-    {"AH-04", "AH-05", "AH-06", "AH-07", "GAS-08", "GAS-09"}
-)
-EXPECTED_NON_SHADOW_L1_NODES = frozenset(
-    {"WF-01", "WF-03", "WF-08", "WF-12", "WF-15"}
-)
 EXPECTED_L0_NODES = frozenset(
     {
         "WF-02",
@@ -74,8 +69,16 @@ class FakeClock:
 
 
 def test_shadow_allowed_nodes_exact_set() -> None:
-    assert SHADOW_ALLOWED_NODES == EXPECTED_SHADOW_NODES
-    for node_id in sorted(EXPECTED_SHADOW_NODES):
+    expected_public_l1 = frozenset(
+        n["id"] for n in registry.l1_nodes() if n.get("shadow_allowed") is not False
+    )
+    resolved = resolve_shadow_allowed_nodes()
+    assert resolved == expected_public_l1
+    assert isinstance(SHADOW_ALLOWED_NODES, frozenset)
+    assert expected_public_l1.issubset(SHADOW_ALLOWED_NODES)
+    assert SHADOW_ALLOWED_NODES.isdisjoint(EXPECTED_L0_NODES)
+    assert SHADOW_ALLOWED_NODES.isdisjoint(EXPECTED_L2_NODES)
+    for node_id in sorted(resolved):
         node = assert_shadow_node(node_id)
         assert node["id"] == node_id
         assert node["tier"] == "L1"
@@ -116,7 +119,6 @@ def test_shadow_gate_rejects_both_l2_nodes() -> None:
 @pytest.mark.parametrize(
     "bad_node",
     [
-        *sorted(EXPECTED_NON_SHADOW_L1_NODES),
         "UNKNOWN-01",
         "AH-99",
         "GAS-99",
@@ -132,6 +134,148 @@ def test_shadow_gate_rejects_non_shadow_l1_and_unknown_nodes(bad_node: str) -> N
             bad_node,
             l2_result={"decision": "L2_keep"},
             l1_prediction={"pred_label": "x", "answer_confidence": 0.9},
+        )
+
+
+def test_shadow_gate_public_vs_private_overlay_and_shadow_allowed_false(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "kevh"\n', encoding="utf-8")
+    (repo / "config" / "secret_patterns.txt").write_text(
+        (repo_root / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (repo / "config" / "nodes.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "nodes": [
+                    {"id": "PUB-L1", "tier": "L1", "primitive": "choice", "threshold": 0.8},
+                    {
+                        "id": "PUB-L1-OFF",
+                        "tier": "L1",
+                        "primitive": "choice",
+                        "threshold": 0.8,
+                        "shadow_allowed": False,
+                    },
+                    {"id": "PUB-L0", "tier": "L0", "primitive": "deterministic_code"},
+                    {"id": "PUB-L2", "tier": "L2", "primitive": "cot_llm"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Repo-local overlay must be ignored in forced public mode (KEV_HARNESS_PRIVATE_DIR="").
+    (repo / "config" / "nodes.local.json").write_text(
+        json.dumps(
+            {
+                "nodes": [
+                    {"id": "LOCAL-ONLY-L1", "tier": "L1", "primitive": "noul", "threshold": 0.8},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    priv_dir = tmp_path / "priv_overlay"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps(
+            {
+                "nodes": [
+                    {"id": "PRIV-L1", "tier": "L1", "primitive": "score", "threshold": 0.75},
+                    {
+                        "id": "PRIV-L1-OFF",
+                        "tier": "L1",
+                        "primitive": "score",
+                        "threshold": 0.75,
+                        "shadow_allowed": False,
+                    },
+                    {"id": "PRIV-L0", "tier": "L0", "primitive": "deterministic_code"},
+                    {"id": "PRIV-L2", "tier": "L2", "primitive": "cot_llm"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(repo))
+
+    # 1. Forced public mode (KEV_HARNESS_PRIVATE_DIR="") must ignore config/nodes.local.json
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    assert resolve_shadow_allowed_nodes(repo) == frozenset({"PUB-L1"})
+    assert assert_shadow_node("PUB-L1", repo_root=repo)["id"] == "PUB-L1"
+
+    for blocked in ("PUB-L1-OFF", "PUB-L0", "PUB-L2", "PRIV-L1", "LOCAL-ONLY-L1"):
+        with pytest.raises(RedlineViolation):
+            assert_shadow_node(blocked, repo_root=repo)
+        with pytest.raises(RedlineViolation):
+            run_shadow_comparison(
+                blocked,
+                l2_result={"label": "A"},
+                l1_prediction={"pred_label": "A", "answer_confidence": 0.9},
+            )
+
+    # 2. Unset env with repo-local config/nodes.local.json -> matches redline.assert_l1()
+    monkeypatch.delenv("KEV_HARNESS_PRIVATE_DIR", raising=False)
+    assert resolve_shadow_allowed_nodes(repo) == frozenset({"PUB-L1", "LOCAL-ONLY-L1"})
+    assert redline.assert_l1("LOCAL-ONLY-L1", repo_root=repo)["id"] == "LOCAL-ONLY-L1"
+    assert assert_shadow_node("LOCAL-ONLY-L1", repo_root=repo)["id"] == "LOCAL-ONLY-L1"
+    local_rep = run_shadow_comparison(
+        "LOCAL-ONLY-L1",
+        l2_result={"label": "A"},
+        l1_prediction={"pred_label": "A", "answer_confidence": 0.9},
+    )
+    assert local_rep.shadow_only is True
+    assert local_rep.enables_l1_traffic is False
+    assert local_rep.decision_applied is False
+    assert local_rep.finding_c_permitted is False
+
+    for blocked_unset in ("PUB-L1-OFF", "PUB-L0", "PUB-L2", "PRIV-L1"):
+        with pytest.raises(RedlineViolation):
+            assert_shadow_node(blocked_unset, repo_root=repo)
+
+    pub_rep = run_shadow_comparison(
+        "PUB-L1",
+        l2_result={"label": "A"},
+        l1_prediction={"pred_label": "A", "answer_confidence": 0.9},
+    )
+    assert pub_rep.shadow_only is True
+    assert pub_rep.enables_l1_traffic is False
+    assert pub_rep.decision_applied is False
+    assert pub_rep.finding_c_permitted is False
+
+    # 3. Private overlay mode (KEV_HARNESS_PRIVATE_DIR=priv_dir)
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    assert resolve_shadow_allowed_nodes(repo) == frozenset({"PUB-L1", "LOCAL-ONLY-L1", "PRIV-L1"})
+    assert assert_shadow_node("PRIV-L1", repo_root=repo)["id"] == "PRIV-L1"
+
+    for blocked_priv in ("PUB-L1-OFF", "PRIV-L1-OFF", "PRIV-L0", "PRIV-L2", "PUB-L0", "PUB-L2"):
+        with pytest.raises(RedlineViolation):
+            assert_shadow_node(blocked_priv, repo_root=repo)
+
+    priv_rep = run_shadow_comparison(
+        "PRIV-L1",
+        l2_result={"label": "2"},
+        l1_prediction={"pred_label": "2", "answer_confidence": 0.9},
+    )
+    assert priv_rep.shadow_only is True
+    assert priv_rep.enables_l1_traffic is False
+    assert priv_rep.decision_applied is False
+    assert priv_rep.finding_c_permitted is False
+
+    # Locked safety flags remain unrelaxable even in private overlay mode
+    with pytest.raises(ValueError):
+        run_shadow_comparison(
+            "PRIV-L1",
+            l2_result={"label": "2"},
+            l1_prediction={"pred_label": "2", "answer_confidence": 0.9},
+            flags_override={"enables_l1_traffic": True},
         )
 
 

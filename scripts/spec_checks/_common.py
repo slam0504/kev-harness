@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
+import importlib.util
 from pathlib import Path
 import re
+import sys
 from typing import Any, Mapping, Sequence
 
-from kevh import registry, secrets
+from kevh import overlay, registry, secrets
+
+
+PRIVATE_ONLY_SPECS: frozenset[str] = frozenset({"gas-review-pr"})
+_SPEC_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+
+
+@dataclass(frozen=True)
+class SpecCheckDescriptor:
+    """Discovered specification checker metadata."""
+
+    name: str
+    module_short: str
+    module_path: Path | None
+    private_only: bool
+    available: bool
+    source: str
 
 
 @dataclass(frozen=True)
@@ -91,7 +110,7 @@ def validate_alias_refs(
 ) -> list[str]:
     """Validate that every @alias/rel/path exists and line numbers are in bounds."""
     base_root = repo_root if repo_root is not None else registry.find_repo_root()
-    roots = registry.load_roots(base_root / "config" / "roots.json")
+    roots = registry.load_roots(repo_root=base_root)
     errors: list[str] = []
     line_count_cache: dict[Path, int] = {}
 
@@ -315,3 +334,222 @@ def count_file_lines(
     if target is None:
         return None
     return _line_count(target)
+
+
+def _normalize_spec_name(spec_name: str) -> tuple[str, str]:
+    if not isinstance(spec_name, str):
+        raise ValueError(f"Invalid --spec name: {spec_name!r}")
+    canonical = spec_name.strip().lower().replace("_", "-")
+    if not _SPEC_NAME_RE.match(canonical):
+        raise ValueError(f"Invalid --spec name: {spec_name!r}")
+    module_short = canonical.replace("-", "_")
+    if module_short.startswith("_"):
+        raise ValueError(f"Invalid --spec name: {spec_name!r}")
+    return canonical, module_short
+
+
+def _ensure_import_paths(base_root: Path) -> None:
+    for extra_dir in (str(base_root / "scripts"), str(base_root / "src")):
+        if extra_dir not in sys.path:
+            sys.path.insert(0, extra_dir)
+
+
+def discover_spec_checkers(
+    repo_root: Path | str | None = None,
+) -> list[SpecCheckDescriptor]:
+    """Discover public and private-overlay specification checkers."""
+    base_root = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else registry.find_repo_root()
+    )
+    private_active = overlay.is_private_mode(base_root)
+    descriptors: list[SpecCheckDescriptor] = []
+    seen_names: set[str] = set()
+
+    public_dir = base_root / "scripts" / "spec_checks"
+    if public_dir.is_dir():
+        for py_file in sorted(public_dir.glob("*.py")):
+            if py_file.name.startswith("_"):
+                continue
+            spec_name = py_file.stem.strip().lower().replace("_", "-")
+            if spec_name in PRIVATE_ONLY_SPECS:
+                continue
+            seen_names.add(spec_name)
+            descriptors.append(
+                SpecCheckDescriptor(
+                    name=spec_name,
+                    module_short=py_file.stem,
+                    module_path=py_file.resolve(),
+                    private_only=False,
+                    available=True,
+                    source="public",
+                )
+            )
+
+    for priv_name in sorted(PRIVATE_ONLY_SPECS):
+        module_short = priv_name.replace("-", "_")
+        seen_names.add(priv_name)
+        if not private_active:
+            descriptors.append(
+                SpecCheckDescriptor(
+                    name=priv_name,
+                    module_short=module_short,
+                    module_path=None,
+                    private_only=True,
+                    available=False,
+                    source="skipped",
+                )
+            )
+            continue
+
+        ov_path = overlay.overlay_path(
+            f"scripts/spec_checks/{module_short}.py",
+            repo_root=base_root,
+        )
+        repo_fallback = public_dir / f"{module_short}.py"
+        if ov_path is not None and ov_path.is_file():
+            descriptors.append(
+                SpecCheckDescriptor(
+                    name=priv_name,
+                    module_short=module_short,
+                    module_path=ov_path.resolve(),
+                    private_only=True,
+                    available=True,
+                    source="overlay",
+                )
+            )
+        elif repo_fallback.is_file():
+            descriptors.append(
+                SpecCheckDescriptor(
+                    name=priv_name,
+                    module_short=module_short,
+                    module_path=repo_fallback.resolve(),
+                    private_only=True,
+                    available=True,
+                    source="repo-private",
+                )
+            )
+        else:
+            descriptors.append(
+                SpecCheckDescriptor(
+                    name=priv_name,
+                    module_short=module_short,
+                    module_path=None,
+                    private_only=True,
+                    available=False,
+                    source="skipped",
+                )
+            )
+
+    if private_active:
+        pdir = overlay.private_dir(base_root)
+        ov_checks_dir = pdir / "scripts" / "spec_checks" if pdir is not None else None
+        if ov_checks_dir is not None and ov_checks_dir.is_dir():
+            for py_file in sorted(ov_checks_dir.glob("*.py")):
+                if py_file.name.startswith("_"):
+                    continue
+                spec_name = py_file.stem.strip().lower().replace("_", "-")
+                if spec_name in seen_names:
+                    continue
+                ov_file = overlay.overlay_path(
+                    f"scripts/spec_checks/{py_file.name}",
+                    repo_root=base_root,
+                )
+                if ov_file is not None and ov_file.is_file():
+                    seen_names.add(spec_name)
+                    descriptors.append(
+                        SpecCheckDescriptor(
+                            name=spec_name,
+                            module_short=py_file.stem,
+                            module_path=ov_file.resolve(),
+                            private_only=True,
+                            available=True,
+                            source="overlay",
+                        )
+                    )
+
+    return descriptors
+
+
+def resolve_spec_checker_path(
+    spec_name: str,
+    *,
+    repo_root: Path | str | None = None,
+) -> Path:
+    """Resolve the Python module path for spec_name, enforcing public/private boundaries."""
+    spec_name, module_short = _normalize_spec_name(spec_name)
+    base_root = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else registry.find_repo_root()
+    )
+    private_active = overlay.is_private_mode(base_root)
+    rel_module = f"scripts/spec_checks/{module_short}.py"
+    repo_module = base_root / "scripts" / "spec_checks" / f"{module_short}.py"
+
+    if spec_name in PRIVATE_ONLY_SPECS:
+        if not private_active:
+            raise LookupError(
+                f"Spec checker {spec_name!r} is private-only and requires an active private overlay."
+            )
+        ov_path = overlay.overlay_path(rel_module, repo_root=base_root)
+        if ov_path is not None and ov_path.is_file():
+            return ov_path.resolve()
+        if repo_module.is_file():
+            return repo_module.resolve()
+        raise LookupError(
+            f"Private spec checker {spec_name!r} not found in overlay or {rel_module}."
+        )
+
+    if repo_module.is_file():
+        return repo_module.resolve()
+
+    if private_active:
+        ov_path = overlay.overlay_path(rel_module, repo_root=base_root)
+        if ov_path is not None and ov_path.is_file():
+            return ov_path.resolve()
+
+    raise LookupError(
+        f"Unknown spec checker {spec_name!r} (expected {rel_module})"
+    )
+
+
+def load_spec_module(
+    spec_name: str,
+    *,
+    repo_root: Path | str | None = None,
+) -> Any:
+    """Dynamically load a spec checker module via importlib.util."""
+    canonical_name, module_short = _normalize_spec_name(spec_name)
+    base_root = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else registry.find_repo_root()
+    )
+    module_path = resolve_spec_checker_path(canonical_name, repo_root=base_root)
+    _ensure_import_paths(base_root)
+
+    full_name = f"spec_checks.{module_short}"
+    importlib.import_module("spec_checks")
+    spec = importlib.util.spec_from_file_location(full_name, str(module_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create module spec for {full_name} at {module_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[full_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_spec_checker(
+    spec_name: str,
+    *,
+    repo_root: Path | str | None = None,
+) -> Any:
+    """Load and return the callable check() entrypoint for spec_name."""
+    _spec_name, module_short = _normalize_spec_name(spec_name)
+    mod = load_spec_module(spec_name, repo_root=repo_root)
+    check_fn = getattr(mod, "check", None)
+    if not callable(check_fn):
+        raise LookupError(f"Spec checker module 'spec_checks.{module_short}' lacks callable check()")
+    return check_fn
