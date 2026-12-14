@@ -1757,6 +1757,19 @@ def test_incremental_idempotency_selective_recompute_and_check_cli(
     assert tampered_path.read_text(encoding="utf-8") == tampered_content
 
     # CLI --check on committed repository artifacts
+    from kevh import overlay
+
+    if not overlay.is_private_mode(repo_root):
+        pub_proc = subprocess.run(
+            [sys.executable, str(repo_root / "scripts" / "build_dataset.py"), "--public", "--check"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pub_proc.returncode == 0, pub_proc.stderr or pub_proc.stdout
+        return
+
     proc = subprocess.run(
         [sys.executable, str(repo_root / "scripts" / "build_dataset.py"), "--check"],
         cwd=str(repo_root),
