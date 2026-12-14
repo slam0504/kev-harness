@@ -19,7 +19,7 @@ import sys
 import time
 from typing import Any, Mapping, Sequence
 
-from kevh import redline, registry
+from kevh import redline, registry, secrets
 from kevh.bench.abstain import (
     DEFAULT_ABSTAIN_THRESHOLDS,
     DEFAULT_OPERATING_THRESHOLD,
@@ -38,12 +38,16 @@ from kevh.bench.temperature import (
     fit_temperature,
 )
 from kevh.bench.verdict import (
+    SINGLE_MODEL_ALLOWED,
     evaluate_lora_trigger,
     evaluate_model_verdict,
     evaluate_overall_verdict,
+    evaluate_single_model_verdict,
     probe_l2_baseline,
 )
 from kevh.clients.kev_client import KevClient, KevClientError
+
+_LOCAL_USERS_PREFIX = "/" + "Users/"
 
 A3_DISCLOSURE_NOTE = (
     "假設 A3 揭露：本資料集（val 135 筆、golden 497 筆）之標籤係由確定性規則推導產生，"
@@ -332,14 +336,177 @@ def assert_port_available(host: str, port: int) -> None:
         sock.close()
 
 
-def verify_kev_model_identity(model_size: str, health_meta: Mapping[str, Any]) -> None:
-    """Verify `/v1/models` reports the exact expected kev model size (e.g. kev-0.8b vs kev-4b)."""
-    expected_name = f"kev-{model_size}".lower()
+def _is_forbidden_local_path(value: str) -> bool:
+    if not value:
+        return True
+    if _LOCAL_USERS_PREFIX in value:
+        return True
+    if value.startswith("/") or value.startswith("~") or "\\" in value:
+        return True
+    if len(value) >= 2 and value[1] == ":" and value[0].isalpha():
+        return True
+    parts = [p for p in value.split("/") if p]
+    if any(p == ".." for p in parts):
+        return True
+    return False
+
+
+def _display_safe_relative_path(raw: Path | str, repo_root: Path) -> str:
+    raw_str = str(raw).strip()
+    if not raw_str:
+        raise ValueError("Path cannot be empty.")
+    cand = Path(raw_str)
+    if cand.is_absolute():
+        resolved = cand.resolve()
+        root_resolved = repo_root.resolve()
+        if resolved.is_relative_to(root_resolved):
+            return resolved.relative_to(root_resolved).as_posix()
+        return cand.name
+    # Relative path: normalize ./ prefix and check no traversal
+    norm = raw_str.lstrip("./") if raw_str.startswith("./") else raw_str
+    if _is_forbidden_local_path(norm):
+        return Path(raw_str).name
+    return norm
+
+
+def _assert_checkpoint_id_secret_free(value: str) -> None:
+    findings = secrets.scan_text(
+        value,
+        patterns=secrets.load_patterns(),
+        file_path="checkpoint_id",
+    )
+    if findings:
+        rules = ", ".join(sorted({str(f["rule_id"]) for f in findings}))
+        raise ValueError(
+            f"checkpoint_id failed secret/PII scan ({rules}): {findings[0]['redacted']}"
+        )
+
+
+def _normalize_checkpoint_id(
+    checkpoint_id: str | None,
+    checkpoint_run: Path | str | None,
+    repo_root: Path,
+) -> str:
+    """Validate or derive a safe, non-absolute checkpoint_id (strictly no local user paths)."""
+    if checkpoint_id is not None:
+        cleaned = str(checkpoint_id).strip()
+        if not cleaned or _is_forbidden_local_path(cleaned):
+            raise ValueError(
+                "checkpoint_id must be a non-empty relative path or identifier without local absolute paths."
+            )
+        _assert_checkpoint_id_secret_free(cleaned)
+        return cleaned
+    if checkpoint_run is not None:
+        run_str = str(checkpoint_run).strip()
+        if not run_str:
+            raise ValueError("checkpoint_run cannot be empty.")
+        # HF repo reference like org/repo@rev
+        if "@" in run_str and not run_str.startswith("/") and _LOCAL_USERS_PREFIX not in run_str:
+            _assert_checkpoint_id_secret_free(run_str)
+            return run_str
+        derived = _display_safe_relative_path(run_str, repo_root)
+        if _is_forbidden_local_path(derived):
+            raise ValueError("Derived checkpoint_id is not a safe relative identifier.")
+        _assert_checkpoint_id_secret_free(derived)
+        return derived
+    raise ValueError("Single-model benchmark requires checkpoint_id or checkpoint_run.")
+
+
+def _sanitize_run_display(
+    raw_run: Any,
+    *,
+    repo_root: Path,
+    checkpoint_id: str | None = None,
+) -> str | None:
+    if raw_run is None:
+        return None
+    text = str(raw_run).strip()
+    if not text:
+        return None
+    if not _is_forbidden_local_path(text):
+        return text
+    try:
+        resolved = Path(text).resolve()
+        root_resolved = repo_root.resolve()
+        if resolved.is_relative_to(root_resolved):
+            rel = resolved.relative_to(root_resolved).as_posix()
+            if not _is_forbidden_local_path(rel):
+                return rel
+    except OSError:
+        pass
+    if checkpoint_id and not _is_forbidden_local_path(checkpoint_id):
+        return checkpoint_id
+    return Path(text).name
+
+
+def verify_kev_model_identity(
+    model_size: str,
+    health_meta: Mapping[str, Any],
+    *,
+    checkpoint_id: str | None = None,
+    expected_run: str | None = None,
+) -> None:
+    """Verify `/v1/models` reports the exact expected kev model size or custom LoRA checkpoint."""
     raw_run = str(health_meta.get("run") or "").strip()
     if not raw_run:
+        expected_desc = expected_run or checkpoint_id or f"kev-{model_size}"
         raise ModelIdentityError(
-            f"Health check /v1/models returned empty 'run' field; expected {expected_name!r}."
+            f"Health check /v1/models returned empty 'run' field; expected {expected_desc!r}."
         )
+
+    if expected_run is not None or checkpoint_id is not None:
+        raw_norm = raw_run.rstrip("/")
+        raw_no_rev = raw_norm.split("@", 1)[0].strip()
+
+        if expected_run is not None:
+            exp_raw = str(expected_run).strip().rstrip("/")
+            if not exp_raw:
+                raise ModelIdentityError("expected_run cannot be empty.")
+            if "@" in exp_raw:
+                if raw_norm.lower() != exp_raw.lower():
+                    raise ModelIdentityError(
+                        f"Model identity mismatch on kev server: expected run {exp_raw!r}, got {raw_run!r}."
+                    )
+                return
+            exp_rel = exp_raw[2:] if exp_raw.startswith("./") else exp_raw
+            matched = (
+                raw_norm.lower() == exp_raw.lower()
+                or raw_norm.lower() == exp_rel.lower()
+                or raw_norm.lower().endswith("/" + exp_rel.lstrip("/").lower())
+            )
+            if not matched:
+                try:
+                    if Path(raw_norm).expanduser().resolve() == Path(exp_raw).expanduser().resolve():
+                        matched = True
+                except OSError:
+                    pass
+            if not matched:
+                raise ModelIdentityError(
+                    f"Model identity mismatch on kev server: expected run matching {exp_raw!r}, got {raw_run!r}."
+                )
+            return
+
+        assert checkpoint_id is not None
+        cid = str(checkpoint_id).strip().strip("/")
+        if not cid:
+            raise ModelIdentityError("checkpoint_id cannot be empty.")
+        cid_rel = cid[2:] if cid.startswith("./") else cid
+        cid_lower = cid_rel.lower()
+        raw_basename = Path(raw_no_rev).name.lower()
+        matched_cid = (
+            raw_norm.lower() == cid_lower
+            or raw_norm.lower().endswith("/" + cid_lower)
+            or raw_no_rev.lower() == cid_lower
+            or raw_no_rev.lower().endswith("/" + cid_lower)
+            or raw_basename == cid_lower
+        )
+        if not matched_cid:
+            raise ModelIdentityError(
+                f"Model identity mismatch on kev server: expected checkpoint_id {cid!r}, got run={raw_run!r}."
+            )
+        return
+
+    expected_name = f"kev-{model_size}".lower()
     repo_part = raw_run.split("@", 1)[0].strip().lower()
     if repo_part != expected_name and not repo_part.endswith(f"/{expected_name}"):
         raise ModelIdentityError(
@@ -641,6 +808,8 @@ def run_kev_model(
     port: int,
     health_timeout_s: int = 180,
     sandbox_profile_path: Path | None = None,
+    checkpoint_run: Path | str | None = None,
+    checkpoint_id: str | None = None,
 ) -> dict[str, Any]:
     """Start local offline kev.serve (sandbox-exec loopback + lsof audited), run val + golden samples."""
     model_name = f"kev-{model_size}"
@@ -655,26 +824,34 @@ def run_kev_model(
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
     env["KEVH_VENDOR_DIR"] = str(vendor_dir)
+    if checkpoint_run is not None:
+        env["KEVH_KEV_RUN"] = str(checkpoint_run)
     if "/opt/homebrew/bin" not in env.get("PATH", ""):
         env["PATH"] = f"/opt/homebrew/bin:{env.get('PATH', '')}"
 
     serve_script = repo_root / "scripts" / "serve_kev.sh"
     health_script = repo_root / "scripts" / "health_check.sh"
 
+    serve_args = ["bash", str(serve_script), model_size, str(port)]
+    if checkpoint_run is not None:
+        serve_args.extend(["--run", str(checkpoint_run)])
+
     sandbox_bin = shutil.which("sandbox-exec") if sandbox_profile_path is not None else None
+    if sandbox_profile_path is not None and not sandbox_bin:
+        raise OfflineAuditError(
+            f"{model_name} received sandbox_profile_path={sandbox_profile_path}, "
+            "but 'sandbox-exec' binary is unavailable (refusing un-sandboxed fallback)."
+        )
     sandbox_enforced = bool(sandbox_bin and sandbox_profile_path is not None)
     if sandbox_enforced:
         cmd = [
             str(sandbox_bin),
             "-f",
             str(sandbox_profile_path),
-            "bash",
-            str(serve_script),
-            model_size,
-            str(port),
+            *serve_args,
         ]
     else:
-        cmd = ["bash", str(serve_script), model_size, str(port)]
+        cmd = serve_args
 
     log_fh = log_path.open("w", encoding="utf-8")
     proc: subprocess.Popen[Any] | None = None
@@ -725,11 +902,16 @@ def run_kev_model(
             timeout=120.0,
             one_question_per_request=True,
         )
-        # Direct /v1/models identity verification against expected model size
+        # Direct /v1/models identity verification against expected model size or checkpoint
         client_health = client.health()
         merged_health = dict(health_meta)
         merged_health.update({k: v for k, v in client_health.items() if v is not None})
-        verify_kev_model_identity(model_size, merged_health)
+        verify_kev_model_identity(
+            model_size,
+            merged_health,
+            checkpoint_id=checkpoint_id,
+            expected_run=str(checkpoint_run) if checkpoint_run is not None else None,
+        )
         health_meta = merged_health
 
         # Fail-closed lsof loopback-only audit immediately after server startup
@@ -781,7 +963,11 @@ def run_kev_model(
         "backend": "kev-mlx-http",
         "isolation_mode": "one_question_per_request",
         "server_meta": {
-            "run": health_meta.get("run"),
+            "run": _sanitize_run_display(
+                health_meta.get("run"),
+                repo_root=repo_root,
+                checkpoint_id=checkpoint_id,
+            ),
             "backend": health_meta.get("backend"),
             "device": health_meta.get("device"),
         },
@@ -829,6 +1015,11 @@ def run_laya_model(
         env["PATH"] = f"/opt/homebrew/bin:{env.get('PATH', '')}"
 
     sandbox_bin = shutil.which("sandbox-exec") if sandbox_profile_path is not None else None
+    if sandbox_profile_path is not None and not sandbox_bin:
+        raise OfflineAuditError(
+            f"{model_name} received sandbox_profile_path={sandbox_profile_path}, "
+            "but 'sandbox-exec' binary is unavailable (refusing un-sandboxed fallback)."
+        )
     sandbox_enforced = bool(sandbox_bin and sandbox_profile_path is not None)
     node_cmd = [
         "node",
@@ -981,6 +1172,7 @@ def evaluate_model_results(
     thresholds: Mapping[str, Any],
     l2_baseline_fn_rate: float | None,
     nodes_by_id: Mapping[str, Mapping[str, Any]],
+    single_model_mode: bool = False,
 ) -> dict[str, Any]:
     """Compute ECE, val-only temperature scaling, 0.75-0.85 abstain curve, per-node metrics, and verdict."""
     val_records = list(raw_run["val_records"])
@@ -1079,13 +1271,27 @@ def evaluate_model_results(
         else Fraction(0)
     )
 
-    verdict_info = evaluate_model_verdict(
-        ece_calibrated=exact_ece_cal,
-        abstain_rate=exact_abstain_rate,
-        false_negative_rate=exact_fn_rate,
-        l2_baseline_fn_rate=l2_baseline_fn_rate,
-        thresholds=thresholds,
-    )
+    if single_model_mode:
+        verdict_info = evaluate_single_model_verdict(
+            ece_calibrated=exact_ece_cal,
+            abstain_rate=exact_abstain_rate,
+            false_negative_rate=exact_fn_rate,
+            l2_baseline_fn_rate=l2_baseline_fn_rate,
+            thresholds=thresholds,
+            operating_threshold=DEFAULT_OPERATING_THRESHOLD,
+            abstained_count=int(op_point["abstained_count"]),
+            total_samples=int(op_point["total_count"]),
+            false_negative_count=int(op_point["fn_count"]),
+            high_risk_positive_count=int(op_point["high_risk_positive_count"]),
+        )
+    else:
+        verdict_info = evaluate_model_verdict(
+            ece_calibrated=exact_ece_cal,
+            abstain_rate=exact_abstain_rate,
+            false_negative_rate=exact_fn_rate,
+            l2_baseline_fn_rate=l2_baseline_fn_rate,
+            thresholds=thresholds,
+        )
 
     mem_info = dict(raw_run["memory"])
     peak_mem_mb = float(mem_info.get("peak_rss_mb", 0.0))
@@ -1134,13 +1340,81 @@ def evaluate_model_results(
     }
 
 
+def _iter_report_models(report: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    raw_models = report.get("models")
+    if isinstance(raw_models, Mapping):
+        return [v for _, v in sorted(raw_models.items())]
+    if isinstance(raw_models, Sequence) and not isinstance(raw_models, (str, bytes)):
+        return list(raw_models)
+    return []
+
+
+def build_per_node_error_analysis(
+    per_node: Mapping[str, Mapping[str, Any]],
+    *,
+    thresholds: Mapping[str, Any],
+    failed_gates: Sequence[str],
+    golden_records: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build structured 11-L1-node error analysis required by Contract 5 on NO-GO."""
+    records_by_node: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    if golden_records is not None:
+        for rec in golden_records:
+            records_by_node[str(rec["node_id"])].append(rec)
+
+    ece_max = float(thresholds["ece_max"])
+    abstain_max = float(thresholds["abstain_rate_max"])
+    node_analysis: dict[str, dict[str, Any]] = {}
+    total_samples = 0
+    total_errors = 0
+
+    for nid in sorted(per_node.keys()):
+        redline.assert_l1(nid)
+        nd = per_node[nid]
+        cnt = int(nd["count"])
+        total_samples += cnt
+        if nid in records_by_node and len(records_by_node[nid]) == cnt:
+            err_cnt = sum(1 for r in records_by_node[nid] if not bool(r.get("correct")))
+        else:
+            err_cnt = max(0, min(cnt, int(round(cnt * (1.0 - float(nd["accuracy"]))))))
+        total_errors += err_cnt
+        ece_cal = float(nd["ece_calibrated"])
+        abs_rate = float(nd["abstain_rate_at_node_threshold"])
+        fn_rate = float(nd["false_negative_rate_at_node_threshold"])
+        node_analysis[nid] = {
+            "count": cnt,
+            "primitive": str(nd["primitive"]),
+            "accuracy": float(nd["accuracy"]),
+            "error_count": err_cnt,
+            "error_rate": round(float(Fraction(err_cnt, cnt)), 6) if cnt > 0 else 0.0,
+            "ece_raw": float(nd["ece_raw"]),
+            "ece_calibrated": ece_cal,
+            "abstain_rate_at_node_threshold": abs_rate,
+            "false_negative_rate_at_node_threshold": fn_rate,
+            "exceeds_ece_gate": ece_cal > ece_max,
+            "exceeds_abstain_gate": abs_rate > abstain_max,
+        }
+
+    return {
+        "verdict": "NO-GO",
+        "failed_gates": list(failed_gates),
+        "total_samples": total_samples,
+        "total_errors": total_errors,
+        "overall_error_rate": round(float(Fraction(total_errors, total_samples)), 6)
+        if total_samples > 0
+        else 0.0,
+        "per_node": node_analysis,
+    }
+
+
 def render_markdown_report(report: Mapping[str, Any]) -> str:
     """Render a clean, self-contained Markdown report with zero local user paths."""
     env = report["env"]
     ds = report["dataset"]
     th = report["thresholds_used"]
     disc = report["disclosures"]
-    models = report["models"]
+    models = _iter_report_models(report)
+    is_single_model = report.get("report_mode") == "single_model"
     proof = report.get("offline_proof", {})
     proof_mode = str(proof.get("mode", "unknown"))
     sb_laya = bool(proof.get("sandbox_strict_laya", False))
@@ -1148,16 +1422,27 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     lsof_passed = int(proof.get("lsof_checks_passed", 0))
     outbound_detected = int(proof.get("outbound_sockets_detected", -1))
 
-    if (
-        proof_mode == "sandbox_exec_and_lsof_audit"
-        and sb_laya
-        and sb_kev
-        and lsof_passed >= 4
-        and outbound_detected == 0
-    ):
+    if is_single_model:
+        sandbox_full_ok = (
+            proof_mode == "sandbox_exec_and_lsof_audit"
+            and sb_kev
+            and lsof_passed >= 2
+            and outbound_detected == 0
+        )
+    else:
+        sandbox_full_ok = (
+            proof_mode == "sandbox_exec_and_lsof_audit"
+            and sb_laya
+            and sb_kev
+            and lsof_passed >= 4
+            and outbound_detected == 0
+        )
+
+    if sandbox_full_ok:
         offline_summary_line = (
             f"- **離線封鎖與稽核實證**：`mode = {proof_mode}`"
-            f"（`HF_HUB_OFFLINE=1`，`sandbox_loopback_kev = true`，`sandbox_strict_laya = true`，"
+            f"（`HF_HUB_OFFLINE=1`，`sandbox_loopback_kev = {str(sb_kev).lower()}`，"
+            f"`sandbox_strict_laya = {str(sb_laya).lower()}`，"
             f"通過 `{lsof_passed}` 次 fail-closed `lsof` 稽核，`outbound_sockets_detected = 0`，"
             "於 macOS Seatbelt + `lsof` 實證下未發生對外網路外送）"
         )
@@ -1169,37 +1454,54 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             "本環境未啟用完整 kernel `sandbox-exec` 封鎖，故不宣稱 kernel 級零外送證明）"
         )
 
+    title = (
+        f"# Phase 1 條件式 LoRA 單模型複測與裁決報告（`{report.get('model')}`）"
+        if is_single_model
+        else "# Phase 1 ECE 校準、溫度縮放、棄權曲線與裁決實測報告"
+    )
     lines: list[str] = [
-        "# Phase 1 ECE 校準、溫度縮放、棄權曲線與裁決實測報告",
+        title,
         "",
         f"- **產出時間（UTC）**：`{report['generated_at_utc']}`",
         offline_summary_line,
         f"- **Phase 1 流量開關（`enables_l1_traffic`）**：`{report['enables_l1_traffic']}`",
         f"- **頂層裁決（`verdict`）**：**`{report['verdict']}`**（原因：`{report['verdict_reason']}`）",
-        f"- **資料規模**：`val` = {ds['val_count']} 筆（僅用於溫度縮放擬合）、`golden` = {ds['golden_count']} 筆（11 個 L1 節點評估，零 L0/L2 混入）",
-        f"- **門檻（唯讀自 `config/thresholds.json`）**：`ece_max = {th['ece_max']}`、`abstain_rate_max = {th['abstain_rate_max']}`、`abstain_threshold_range = {th['abstain_threshold_range']}`",
-        "",
-        "## 1. 實測硬體、工具鏈與離線稽核證據",
-        "",
-        "| 項目 | 實測環境值 |",
-        "|---|---|",
-        f"| 機型（`hw.model`） | `{env['machine_model']}` |",
-        f"| 處理器 | `{env['cpu_brand']}`（`{env['arch']}`） |",
-        f"| 統一記憶體總量 | `{env['total_memory_gb']} GB` |",
-        f"| 作業系統 | `{env['os_version']}` |",
-        f"| Python | `{env['python_version']}` |",
-        f"| Node.js | `{env['node_version']}` |",
-        f"| MLX（`vendor/kev`） | `{env['mlx_version']}` |",
-        f"| `onnxruntime-node` / `@receptron/laya` | `{env['onnxruntime_node_version']}` / `{env['laya_package_version']}` |",
-        f"| 離線封鎖模式（`offline_proof.mode`） | `{proof_mode}` |",
-        f"| `sandbox_loopback_kev` / `sandbox_strict_laya` | `{sb_kev}` / `{sb_laya}` |",
-        f"| `lsof` 稽核通過次數 / 對外 socket 偵測數 | `{lsof_passed}` / `{outbound_detected}` |",
-        "",
-        "### 1.1 逐模型離線封鎖與 `lsof` 稽核明細",
-        "",
-        "| 模型 | 強制模式 | `sandbox-exec` 啟用 | `sandbox_profile` | `lsof` 通過次數 | 偵測對外 socket 數 |",
-        "|---|---|---|---:|---:|---:|",
     ]
+    if is_single_model:
+        l2_src = report.get("l2_baseline_source", {})
+        lines.extend(
+            [
+                f"- **報告模式（`report_mode`）**：`single_model`（模型：`{report.get('model')}`，檢查點：`{report.get('checkpoint_id')}`）",
+                f"- **實測 L2 基準來源**：`{l2_src.get('path', 'unknown')}`（`input_sha256={l2_src.get('input_sha256', '')}`，`l2_baseline_fn_rate={report.get('l2_baseline_fn_rate')}`）",
+            ]
+        )
+    lines.extend(
+        [
+            f"- **資料規模**：`val` = {ds['val_count']} 筆（僅用於溫度縮放擬合）、`golden` = {ds['golden_count']} 筆（11 個 L1 節點評估，零 L0/L2 混入）",
+            f"- **門檻（唯讀自 `config/thresholds.json`）**：`ece_max = {th['ece_max']}`、`abstain_rate_max = {th['abstain_rate_max']}`、`abstain_threshold_range = {th['abstain_threshold_range']}`",
+            "",
+            "## 1. 實測硬體、工具鏈與離線稽核證據",
+            "",
+            "| 項目 | 實測環境值 |",
+            "|---|---|",
+            f"| 機型（`hw.model`） | `{env['machine_model']}` |",
+            f"| 處理器 | `{env['cpu_brand']}`（`{env['arch']}`） |",
+            f"| 統一記憶體總量 | `{env['total_memory_gb']} GB` |",
+            f"| 作業系統 | `{env['os_version']}` |",
+            f"| Python | `{env['python_version']}` |",
+            f"| Node.js | `{env['node_version']}` |",
+            f"| MLX（`vendor/kev`） | `{env['mlx_version']}` |",
+            f"| `onnxruntime-node` / `@receptron/laya` | `{env['onnxruntime_node_version']}` / `{env['laya_package_version']}` |",
+            f"| 離線封鎖模式（`offline_proof.mode`） | `{proof_mode}` |",
+            f"| `sandbox_loopback_kev` / `sandbox_strict_laya` | `{sb_kev}` / `{sb_laya}` |",
+            f"| `lsof` 稽核通過次數 / 對外 socket 偵測數 | `{lsof_passed}` / `{outbound_detected}` |",
+            "",
+            "### 1.1 逐模型離線封鎖與 `lsof` 稽核明細",
+            "",
+            "| 模型 | 強制模式 | `sandbox-exec` 啟用 | `sandbox_profile` | `lsof` 通過次數 | 偵測對外 socket 數 |",
+            "|---|---|---|---:|---:|---:|",
+        ]
+    )
     per_model_proof = proof.get("per_model_proof", {})
     for m in models:
         mname = str(m["model"])
@@ -1211,10 +1513,15 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             f"{mp.get('lsof_checks_passed', 0)} | "
             f"{mp.get('outbound_sockets_detected', -1)} |"
         )
+    sec2_title = (
+        "## 2. 單模型複測總覽表（Golden 497 筆）"
+        if is_single_model
+        else "## 2. 三模型總覽對照表（Golden 497 筆）"
+    )
     lines.extend(
         [
             "",
-            "## 2. 三模型總覽對照表（Golden 497 筆）",
+            sec2_title,
             "",
             "| 模型 | 準確率 | 原始 ECE | 校準後 ECE | 溫度 T（val 擬合） | p50 / p95 延遲（ms） | RSS 峰值（MB） | 棄權率（τ=0.80） | FN 率（τ=0.80） | L2 FN 基準 | 裁決 |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
@@ -1259,10 +1566,10 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             "",
         ]
     )
-    for m in models:
+    for idx_m, m in enumerate(models, start=1):
         lines.extend(
             [
-                f"### 4.{models.index(m) + 1} `{m['model']}`",
+                f"### 4.{idx_m} `{m['model']}`",
                 "",
                 "| 門檻 τ | 棄權率 | 覆蓋率 | 覆蓋準確率 | 高風險漏判率（FN） | 覆蓋筆數 / 總筆數 |",
                 "|---:|---:|---:|---:|---:|---:|",
@@ -1283,10 +1590,10 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             "",
         ]
     )
-    for m in models:
+    for idx_m, m in enumerate(models, start=1):
         lines.extend(
             [
-                f"### 5.{models.index(m) + 1} `{m['model']}` 逐節點表現",
+                f"### 5.{idx_m} `{m['model']}` 逐節點表現",
                 "",
                 "| 節點 | 原語 | 筆數 | 節點門檻 | 準確率 | 原始 ECE | 校準後 ECE | 節點門檻棄權率 | 節點門檻 FN 率 | p50 / p95（ms） |",
                 "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -1314,27 +1621,49 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 )
             lines.append("")
 
-    lt = report["lora_trigger"]
+    if "lora_trigger" in report:
+        lt = report["lora_trigger"]
+        lines.extend(
+            [
+                "## 6. 條件式 LoRA 觸發判定（唯讀，不執行訓練）",
+                "",
+                f"- **是否全體觸發 LoRA（`should_trigger_lora`）**：`{lt['should_trigger_lora']}`",
+                f"- **是否有任一模型超過 ECE 門檻（`any_model_exceeds_ece`）**：`{lt['any_model_exceeds_ece']}`",
+                f"- **超過 `ece_max={lt['ece_max']}` 模型**：`{[x['model'] for x in lt['triggered_models']]}`",
+                f"- **達標 `ece_max={lt['ece_max']}` 模型**：`{[x['model'] for x in lt['passing_models']]}`",
+                f"- **是否執行訓練（`training_executed`）**：`{lt['training_executed']}`",
+                "",
+            ]
+        )
+
+    if is_single_model and report.get("verdict") == "NO-GO":
+        rb = report.get("rollback", {})
+        ea = report.get("error_analysis", {})
+        lines.extend(
+            [
+                "## 6. NO-GO 回滾紀錄與逐節點錯誤分析",
+                "",
+                f"- **棄用檢查點（`checkpoint_id`）**：`{rb.get('checkpoint_id', '')}`",
+                f"- **回滾動作**：`{rb.get('action', '')}`（`deprecated={rb.get('deprecated')}`，`enables_l1_traffic={rb.get('enables_l1_traffic')}`）",
+                f"- **說明**：{rb.get('note', '')}",
+                f"- **總錯誤數**：`{ea.get('total_errors', 'N/A')}` / `{ea.get('total_samples', 'N/A')}`（失敗門檻：`{ea.get('failed_gates', [])}`）",
+                "",
+            ]
+        )
+
     lines.extend(
         [
-            "## 6. 條件式 LoRA 觸發判定（唯讀，不執行訓練）",
-            "",
-            f"- **是否全體觸發 LoRA（`should_trigger_lora`）**：`{lt['should_trigger_lora']}`",
-            f"- **是否有任一模型超過 ECE 門檻（`any_model_exceeds_ece`）**：`{lt['any_model_exceeds_ece']}`",
-            f"- **超過 `ece_max={lt['ece_max']}` 模型**：`{[x['model'] for x in lt['triggered_models']]}`",
-            f"- **達標 `ece_max={lt['ece_max']}` 模型**：`{[x['model'] for x in lt['passing_models']]}`",
-            f"- **是否執行訓練（`training_executed`）**：`{lt['training_executed']}`",
-            "",
             "## 7. 假設揭露與量測限制（A3 / A4 / 統一記憶體 / 原語分離）",
             "",
             f"- **假設 A3（規則推導標籤與 draft 狀態鎖）**：{disc['a3_rule_derived_labels']}",
-            f"- **假設 A4（L2 偽陰性基準缺失）**：{disc['a4_l2_baseline']['note']}",
+            f"- **假設 A4（L2 偽陰性基準）**：{disc['a4_l2_baseline']['note']}",
             f"- **記憶體量測限制**：{disc['memory_measurement_limitation']}",
             f"- **Score / Answer Confidence 分離契約**：{disc['score_confidence_contract']}",
-            f"- **Laya 批次推論說明**：{disc['laya_execution_note']}",
-            "",
         ]
     )
+    if "laya_execution_note" in disc:
+        lines.append(f"- **Laya 批次推論說明**：{disc['laya_execution_note']}")
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -1344,9 +1673,25 @@ def run_offline_benchmark(
     port_08b: int = 18108,
     port_4b: int = 18109,
     health_timeout_s: int = 180,
-    require_sandbox: bool = False,
+    require_sandbox: bool | None = None,
+    report_mode: str = "three_model",
+    model: str | None = None,
+    checkpoint_id: str | None = None,
+    checkpoint_run: Path | str | None = None,
+    l2_baseline_path: Path | str | None = None,
+    rollback_record_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Execute full offline 3-model Phase 1 benchmark and return structured report dict."""
+    """Execute offline Phase 1 benchmark (3-model default or single-model LoRA retest)."""
+    if report_mode not in ("three_model", "single_model"):
+        raise ValueError(
+            f"Unsupported report_mode {report_mode!r}: expected 'three_model' or 'single_model'."
+        )
+    if report_mode == "single_model" and require_sandbox is False:
+        raise OfflineAuditError(
+            "Single-model LoRA benchmark requires require_sandbox=True; "
+            "degraded execution without sandbox-exec is forbidden."
+        )
+
     root = Path(repo_root).resolve() if repo_root is not None else registry.find_repo_root()
     thresholds = registry.load_thresholds(root / "config" / "thresholds.json")
     all_nodes = registry.load_nodes(root / "config" / "nodes.json")
@@ -1359,6 +1704,162 @@ def run_offline_benchmark(
     samples_golden = load_jsonl_samples(golden_path, expected_split="golden")
 
     vendor_dir = _resolve_asset_dir("KEVH_VENDOR_DIR", "vendor", "vendor", "kev/.venv/bin/python", root)
+
+    if report_mode == "single_model":
+        target_model = "kev-4b" if model in (None, "kev-4b", "4b") else str(model)
+        if target_model not in SINGLE_MODEL_ALLOWED:
+            raise ValueError(
+                f"Single-model mode only supports {list(SINGLE_MODEL_ALLOWED)!r}, got {model!r}."
+            )
+        safe_checkpoint_id = _normalize_checkpoint_id(checkpoint_id, checkpoint_run, root)
+        a4_info = probe_l2_baseline(
+            repo_root=root,
+            l2_report_path=l2_baseline_path,
+            require_empirical=True,
+            expected_n=len(samples_golden),
+        )
+        l2_baseline_fn_rate = a4_info["l2_baseline_fn_rate"]
+
+        enforcement = probe_offline_enforcement(root / ".scratch", require_sandbox=True)
+        if not enforcement.get("sandbox_loopback_kev") or enforcement.get("loopback_sb_path") is None:
+            raise OfflineAuditError(
+                "Single-model LoRA benchmark requires active macOS sandbox-exec loopback_only enforcement; "
+                "refusing degraded service startup."
+            )
+        raw_4b = run_kev_model(
+            "4b",
+            samples_val,
+            samples_golden,
+            repo_root=root,
+            vendor_dir=vendor_dir,
+            port=port_4b,
+            health_timeout_s=health_timeout_s,
+            sandbox_profile_path=enforcement["loopback_sb_path"],
+            checkpoint_run=checkpoint_run,
+            checkpoint_id=safe_checkpoint_id,
+        )
+
+        raw_proof = raw_4b.get("offline_proof", {})
+        if (
+            raw_proof.get("sandbox_enforced") is not True
+            or raw_proof.get("sandbox_profile") != "loopback_only"
+        ):
+            raise OfflineAuditError(
+                "Single-model LoRA benchmark requires sandbox_enforced=True and "
+                f"sandbox_profile='loopback_only', got {raw_proof!r}."
+            )
+
+        per_model_proof = {target_model: dict(raw_4b["offline_proof"])}
+        total_lsof_passed = int(per_model_proof[target_model]["lsof_checks_passed"])
+        total_outbound = int(per_model_proof[target_model]["outbound_sockets_detected"])
+        offline_proof: dict[str, Any] = {
+            "mode": "sandbox_exec_and_lsof_audit",
+            "hf_hub_offline": True,
+            "transformers_offline": True,
+            "sandbox_strict_laya": False,
+            "sandbox_loopback_kev": True,
+            "lsof_checks_passed": total_lsof_passed,
+            "outbound_sockets_detected": total_outbound,
+            "per_model_proof": per_model_proof,
+        }
+
+        evaluated_4b = evaluate_model_results(
+            raw_4b,
+            thresholds=thresholds,
+            l2_baseline_fn_rate=l2_baseline_fn_rate,
+            nodes_by_id=nodes_by_id,
+            single_model_mode=True,
+        )
+        overall = evaluate_overall_verdict(
+            [evaluated_4b],
+            thresholds,
+            required_models=(target_model,),
+            single_model_mode=True,
+        )
+        if (
+            overall["verdict"] != evaluated_4b["verdict"]
+            or overall["reason"] != evaluated_4b["verdict_reason"]
+        ):
+            raise RuntimeError(
+                "Single-model verdict consistency violation: "
+                f"model_verdict={evaluated_4b['verdict']!r} ({evaluated_4b['verdict_reason']!r}) != "
+                f"top_verdict={overall['verdict']!r} ({overall['reason']!r})."
+            )
+
+        try:
+            node_modules_dir: Path | None = _resolve_asset_dir(
+                "NODE_PATH", "node_modules", "node_modules", "@receptron/laya/dist/index.js", root
+            )
+        except FileNotFoundError:
+            node_modules_dir = None
+
+        report: dict[str, Any] = {
+            "schema_version": 1,
+            "report_mode": "single_model",
+            "model": target_model,
+            "checkpoint_id": safe_checkpoint_id,
+            "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "offline_mode": True,
+            "offline_proof": offline_proof,
+            "enables_l1_traffic": False,
+            "dataset": {
+                "val_path": "data/lora/val.jsonl",
+                "golden_path": "data/golden/all.jsonl",
+                "val_count": len(samples_val),
+                "golden_count": len(samples_golden),
+                "l1_node_count": len(l1_list),
+                "l1_nodes": sorted(nodes_by_id.keys()),
+            },
+            "thresholds_used": dict(thresholds),
+            "verdict": overall["verdict"],
+            "verdict_reason": overall["reason"],
+            "ece_calibrated": evaluated_4b["ece_calibrated"],
+            "abstain_rate": evaluated_4b["abstain_rate"],
+            "fn_rate": evaluated_4b["false_negative_rate"],
+            "l2_baseline_fn_rate": l2_baseline_fn_rate,
+            "l2_baseline_source": {
+                "path": str(a4_info["source_path"]),
+                "input_sha256": str(a4_info["input_sha256"]),
+                "executor": str(a4_info["executor"]),
+                "n": int(a4_info["n"]),
+            },
+            "env": collect_env_info(vendor_dir=vendor_dir, node_modules_dir=node_modules_dir),
+            "disclosures": {
+                "a3_rule_derived_labels": A3_DISCLOSURE_NOTE,
+                "a4_l2_baseline": a4_info,
+                "memory_measurement_limitation": UNIFIED_MEMORY_LIMITATION_NOTE,
+                "score_confidence_contract": SCORE_CONFIDENCE_CONTRACT_NOTE,
+                "fn_definition": FN_DEFINITION_NOTE,
+            },
+            "models": {target_model: evaluated_4b},
+        }
+        if overall["verdict"] == "NO-GO":
+            failed_gates = list(overall.get("reasons") or [overall["reason"]])
+            rb_entry: dict[str, Any] = {
+                "action": "deprecate_checkpoint_and_maintain_l0_l2",
+                "checkpoint_id": safe_checkpoint_id,
+                "deprecated": True,
+                "enables_l1_traffic": False,
+                "review_pr_modified": False,
+                "failed_gates": failed_gates,
+                "reason": overall["reason"],
+                "note": (
+                    f"條件式 LoRA 檢查點 {safe_checkpoint_id} 未同時達成全部硬門檻（{', '.join(failed_gates)}），"
+                    "依契約 5 誠實裁決 NO-GO 並棄用檢查點，維持 L0 + L2 架構且不修改 review-pr.md。"
+                ),
+            }
+            if rollback_record_path is not None:
+                rb_entry["record_path"] = _display_safe_relative_path(rollback_record_path, root)
+            report["rollback"] = rb_entry
+            report["error_analysis"] = build_per_node_error_analysis(
+                evaluated_4b["per_node"],
+                thresholds=thresholds,
+                failed_gates=failed_gates,
+                golden_records=raw_4b.get("golden_records"),
+            )
+        return report
+
+    # Default 3-model Phase 1 benchmark path (100% preserved)
     models_dir = _resolve_asset_dir(
         "KEVH_MODELS_DIR", ".models", ".models", "laya-multilingual/laya.onnx", root
     )
@@ -1366,8 +1867,13 @@ def run_offline_benchmark(
         "NODE_PATH", "node_modules", "node_modules", "@receptron/laya/dist/index.js", root
     )
 
-    enforcement = probe_offline_enforcement(root / ".scratch", require_sandbox=require_sandbox)
-    a4_info = probe_l2_baseline(repo_root=root)
+    effective_require_sandbox = bool(require_sandbox) if require_sandbox is not None else False
+    enforcement = probe_offline_enforcement(root / ".scratch", require_sandbox=effective_require_sandbox)
+    a4_info = (
+        probe_l2_baseline(repo_root=root, l2_report_path=l2_baseline_path)
+        if l2_baseline_path is not None
+        else probe_l2_baseline(repo_root=root)
+    )
     l2_baseline_fn_rate = a4_info["l2_baseline_fn_rate"]
 
     raw_08b = run_kev_model(
@@ -1405,7 +1911,7 @@ def run_offline_benchmark(
     }
     total_lsof_passed = sum(int(p["lsof_checks_passed"]) for p in per_model_proof.values())
     total_outbound = sum(int(p["outbound_sockets_detected"]) for p in per_model_proof.values())
-    offline_proof: dict[str, Any] = {
+    offline_proof = {
         "mode": str(enforcement["mode"]),
         "hf_hub_offline": True,
         "transformers_offline": True,
@@ -1427,7 +1933,7 @@ def run_offline_benchmark(
     ]
 
     overall = evaluate_overall_verdict(evaluated_models, thresholds)
-    report: dict[str, Any] = {
+    report = {
         "schema_version": 1,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "offline_mode": True,

@@ -20,16 +20,22 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from kevh import redline, registry  # noqa: E402
+from kevh import redline, registry, secrets  # noqa: E402
 from kevh.bench.ece import exact_ece_fraction_from_bins  # noqa: E402
 from kevh.bench.verdict import (  # noqa: E402
     REQUIRED_MODELS,
+    SINGLE_MODEL_ALLOWED,
+    SINGLE_MODEL_VERDICTS,
     VALID_VERDICTS,
+    assert_thresholds_locked,
     evaluate_model_verdict,
     evaluate_overall_verdict,
+    evaluate_single_model_verdict,
 )
+from kevh.l2.verifier import verify_l2_report_dict  # noqa: E402
 
 _LOCAL_USERS_PREFIX = "/" + "Users/"
+_SHA256_HEX_CHARS = frozenset("0123456789abcdef")
 _REQUIRED_MODEL_FIELDS = (
     "model",
     "sample_count",
@@ -447,6 +453,51 @@ def _thresholds_equal(actual: Mapping[str, Any], expected: Mapping[str, Any]) ->
     return True
 
 
+def _is_safe_relative_identifier(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    if _LOCAL_USERS_PREFIX in cleaned:
+        return False
+    if cleaned.startswith("/") or cleaned.startswith("~") or "\\" in cleaned:
+        return False
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        return False
+    if any(part == ".." for part in cleaned.split("/")):
+        return False
+    return True
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _SHA256_HEX_CHARS for ch in value)
+
+
+def _contains_local_users_prefix(obj: Any) -> bool:
+    if isinstance(obj, str):
+        return _LOCAL_USERS_PREFIX in obj
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if _contains_local_users_prefix(k) or _contains_local_users_prefix(v):
+                return True
+    elif isinstance(obj, Sequence) and not isinstance(obj, (bytes, bytearray)):
+        for item in obj:
+            if _contains_local_users_prefix(item):
+                return True
+    return False
+
+
+def _rates_bit_for_bit_equal(a: Any, b: Any) -> bool:
+    if not _is_finite_number(a) or not _is_finite_number(b):
+        return False
+    dec_a = _parse_finite_decimal(a)
+    dec_b = _parse_finite_decimal(b)
+    if dec_a is None or dec_b is None:
+        return False
+    return float(a) == float(b) and dec_a == dec_b
+
+
 def verify_report_dict(
     report: Mapping[str, Any],
     *,
@@ -454,15 +505,33 @@ def verify_report_dict(
     expected_golden_count: int,
     expected_l1_nodes: Sequence[str],
     raw_text: str | None = None,
+    l2_baseline_path: Path | str | None = None,
+    repo_root: Path | str | None = None,
 ) -> list[str]:
-    """Validate report integrity and return list of violation messages (empty == pass)."""
+    """Validate report integrity (3-model default or single_model LoRA mode) and return violation messages."""
     errors: list[str] = []
 
-    if raw_text is not None and _LOCAL_USERS_PREFIX in raw_text:
+    if (raw_text is not None and _LOCAL_USERS_PREFIX in raw_text) or _contains_local_users_prefix(report):
         errors.append("Report contains forbidden local absolute user path prefix.")
 
+    # 0. Determine report_mode and branch strictly
+    raw_mode = report.get("report_mode")
+    if raw_mode is None or raw_mode == "three_model":
+        is_single_model = False
+    elif raw_mode == "single_model":
+        is_single_model = True
+    else:
+        errors.append(
+            f"Invalid 'report_mode': {raw_mode!r} (expected 'three_model' or 'single_model')."
+        )
+        is_single_model = False
+
+    required_models: tuple[str, ...] = SINGLE_MODEL_ALLOWED if is_single_model else REQUIRED_MODELS
+    min_lsof_checks = 2 if is_single_model else 4
+    allowed_verdicts = SINGLE_MODEL_VERDICTS if is_single_model else VALID_VERDICTS
+
     # 1. Top-level required keys
-    for key in (
+    top_required = [
         "verdict",
         "thresholds_used",
         "env",
@@ -472,7 +541,21 @@ def verify_report_dict(
         "enables_l1_traffic",
         "offline_mode",
         "offline_proof",
-    ):
+    ]
+    if is_single_model:
+        top_required.extend(
+            [
+                "report_mode",
+                "model",
+                "checkpoint_id",
+                "ece_calibrated",
+                "abstain_rate",
+                "fn_rate",
+                "l2_baseline_fn_rate",
+                "l2_baseline_source",
+            ]
+        )
+    for key in top_required:
         if key not in report:
             errors.append(f"Missing top-level field: {key!r}")
 
@@ -481,6 +564,46 @@ def verify_report_dict(
 
     if report.get("offline_mode") is not True:
         errors.append("Phase 1 report must enforce offline_mode == true.")
+
+    if is_single_model:
+        top_model = report.get("model")
+        if top_model not in SINGLE_MODEL_ALLOWED:
+            errors.append(
+                f"Single-model report 'model' must be one of {list(SINGLE_MODEL_ALLOWED)!r}, got {top_model!r}."
+            )
+        ckpt_id = report.get("checkpoint_id")
+        if not _is_safe_relative_identifier(ckpt_id):
+            errors.append(
+                f"Single-model report 'checkpoint_id' must be a non-empty relative path or identifier "
+                f"without local absolute paths, got {ckpt_id!r}."
+            )
+        patterns = secrets.load_patterns()
+        serialized_report = json.dumps(
+            report,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+            default=str,
+        )
+        secret_findings = secrets.scan_text(
+            serialized_report,
+            patterns=patterns,
+            file_path="single_model_report",
+        )
+        if raw_text is not None and raw_text != serialized_report:
+            secret_findings.extend(
+                secrets.scan_text(
+                    raw_text,
+                    patterns=patterns,
+                    file_path="single_model_report_raw",
+                )
+            )
+        if secret_findings:
+            rules = ", ".join(sorted({str(f["rule_id"]) for f in secret_findings}))
+            errors.append(
+                f"Single-model report failed secret/PII scan ({rules}, "
+                f"{len(secret_findings)} finding(s), e.g. {secret_findings[0]['redacted']})."
+            )
 
     # 1b. Offline proof structure and zero outbound socket enforcement
     offline_proof = report.get("offline_proof")
@@ -495,20 +618,32 @@ def verify_report_dict(
             )
         sb_laya = offline_proof.get("sandbox_strict_laya")
         sb_kev = offline_proof.get("sandbox_loopback_kev")
-        if not isinstance(sb_laya, bool):
-            errors.append("'offline_proof.sandbox_strict_laya' must be a boolean.")
         if not isinstance(sb_kev, bool):
             errors.append("'offline_proof.sandbox_loopback_kev' must be a boolean.")
-        if proof_mode == "sandbox_exec_and_lsof_audit" and (sb_laya is not True or sb_kev is not True):
+        if not is_single_model and not isinstance(sb_laya, bool):
+            errors.append("'offline_proof.sandbox_strict_laya' must be a boolean.")
+        if is_single_model:
+            if proof_mode != "sandbox_exec_and_lsof_audit":
+                errors.append(
+                    "Single-model report requires 'offline_proof.mode' == 'sandbox_exec_and_lsof_audit', "
+                    f"got {proof_mode!r}."
+                )
+            if sb_kev is not True:
+                errors.append(
+                    "Single-model report requires 'offline_proof.sandbox_loopback_kev' == True, "
+                    f"got {sb_kev!r}."
+                )
+        elif proof_mode == "sandbox_exec_and_lsof_audit" and (sb_laya is not True or sb_kev is not True):
             errors.append(
                 "'offline_proof.mode' claims 'sandbox_exec_and_lsof_audit' but "
                 f"sandbox_strict_laya={sb_laya!r}, sandbox_loopback_kev={sb_kev!r}."
             )
 
         lsof_passed = offline_proof.get("lsof_checks_passed")
-        if not _is_non_negative_int(lsof_passed) or int(lsof_passed) < 4:
+        if not _is_non_negative_int(lsof_passed) or int(lsof_passed) < min_lsof_checks:
             errors.append(
-                f"'offline_proof.lsof_checks_passed' must be an integer >= 4, got {lsof_passed!r}."
+                f"'offline_proof.lsof_checks_passed' must be an integer >= {min_lsof_checks}, "
+                f"got {lsof_passed!r}."
             )
 
         outbound_detected = offline_proof.get("outbound_sockets_detected")
@@ -521,9 +656,14 @@ def verify_report_dict(
         if not isinstance(per_model_proof, Mapping):
             errors.append("'offline_proof.per_model_proof' must be a JSON object.")
         else:
+            if is_single_model and set(per_model_proof.keys()) != set(required_models):
+                errors.append(
+                    f"Single-model 'offline_proof.per_model_proof' keys {sorted(per_model_proof.keys())} "
+                    f"!= {list(required_models)!r}."
+                )
             per_model_lsof_sum = 0
             all_per_model_lsof_valid = True
-            for req_model in REQUIRED_MODELS:
+            for req_model in required_models:
                 mp = per_model_proof.get(req_model)
                 if not isinstance(mp, Mapping):
                     errors.append(f"'offline_proof.per_model_proof' missing object for {req_model!r}.")
@@ -550,6 +690,18 @@ def verify_report_dict(
                         f"'offline_proof.per_model_proof[{req_model!r}].sandbox_enforced' ({mp_sb}) "
                         f"disagrees with sandbox_loopback_kev ({sb_kev})."
                     )
+                if is_single_model:
+                    if mp_sb is not True:
+                        errors.append(
+                            f"Single-model 'offline_proof.per_model_proof[{req_model!r}].sandbox_enforced' "
+                            f"must be True, got {mp_sb!r}."
+                        )
+                    mp_profile = mp.get("sandbox_profile")
+                    if mp_profile != "loopback_only":
+                        errors.append(
+                            f"Single-model 'offline_proof.per_model_proof[{req_model!r}].sandbox_profile' "
+                            f"must be 'loopback_only', got {mp_profile!r}."
+                        )
                 mp_lsof = mp.get("lsof_checks_passed")
                 if not _is_non_negative_int(mp_lsof):
                     errors.append(
@@ -578,15 +730,20 @@ def verify_report_dict(
                     f"per_model_proof lsof_checks_passed ({per_model_lsof_sum})."
                 )
 
-    # 2. Thresholds must strictly equal config/thresholds.json (catch any threshold relaxation)
+    # 2. Thresholds must strictly equal config/thresholds.json AND canonical Contract 1 lock
     thresholds_used = report.get("thresholds_used")
     if not isinstance(thresholds_used, Mapping):
         errors.append("'thresholds_used' must be a JSON object.")
-    elif not _thresholds_equal(thresholds_used, expected_thresholds):
-        errors.append(
-            f"'thresholds_used' mismatch against config/thresholds.json: "
-            f"got {dict(thresholds_used)!r}, expected {dict(expected_thresholds)!r}"
-        )
+    else:
+        if not _thresholds_equal(thresholds_used, expected_thresholds):
+            errors.append(
+                f"'thresholds_used' mismatch against config/thresholds.json: "
+                f"got {dict(thresholds_used)!r}, expected {dict(expected_thresholds)!r}"
+            )
+        try:
+            assert_thresholds_locked(thresholds_used)
+        except ValueError as exc:
+            errors.append(f"'thresholds_used' failed canonical threshold lock: {exc}")
 
     # 3. Environment metadata
     env = report.get("env")
@@ -623,10 +780,111 @@ def verify_report_dict(
             )
 
     # 6. Models presence and schema checks
-    models = report.get("models")
-    if not isinstance(models, list) or not models:
-        errors.append("'models' must be a non-empty list.")
-        return errors
+    raw_models = report.get("models")
+    if is_single_model:
+        if isinstance(raw_models, Mapping):
+            if set(raw_models.keys()) != set(required_models):
+                errors.append(
+                    f"Single-model 'models' keys {sorted(raw_models.keys())} != {list(required_models)!r}."
+                )
+            models = list(raw_models.values())
+        elif isinstance(raw_models, list) and len(raw_models) == 1:
+            models = list(raw_models)
+        else:
+            errors.append(
+                "Single-model 'models' must be a mapping {'kev-4b': ...} or a 1-element list."
+            )
+            return errors
+    else:
+        if not isinstance(raw_models, list) or not raw_models:
+            errors.append("'models' must be a non-empty list.")
+            return errors
+        models = raw_models
+
+    # 6a. Single-model top-level empirical L2 baseline check & cross-verification
+    top_l2_fn = report.get("l2_baseline_fn_rate") if is_single_model else None
+    if is_single_model:
+        if top_l2_fn is None or not _is_finite_number(top_l2_fn) or not (0.0 <= float(top_l2_fn) <= 1.0):
+            errors.append(
+                f"Single-model 'l2_baseline_fn_rate' must be a non-null number in [0, 1], got {top_l2_fn!r}."
+            )
+        l2_source = report.get("l2_baseline_source")
+        l2_src_path_str: str | None = None
+        l2_src_sha: str | None = None
+        if not isinstance(l2_source, Mapping):
+            errors.append("Single-model 'l2_baseline_source' must be a JSON object.")
+        else:
+            raw_src_path = l2_source.get("path")
+            if not _is_safe_relative_identifier(raw_src_path):
+                errors.append(
+                    f"Single-model 'l2_baseline_source.path' must be a safe relative path, got {raw_src_path!r}."
+                )
+            else:
+                l2_src_path_str = str(raw_src_path).strip()
+            raw_src_sha = l2_source.get("input_sha256")
+            if not _is_sha256_hex(raw_src_sha):
+                errors.append(
+                    f"Single-model 'l2_baseline_source.input_sha256' must be a 64-char hex SHA-256, got {raw_src_sha!r}."
+                )
+            else:
+                l2_src_sha = str(raw_src_sha)
+
+        resolved_l2_file: Path | None = None
+        if l2_baseline_path is not None:
+            resolved_l2_file = Path(l2_baseline_path)
+            if not resolved_l2_file.is_file():
+                errors.append(f"Specified L2 baseline report not found: {resolved_l2_file.name}")
+                resolved_l2_file = None
+        elif l2_src_path_str is not None:
+            base_root = Path(repo_root).resolve() if repo_root is not None else _REPO_ROOT
+            candidate_l2 = (base_root / l2_src_path_str).resolve()
+            if not candidate_l2.is_relative_to(base_root):
+                errors.append(
+                    f"Single-model 'l2_baseline_source.path' escapes repository root: {l2_src_path_str!r}."
+                )
+            elif not candidate_l2.is_file():
+                errors.append(
+                    f"Single-model 'l2_baseline_source.path' file not found for L2 cross-verification: {l2_src_path_str!r}."
+                )
+            else:
+                resolved_l2_file = candidate_l2
+        else:
+            errors.append(
+                "Single-model verification requires an existing empirical L2 baseline report "
+                "(--l2-baseline or valid l2_baseline_source.path)."
+            )
+
+        if resolved_l2_file is not None:
+            try:
+                l2_raw_text = resolved_l2_file.read_text(encoding="utf-8")
+                l2_payload = json.loads(l2_raw_text)
+                if not isinstance(l2_payload, Mapping):
+                    raise ValueError("L2 report root must be a JSON object.")
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                errors.append(f"Failed to read L2 baseline report {resolved_l2_file.name}: {exc}")
+            else:
+                l2_errs = verify_l2_report_dict(
+                    l2_payload,
+                    expected_n=expected_golden_count,
+                    expected_l1_nodes=expected_l1_nodes,
+                    raw_text=l2_raw_text,
+                )
+                if l2_errs:
+                    errors.append(
+                        f"Empirical L2 baseline report failed Contract 3 verification: {'; '.join(l2_errs)}"
+                    )
+                else:
+                    emp_l2_fn = l2_payload.get("l2_baseline_fn_rate")
+                    if _is_finite_number(top_l2_fn) and not _rates_bit_for_bit_equal(top_l2_fn, emp_l2_fn):
+                        errors.append(
+                            f"Single-model 'l2_baseline_fn_rate' ({top_l2_fn!r}) is not bit-for-bit equal "
+                            f"to empirical L2 report ({emp_l2_fn!r})."
+                        )
+                    if l2_src_sha is not None and l2_payload.get("input_sha256") != l2_src_sha:
+                        errors.append(
+                            f"Single-model 'l2_baseline_source.input_sha256' ({l2_src_sha}) != "
+                            f"empirical L2 report input_sha256 ({l2_payload.get('input_sha256')!r})."
+                        )
 
     seen_names: list[str] = []
     expected_l1_set = set(expected_l1_nodes)
@@ -979,45 +1237,184 @@ def verify_report_dict(
             effective_models.append(eff_entry)
 
         declared_verdict = model_entry.get("verdict")
-        if declared_verdict not in VALID_VERDICTS:
-            errors.append(f"Model {mname!r} invalid verdict {declared_verdict!r}.")
+        if declared_verdict not in allowed_verdicts:
+            errors.append(
+                f"Model {mname!r} invalid verdict {declared_verdict!r} "
+                f"(allowed: {sorted(allowed_verdicts)!r})."
+            )
         elif (
             valid_for_overall
             and effective_ece_calibrated is not None
             and effective_abstain_rate is not None
             and effective_fn_rate is not None
         ):
-            recomputed = evaluate_model_verdict(
-                ece_calibrated=effective_ece_calibrated,
-                abstain_rate=effective_abstain_rate,
-                false_negative_rate=effective_fn_rate,
-                l2_baseline_fn_rate=l2_fn_frac,
-                thresholds=expected_thresholds,
-            )
+            if is_single_model:
+                op_tau_frac = (
+                    Fraction(Decimal(str(op_tau))) if op_tau is not None else None
+                )
+                recomputed = evaluate_single_model_verdict(
+                    ece_calibrated=effective_ece_calibrated,
+                    abstain_rate=effective_abstain_rate,
+                    false_negative_rate=effective_fn_rate,
+                    l2_baseline_fn_rate=l2_fn_frac,
+                    thresholds=expected_thresholds,
+                    operating_threshold=op_tau_frac,
+                )
+            else:
+                recomputed = evaluate_model_verdict(
+                    ece_calibrated=effective_ece_calibrated,
+                    abstain_rate=effective_abstain_rate,
+                    false_negative_rate=effective_fn_rate,
+                    l2_baseline_fn_rate=l2_fn_frac,
+                    thresholds=expected_thresholds,
+                )
             if declared_verdict != recomputed["verdict"]:
                 errors.append(
                     f"Model {mname!r} verdict mismatch: declared {declared_verdict!r}, "
                     f"expected {recomputed['verdict']!r} (reason={recomputed['reason']!r})."
                 )
 
-    # Required 3 models check
+        if is_single_model:
+            # Verify top-level summary metrics match models["kev-4b"] exactly
+            for top_k, mod_k in (
+                ("ece_calibrated", "ece_calibrated"),
+                ("abstain_rate", "abstain_rate"),
+                ("fn_rate", "false_negative_rate"),
+            ):
+                t_val = report.get(top_k)
+                m_val = model_entry.get(mod_k)
+                if not _is_finite_number(t_val) or not (0.0 <= float(t_val) <= 1.0):
+                    errors.append(f"Single-model top-level {top_k!r} invalid: {t_val!r}.")
+                elif _is_finite_number(m_val) and abs(float(t_val) - float(m_val)) > 1e-12:
+                    errors.append(
+                        f"Single-model top-level {top_k!r} ({t_val}) disagrees with "
+                        f"model {mname!r} {mod_k!r} ({m_val})."
+                    )
+            if l2_fn is None:
+                errors.append(f"Single-model {mname!r} 'l2_baseline_fn_rate' must not be null.")
+            elif _is_finite_number(top_l2_fn) and not _rates_bit_for_bit_equal(l2_fn, top_l2_fn):
+                errors.append(
+                    f"Single-model {mname!r} 'l2_baseline_fn_rate' ({l2_fn!r}) != "
+                    f"top-level 'l2_baseline_fn_rate' ({top_l2_fn!r})."
+                )
+            if "offline_enforcement" in model_entry:
+                oe = model_entry.get("offline_enforcement")
+                if (
+                    not isinstance(oe, Mapping)
+                    or oe.get("sandbox_enforced") is not True
+                    or oe.get("sandbox_profile") != "loopback_only"
+                ):
+                    errors.append(
+                        f"Single-model {mname!r} 'offline_enforcement' must specify "
+                        f"sandbox_enforced=True and sandbox_profile='loopback_only', got {oe!r}."
+                    )
+
+    # Required models check
     if len(seen_names) != len(set(seen_names)):
         errors.append(f"Duplicate model entries detected: {seen_names!r}")
-    missing_models = [m for m in REQUIRED_MODELS if m not in seen_names]
+    missing_models = [m for m in required_models if m not in seen_names]
     if missing_models:
         errors.append(f"Missing required model(s): {missing_models!r}")
+    if is_single_model:
+        extra_models = [m for m in seen_names if m not in required_models]
+        if extra_models:
+            errors.append(f"Unexpected model(s) in single-model report: {extra_models!r}")
 
     # Independent recomputation of top-level verdict (using bin/count-conservative ECE, abstain_rate & false_negative_rate)
     declared_top = report.get("verdict")
-    if declared_top not in VALID_VERDICTS:
-        errors.append(f"Invalid top-level verdict: {declared_top!r}")
+    recomputed_top_verdict: str | None = None
+    if declared_top not in allowed_verdicts:
+        errors.append(
+            f"Invalid top-level verdict: {declared_top!r} (allowed: {sorted(allowed_verdicts)!r})."
+        )
     elif valid_for_overall and effective_models:
-        recomputed_top = evaluate_overall_verdict(effective_models, expected_thresholds)
-        if declared_top != recomputed_top["verdict"]:
+        recomputed_top = evaluate_overall_verdict(
+            effective_models,
+            expected_thresholds,
+            required_models=required_models if is_single_model else None,
+            single_model_mode=is_single_model,
+        )
+        recomputed_top_verdict = str(recomputed_top["verdict"])
+        if declared_top != recomputed_top_verdict:
             errors.append(
                 f"Top-level verdict mismatch: declared {declared_top!r}, "
-                f"expected {recomputed_top['verdict']!r} (reason={recomputed_top['reason']!r})."
+                f"expected {recomputed_top_verdict!r} (reason={recomputed_top['reason']!r})."
             )
+
+    # Contract 5: Single-model NO-GO MUST include non-empty valid rollback & 11-node error_analysis
+    if is_single_model and (declared_top == "NO-GO" or recomputed_top_verdict == "NO-GO"):
+        rollback = report.get("rollback")
+        if not isinstance(rollback, Mapping) or not rollback:
+            errors.append("Single-model NO-GO report missing required non-empty 'rollback' record.")
+        else:
+            rb_ckpt = rollback.get("checkpoint_id")
+            if not _is_safe_relative_identifier(rb_ckpt):
+                errors.append(
+                    f"Single-model NO-GO 'rollback.checkpoint_id' invalid or contains absolute path: {rb_ckpt!r}."
+                )
+            elif isinstance(report.get("checkpoint_id"), str) and rb_ckpt != report["checkpoint_id"]:
+                errors.append(
+                    f"Single-model NO-GO 'rollback.checkpoint_id' ({rb_ckpt!r}) != "
+                    f"report 'checkpoint_id' ({report['checkpoint_id']!r})."
+                )
+            if rollback.get("deprecated") is not True:
+                errors.append(
+                    f"Single-model NO-GO 'rollback.deprecated' must be strictly true, got {rollback.get('deprecated')!r}."
+                )
+            has_doc = (
+                (isinstance(rollback.get("action"), str) and bool(rollback["action"].strip()))
+                or (isinstance(rollback.get("note"), str) and bool(rollback["note"].strip()))
+            )
+            if not has_doc:
+                errors.append(
+                    "Single-model NO-GO 'rollback' must include a non-empty 'action' or 'note'."
+                )
+            if "enables_l1_traffic" in rollback and rollback["enables_l1_traffic"] is not False:
+                errors.append("Single-model NO-GO 'rollback.enables_l1_traffic' must be false.")
+            if "review_pr_modified" in rollback and rollback["review_pr_modified"] is not False:
+                errors.append("Single-model NO-GO 'rollback.review_pr_modified' must be false.")
+
+        error_analysis = report.get("error_analysis")
+        if not isinstance(error_analysis, Mapping) or not error_analysis:
+            errors.append("Single-model NO-GO report missing required non-empty 'error_analysis'.")
+        else:
+            ea_nodes = (
+                error_analysis["per_node"]
+                if isinstance(error_analysis.get("per_node"), Mapping)
+                else error_analysis
+            )
+            if not isinstance(ea_nodes, Mapping) or not ea_nodes:
+                errors.append(
+                    "Single-model NO-GO 'error_analysis' must contain a non-empty per-node mapping."
+                )
+            else:
+                ea_keys = set(ea_nodes.keys())
+                for nid in ea_keys:
+                    try:
+                        redline.assert_l1(str(nid))
+                    except redline.RedlineViolation as exc:
+                        errors.append(f"Single-model NO-GO 'error_analysis' redline violation: {exc}")
+                missing_ea = sorted(expected_l1_set - ea_keys)
+                extra_ea = sorted(ea_keys - expected_l1_set)
+                if missing_ea:
+                    errors.append(
+                        f"Single-model NO-GO 'error_analysis' missing L1 node(s): {missing_ea}."
+                    )
+                if extra_ea:
+                    errors.append(
+                        f"Single-model NO-GO 'error_analysis' contains unexpected node(s): {extra_ea}."
+                    )
+                for nid in sorted(ea_keys & expected_l1_set):
+                    entry_val = ea_nodes[nid]
+                    if isinstance(entry_val, Mapping):
+                        if not entry_val:
+                            errors.append(
+                                f"Single-model NO-GO 'error_analysis' entry for {nid!r} must be non-empty."
+                            )
+                    elif not isinstance(entry_val, str) or not entry_val.strip():
+                        errors.append(
+                            f"Single-model NO-GO 'error_analysis' entry for {nid!r} must be a non-empty object or string."
+                        )
 
     return errors
 
@@ -1037,6 +1434,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--golden",
         default=None,
         help="Optional override path to golden all.jsonl (defaults to data/golden/all.jsonl).",
+    )
+    parser.add_argument(
+        "--l2-baseline",
+        default=None,
+        help="Optional path to empirical L2 baseline JSON report for bit-for-bit cross-verification.",
     )
     parser.add_argument(
         "--json",
@@ -1082,12 +1484,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[ERROR] Cannot load inputs: {exc}", file=sys.stderr)
         return 2
 
+    l2_baseline_arg: Path | None = None
+    if args.l2_baseline is not None:
+        l2_baseline_arg = Path(args.l2_baseline)
+        if not l2_baseline_arg.is_file():
+            print(f"[ERROR] L2 baseline file not found: {l2_baseline_arg}", file=sys.stderr)
+            return 2
+
     errors = verify_report_dict(
         report_data,
         expected_thresholds=expected_thresholds,
         expected_golden_count=expected_golden_count,
         expected_l1_nodes=expected_l1_nodes,
         raw_text=raw_text,
+        l2_baseline_path=l2_baseline_arg,
+        repo_root=_REPO_ROOT,
     )
 
     if args.as_json:
@@ -1096,6 +1507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "ok": len(errors) == 0,
                     "report": str(report_path.name),
+                    "report_mode": report_data.get("report_mode", "three_model"),
                     "verdict": report_data.get("verdict"),
                     "error_count": len(errors),
                     "errors": errors,
@@ -1111,10 +1523,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"[FAIL] {err}", file=sys.stderr)
             print(f"[ERROR] Benchmark verification failed with {len(errors)} error(s).", file=sys.stderr)
         else:
-            print(
-                f"[OK] Benchmark verification passed: 3 models, {expected_golden_count} golden samples, "
-                f"verdict={report_data.get('verdict')} ({report_data.get('verdict_reason')})."
-            )
+            if report_data.get("report_mode") == "single_model":
+                print(
+                    f"[OK] Benchmark verification passed: single_model "
+                    f"({report_data.get('model')}, checkpoint={report_data.get('checkpoint_id')}), "
+                    f"{expected_golden_count} golden samples, "
+                    f"verdict={report_data.get('verdict')} ({report_data.get('verdict_reason')})."
+                )
+            else:
+                print(
+                    f"[OK] Benchmark verification passed: 3 models, {expected_golden_count} golden samples, "
+                    f"verdict={report_data.get('verdict')} ({report_data.get('verdict_reason')})."
+                )
 
     return 0 if not errors else 1
 

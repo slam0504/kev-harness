@@ -1393,3 +1393,855 @@ def test_b7_exact_497_boundary_go_and_confidence_sum_validation(tmp_path: Path) 
     errs_above_cnt = _verify_in_memory(rep_above_count)
     assert errs_above_cnt and any("out of valid range" in e for e in errs_above_cnt)
     assert _run_verify(tmp_path, rep_above_count).returncode == 1
+
+
+# ---------------------------------------------------------------------------
+# M3: Empirical L2 baseline probe, single-model verdict, and mode-split verify
+# ---------------------------------------------------------------------------
+
+def _build_valid_l2_report(
+    *,
+    fn_count: int = 12,
+    high_risk_positive_count: int = 200,
+    n: int = 497,
+    executor: str = "claude",
+    secret_scan_passed: bool = True,
+    dry_run: bool = False,
+) -> dict:
+    l1_nodes = registry.l1_nodes()
+    base_cnt = n // len(l1_nodes)
+    counts = [base_cnt] * len(l1_nodes)
+    counts[0] += n - sum(counts)
+
+    hrp_rem = high_risk_positive_count
+    fn_rem = fn_count
+    per_node: dict[str, dict] = {}
+    details: list[dict] = []
+    sample_idx = 0
+    for idx, (node, cnt) in enumerate(zip(l1_nodes, counts)):
+        nid = str(node["id"])
+        prim = str(node["primitive"])
+        is_last = idx == len(l1_nodes) - 1
+        node_pos = hrp_rem if is_last else min(cnt, hrp_rem // max(1, len(l1_nodes) - idx))
+        hrp_rem -= node_pos
+        node_fn = fn_rem if is_last else min(node_pos, fn_rem // max(1, len(l1_nodes) - idx))
+        fn_rem -= node_fn
+        correct_cnt = max(0, cnt - node_fn)
+        per_node[nid] = {
+            "count": cnt,
+            "primitive": prim,
+            "correct_count": correct_cnt,
+            "accuracy": float(Fraction(correct_cnt, cnt)),
+            "high_risk_positive_count": node_pos,
+            "fn_count": node_fn,
+            "fn_rate": float(Fraction(node_fn, node_pos)) if node_pos > 0 else 0.0,
+            "parse_failures": 0,
+        }
+        for _ in range(node_fn):
+            sample_idx += 1
+            details.append(
+                {
+                    "sample_id": f"G-{nid}-{sample_idx:03d}",
+                    "node_id": nid,
+                    "primitive": prim,
+                    "label": "true",
+                    "pred_label": "false",
+                    "parse_failed": False,
+                    "reason": "synthetic fn",
+                    "source_ref": "synthetic",
+                }
+            )
+
+    fn_rate = float(Fraction(fn_count, high_risk_positive_count)) if high_risk_positive_count > 0 else 0.0
+    rep: dict = {
+        "schema_version": 1,
+        "report_type": "l2_baseline",
+        "executor": executor,
+        "executor_command": ["claude", "-p", "--output-format", "text"],
+        "input_path": "data/golden/all.jsonl",
+        "input_sha256": "a" * 64,
+        "secret_scan_passed": secret_scan_passed,
+        "secret_scan_findings_count": 0,
+        "n": n,
+        "evaluated_count": n,
+        "parse_failures": 0,
+        "parse_failure_sample_ids": [],
+        "correct_count": sum(v["correct_count"] for v in per_node.values()),
+        "overall_accuracy": float(Fraction(sum(v["correct_count"] for v in per_node.values()), n)),
+        "high_risk_positive_count": high_risk_positive_count,
+        "fn_count": fn_count,
+        "l2_baseline_fn_rate": fn_rate,
+        "per_node": per_node,
+        "high_risk_fn_details": details,
+    }
+    if dry_run:
+        rep["dry_run"] = True
+    return rep
+
+
+def _build_synthetic_single_model_report(
+    *,
+    ece_cal: float = 0.04,
+    abstain_rate: float = 0.20,
+    fn_rate: float = 0.03,
+    l2_baseline_fn_rate: float | None = 0.06,
+    verdict: str = "GO",
+    model_name: str = "kev-4b",
+    checkpoint_id: str = "checkpoints/kev-4b-lora-r16",
+    models_as_list: bool = False,
+    include_rollback: bool | None = None,
+    include_error_analysis: bool | None = None,
+    thresholds_override: dict | None = None,
+    l2_source_path: str = "reports/l2-baseline-benchmark.json",
+    l2_input_sha256: str = "a" * 64,
+) -> dict:
+    base = _build_synthetic_report(
+        ece_cal=ece_cal,
+        abstain_rate=abstain_rate,
+        fn_rate=fn_rate,
+        l2_baseline_fn_rate=l2_baseline_fn_rate,
+        model_verdict=verdict,
+        top_verdict=verdict,
+        thresholds_override=thresholds_override,
+    )
+    kev4b = copy.deepcopy([m for m in base["models"] if m["model"] == "kev-4b"][0])
+    kev4b["model"] = model_name
+    kev4b["verdict"] = verdict
+    kev4b["verdict_reason"] = "ALL_GATES_PASSED" if verdict == "GO" else "ECE_EXCEEDED"
+    kev4b["l2_baseline_fn_rate"] = l2_baseline_fn_rate
+
+    report: dict = {
+        "schema_version": 1,
+        "report_mode": "single_model",
+        "model": model_name,
+        "checkpoint_id": checkpoint_id,
+        "generated_at_utc": "2026-12-14T00:00:00Z",
+        "offline_mode": True,
+        "offline_proof": {
+            "mode": "sandbox_exec_and_lsof_audit",
+            "hf_hub_offline": True,
+            "transformers_offline": True,
+            "sandbox_strict_laya": False,
+            "sandbox_loopback_kev": True,
+            "lsof_checks_passed": 2,
+            "outbound_sockets_detected": 0,
+            "per_model_proof": {
+                model_name: {
+                    "enforcement": "sandbox_exec_loopback_and_lsof",
+                    "sandbox_profile": "loopback_only",
+                    "sandbox_enforced": True,
+                    "lsof_checks_passed": 2,
+                    "outbound_sockets_detected": 0,
+                }
+            },
+        },
+        "enables_l1_traffic": False,
+        "dataset": base["dataset"],
+        "thresholds_used": base["thresholds_used"],
+        "verdict": verdict,
+        "verdict_reason": "ALL_GATES_PASSED" if verdict == "GO" else "ECE_EXCEEDED",
+        "ece_calibrated": kev4b["ece_calibrated"],
+        "abstain_rate": kev4b["abstain_rate"],
+        "fn_rate": kev4b["false_negative_rate"],
+        "l2_baseline_fn_rate": l2_baseline_fn_rate,
+        "l2_baseline_source": {
+            "path": l2_source_path,
+            "input_sha256": l2_input_sha256,
+            "executor": "claude",
+            "n": 497,
+        },
+        "env": base["env"],
+        "disclosures": base["disclosures"],
+        "models": [kev4b] if models_as_list else {model_name: kev4b},
+    }
+    report["disclosures"]["a4_l2_baseline"] = {
+        "assumption_id": "A4",
+        "source_ref": l2_source_path,
+        "assumptions_status": "VERIFIED_EMPIRICAL_GOLDEN_L2",
+        "empirical_golden_l2_available": True,
+        "l2_baseline_fn_rate": l2_baseline_fn_rate,
+        "note": "Empirical L2 baseline measured on 497 golden samples.",
+    }
+
+    want_rollback = (verdict == "NO-GO") if include_rollback is None else include_rollback
+    want_ea = (verdict == "NO-GO") if include_error_analysis is None else include_error_analysis
+    if want_rollback:
+        report["rollback"] = {
+            "action": "deprecate_checkpoint_and_maintain_l0_l2",
+            "checkpoint_id": checkpoint_id,
+            "deprecated": True,
+            "enables_l1_traffic": False,
+            "review_pr_modified": False,
+            "failed_gates": ["ECE_EXCEEDED"],
+            "reason": "ECE_EXCEEDED",
+            "note": "Checkpoint deprecated; L0 + L2 architecture retained.",
+        }
+    if want_ea:
+        report["error_analysis"] = {
+            "verdict": "NO-GO",
+            "failed_gates": ["ECE_EXCEEDED"],
+            "per_node": {
+                nid: {
+                    "count": nd["count"],
+                    "primitive": nd["primitive"],
+                    "accuracy": nd["accuracy"],
+                    "ece_calibrated": nd["ece_calibrated"],
+                    "abstain_rate_at_node_threshold": nd["abstain_rate_at_node_threshold"],
+                    "false_negative_rate_at_node_threshold": nd["false_negative_rate_at_node_threshold"],
+                }
+                for nid, nd in kev4b["per_node"].items()
+            },
+        }
+    return report
+
+
+def test_m3_probe_l2_baseline_empirical_and_fail_loud(tmp_path: Path) -> None:
+    from kevh.bench.verdict import probe_l2_baseline
+
+    # 1. Backward-compatible default (no l2_report_path) keeps returning None without raising
+    legacy = probe_l2_baseline(repo_root=REPO_ROOT)
+    assert legacy["l2_baseline_fn_rate"] is None
+    assert legacy["empirical_golden_l2_available"] is False
+
+    # 2. Valid empirical L2 baseline report -> exact bit-for-bit l2_baseline_fn_rate
+    l2_rep = _build_valid_l2_report(fn_count=17, high_risk_positive_count=239)
+    l2_file = tmp_path / "l2-baseline-benchmark.json"
+    l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    empirical = probe_l2_baseline(repo_root=tmp_path, l2_report_path=l2_file)
+    assert empirical["empirical_golden_l2_available"] is True
+    assert empirical["l2_baseline_fn_rate"] == l2_rep["l2_baseline_fn_rate"]
+    assert empirical["input_sha256"] == l2_rep["input_sha256"]
+    assert ("/" + "Users/") not in str(empirical["source_ref"])
+
+    # 3. Missing file -> FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        probe_l2_baseline(repo_root=tmp_path, l2_report_path=tmp_path / "missing-l2.json")
+
+    # 4. require_empirical=True without existing reports/l2-baseline-benchmark.json -> FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        probe_l2_baseline(repo_root=tmp_path, require_empirical=True)
+
+    # 5. Corrupted JSON -> ValueError
+    corrupt_file = tmp_path / "corrupt.json"
+    corrupt_file.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        probe_l2_baseline(repo_root=tmp_path, l2_report_path=corrupt_file)
+
+    # 6. null l2_baseline_fn_rate -> ValueError
+    null_rep = _build_valid_l2_report()
+    null_rep["l2_baseline_fn_rate"] = None
+    null_file = tmp_path / "null-l2.json"
+    null_file.write_text(json.dumps(null_rep), encoding="utf-8")
+    with pytest.raises(ValueError):
+        probe_l2_baseline(repo_root=tmp_path, l2_report_path=null_file)
+
+    # 7. secret_scan_passed != True -> ValueError
+    unsafe_rep = _build_valid_l2_report(secret_scan_passed=False)
+    unsafe_file = tmp_path / "unsafe-l2.json"
+    unsafe_file.write_text(json.dumps(unsafe_rep), encoding="utf-8")
+    with pytest.raises(ValueError):
+        probe_l2_baseline(repo_root=tmp_path, l2_report_path=unsafe_file)
+
+    # 8. n != 497 -> ValueError
+    short_rep = _build_valid_l2_report(n=100, high_risk_positive_count=50, fn_count=2)
+    short_file = tmp_path / "short-l2.json"
+    short_file.write_text(json.dumps(short_rep), encoding="utf-8")
+    with pytest.raises(ValueError):
+        probe_l2_baseline(repo_root=tmp_path, l2_report_path=short_file)
+
+
+def test_m3_single_model_verdict_contract5_and_threshold_lock() -> None:
+    from kevh.bench.verdict import evaluate_single_model_verdict
+
+    th = registry.load_thresholds()
+
+    # GO when all 3 thresholds satisfied (exact Fraction boundary included)
+    go = evaluate_single_model_verdict(
+        ece_calibrated=Fraction(1, 20),
+        abstain_rate=Fraction(7, 20),
+        false_negative_rate=Fraction(6, 100),
+        l2_baseline_fn_rate=Fraction(6, 100),
+        thresholds=th,
+    )
+    assert go["verdict"] == "GO"
+    assert go["reason"] == "ALL_GATES_PASSED"
+
+    # ECE > 0.05 in single-model LoRA retest MUST be NO-GO (never TRIGGER_LORA)
+    no_ece = evaluate_single_model_verdict(
+        ece_calibrated=Fraction(100001, 2000000),
+        abstain_rate=Fraction(1, 5),
+        false_negative_rate=Fraction(1, 100),
+        l2_baseline_fn_rate=Fraction(6, 100),
+        thresholds=th,
+    )
+    assert no_ece["verdict"] == "NO-GO"
+    assert no_ece["reason"] == "ECE_EXCEEDED"
+
+    # Abstain > 0.35 -> NO-GO
+    no_abs = evaluate_single_model_verdict(
+        ece_calibrated=Fraction(4, 100),
+        abstain_rate=Fraction(174, 497),
+        false_negative_rate=Fraction(1, 100),
+        l2_baseline_fn_rate=Fraction(6, 100),
+        thresholds=th,
+    )
+    assert no_abs["verdict"] == "NO-GO"
+    assert no_abs["reason"] == "ABSTAIN_RATE_EXCEEDED"
+
+    # FN > l2_baseline -> NO-GO
+    no_fn = evaluate_single_model_verdict(
+        ece_calibrated=Fraction(4, 100),
+        abstain_rate=Fraction(1, 5),
+        false_negative_rate=Fraction(7, 100),
+        l2_baseline_fn_rate=Fraction(6, 100),
+        thresholds=th,
+    )
+    assert no_fn["verdict"] == "NO-GO"
+    assert no_fn["reason"] == "FN_RATE_EXCEEDED"
+
+    # Missing L2 baseline -> NO-GO
+    no_l2 = evaluate_single_model_verdict(
+        ece_calibrated=Fraction(4, 100),
+        abstain_rate=Fraction(1, 5),
+        false_negative_rate=Fraction(1, 100),
+        l2_baseline_fn_rate=None,
+        thresholds=th,
+    )
+    assert no_l2["verdict"] == "NO-GO"
+    assert no_l2["reason"] == "INCOMPLETE_L2_BASELINE"
+
+    # Relaxed thresholds MUST raise ValueError (Contract 1)
+    for bad_th in (
+        {"ece_max": 0.06, "abstain_rate_max": 0.35, "abstain_threshold_range": [0.75, 0.85]},
+        {"ece_max": 0.05, "abstain_rate_max": 0.40, "abstain_threshold_range": [0.75, 0.85]},
+        {"ece_max": 0.05, "abstain_rate_max": 0.35, "abstain_threshold_range": [0.70, 0.85]},
+    ):
+        with pytest.raises(ValueError):
+            evaluate_single_model_verdict(
+                ece_calibrated=0.04,
+                abstain_rate=0.20,
+                false_negative_rate=0.01,
+                l2_baseline_fn_rate=0.06,
+                thresholds=bad_th,
+            )
+
+
+def test_m3_verify_benchmark_single_model_go_and_nogo_and_l2_crosscheck(tmp_path: Path) -> None:
+    l2_rep = _build_valid_l2_report(fn_count=12, high_risk_positive_count=200)
+    l2_file = tmp_path / "l2-baseline-benchmark.json"
+    l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1. Valid single-model GO (models as dict {"kev-4b": ...}) passes CLI with --l2-baseline
+    rep_go = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="GO",
+        models_as_list=False,
+    )
+    rep_go_file = tmp_path / "single-go.json"
+    rep_go_file.write_text(json.dumps(rep_go, ensure_ascii=False, indent=2), encoding="utf-8")
+    proc_go = subprocess.run(
+        [sys.executable, str(VERIFY_SCRIPT), str(rep_go_file), "--l2-baseline", str(l2_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_go.returncode == 0, proc_go.stderr
+
+    # 2. Valid single-model GO with models as 1-element list also passes
+    rep_go_list = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="GO",
+        models_as_list=True,
+    )
+    errs_list = verify_report_dict(
+        rep_go_list,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+        l2_baseline_path=l2_file,
+    )
+    assert errs_list == []
+
+    # 3. Valid single-model NO-GO with rollback + 11-node error_analysis passes
+    rep_nogo = _build_synthetic_single_model_report(
+        ece_cal=0.07,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="NO-GO",
+    )
+    errs_nogo = verify_report_dict(
+        rep_nogo,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+        l2_baseline_path=l2_file,
+    )
+    assert errs_nogo == []
+
+    # 4. NO-GO missing rollback MUST be rejected
+    rep_no_rb = _build_synthetic_single_model_report(
+        ece_cal=0.07,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="NO-GO",
+        include_rollback=False,
+    )
+    errs_no_rb = _verify_in_memory(rep_no_rb)
+    assert any("rollback" in e for e in errs_no_rb)
+
+    # 5. NO-GO missing error_analysis or missing 1 L1 node MUST be rejected
+    rep_no_ea = _build_synthetic_single_model_report(
+        ece_cal=0.07,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="NO-GO",
+        include_error_analysis=False,
+    )
+    errs_no_ea = _verify_in_memory(rep_no_ea)
+    assert any("error_analysis" in e for e in errs_no_ea)
+
+    rep_partial_ea = copy.deepcopy(rep_nogo)
+    del rep_partial_ea["error_analysis"]["per_node"]["WF-01"]
+    errs_partial_ea = _verify_in_memory(rep_partial_ea)
+    assert any("error_analysis" in e and "WF-01" in e for e in errs_partial_ea)
+
+    # 6. TRIGGER_LORA verdict in single-model report MUST be rejected
+    rep_lora = _build_synthetic_single_model_report(
+        ece_cal=0.07,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="TRIGGER_LORA",
+    )
+    errs_lora = _verify_in_memory(rep_lora)
+    assert any("TRIGGER_LORA" in e or "verdict" in e for e in errs_lora)
+
+    # 7. l2_baseline_fn_rate null or mismatched vs empirical L2 file MUST be rejected
+    rep_null_l2 = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=None,
+        verdict="NO-GO",
+    )
+    errs_null_l2 = _verify_in_memory(rep_null_l2)
+    assert any("l2_baseline_fn_rate" in e for e in errs_null_l2)
+
+    rep_drift_l2 = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.060001,
+        verdict="GO",
+    )
+    errs_drift_l2 = verify_report_dict(
+        rep_drift_l2,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+        l2_baseline_path=l2_file,
+    )
+    assert any("l2_baseline_fn_rate" in e for e in errs_drift_l2)
+
+    # 8. Absolute path in checkpoint_id MUST be rejected
+    rep_abs_ckpt = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="GO",
+        checkpoint_id="/" + "Users/example/lora-ckpt",
+    )
+    errs_abs_ckpt = _verify_in_memory(rep_abs_ckpt)
+    assert any("checkpoint_id" in e for e in errs_abs_ckpt)
+
+    # 9. lsof_checks_passed < 2 MUST be rejected in single-model mode
+    rep_low_lsof = copy.deepcopy(rep_go)
+    rep_low_lsof["offline_proof"]["lsof_checks_passed"] = 1
+    rep_low_lsof["offline_proof"]["per_model_proof"]["kev-4b"]["lsof_checks_passed"] = 1
+    errs_low_lsof = _verify_in_memory(rep_low_lsof)
+    assert any("lsof_checks_passed" in e for e in errs_low_lsof)
+
+
+def test_m3_b1_single_model_missing_l2_source_fails_without_flag(tmp_path: Path) -> None:
+    # 1. Omitting l2_baseline_path when l2_baseline_source.path points to an absent file
+    #    MUST reject BOTH GO and NO-GO reports (never skip cross-verification).
+    for verdict_val, ece_val in (("GO", 0.04), ("NO-GO", 0.07)):
+        rep_absent = _build_synthetic_single_model_report(
+            ece_cal=ece_val,
+            abstain_rate=0.20,
+            fn_rate=0.03,
+            l2_baseline_fn_rate=0.06,
+            verdict=verdict_val,
+            l2_source_path="reports/absent-audit-l2.json",
+        )
+        errs_absent = verify_report_dict(
+            rep_absent,
+            expected_thresholds=registry.load_thresholds(),
+            expected_golden_count=497,
+            expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+            repo_root=tmp_path,
+        )
+        assert errs_absent, f"Expected error for {verdict_val} report with missing l2_baseline_source.path"
+        assert any("absent-audit-l2.json" in e or "not found" in e for e in errs_absent)
+
+    # CLI without --l2-baseline must also exit 1 when l2_baseline_source.path is absent
+    rep_absent_go = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.06,
+        verdict="GO",
+        l2_source_path="reports/absent-audit-l2.json",
+    )
+    proc_absent = _run_verify(tmp_path, rep_absent_go)
+    assert proc_absent.returncode == 1
+
+    # 2. When l2_baseline_source.path DOES exist under repo_root, omitting l2_baseline_path
+    #    performs full Contract 3 + bit-for-bit cross-verification and passes cleanly.
+    l2_rep = _build_valid_l2_report(fn_count=12, high_risk_positive_count=200)  # 0.06
+    l2_rel = Path("reports") / "l2-baseline-benchmark.json"
+    (tmp_path / "reports").mkdir(parents=True, exist_ok=True)
+    (tmp_path / l2_rel).write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    rep_ok = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="GO",
+        l2_source_path=str(l2_rel),
+    )
+    errs_ok = verify_report_dict(
+        rep_ok,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+        repo_root=tmp_path,
+    )
+    assert errs_ok == [], errs_ok
+
+
+def test_m3_b2_single_model_rejects_degraded_no_sandbox_offline_proof(tmp_path: Path) -> None:
+    l2_rep = _build_valid_l2_report(fn_count=12, high_risk_positive_count=200)
+    l2_file = tmp_path / "l2-baseline-benchmark.json"
+    l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    base_go = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="GO",
+    )
+
+    # 1. Full degraded payload (env_offline_plus_lsof_audit, sandbox_loopback_kev=False,
+    #    sandbox_enforced=False, sandbox_profile=None) MUST be rejected.
+    degraded_full = copy.deepcopy(base_go)
+    degraded_full["offline_proof"]["mode"] = "env_offline_plus_lsof_audit"
+    degraded_full["offline_proof"]["sandbox_loopback_kev"] = False
+    degraded_full["offline_proof"]["per_model_proof"]["kev-4b"]["enforcement"] = "env_offline_and_lsof"
+    degraded_full["offline_proof"]["per_model_proof"]["kev-4b"]["sandbox_enforced"] = False
+    degraded_full["offline_proof"]["per_model_proof"]["kev-4b"]["sandbox_profile"] = None
+    errs_full = verify_report_dict(
+        degraded_full,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+        l2_baseline_path=l2_file,
+    )
+    assert errs_full
+    assert any("sandbox_exec_and_lsof_audit" in e for e in errs_full)
+    assert any("sandbox_loopback_kev" in e for e in errs_full)
+    assert any("sandbox_enforced" in e for e in errs_full)
+    assert any("sandbox_profile" in e for e in errs_full)
+
+    # 2. Tampering only mode, or only sandbox_profile, or only model.offline_enforcement MUST fail.
+    bad_mode = copy.deepcopy(base_go)
+    bad_mode["offline_proof"]["mode"] = "partial_sandbox_and_lsof_audit"
+    errs_mode = verify_report_dict(
+        bad_mode,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+        l2_baseline_path=l2_file,
+    )
+    assert any("sandbox_exec_and_lsof_audit" in e for e in errs_mode)
+
+    bad_profile = copy.deepcopy(base_go)
+    bad_profile["offline_proof"]["per_model_proof"]["kev-4b"]["sandbox_profile"] = None
+    errs_prof = verify_report_dict(
+        bad_profile,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+        l2_baseline_path=l2_file,
+    )
+    assert any("sandbox_profile" in e for e in errs_prof)
+
+    bad_model_oe = copy.deepcopy(base_go)
+    bad_model_oe["models"]["kev-4b"]["offline_enforcement"] = {
+        "sandbox_enforced": False,
+        "sandbox_profile": None,
+    }
+    errs_oe = verify_report_dict(
+        bad_model_oe,
+        expected_thresholds=registry.load_thresholds(),
+        expected_golden_count=497,
+        expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
+        l2_baseline_path=l2_file,
+    )
+    assert any("offline_enforcement" in e for e in errs_oe)
+
+
+def test_m3_three_model_strictness_regression_and_phase1_report() -> None:
+    # 1. Three-model mode (no report_mode) MUST still reject single-model payload and lsof < 4
+    single_without_mode = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=0.06,
+        verdict="GO",
+        models_as_list=True,
+    )
+    del single_without_mode["report_mode"]
+    errs = _verify_in_memory(single_without_mode)
+    assert any("lsof_checks_passed" in e and ">= 4" in e for e in errs)
+    assert any("Missing required model" in e for e in errs)
+
+    # 2. Existing Phase 1 3-model report MUST remain exit 0
+    phase1_report = REPO_ROOT / "reports" / "phase1-ece-benchmark.json"
+    proc = subprocess.run(
+        [sys.executable, str(VERIFY_SCRIPT), str(phase1_report)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_m3_b3_single_model_non_terminating_rational_fn_and_abstain_boundaries(tmp_path: Path) -> None:
+    from kevh.bench.verdict import evaluate_single_model_verdict
+
+    th = registry.load_thresholds()
+    l1_node_ids = [str(n["id"]) for n in registry.l1_nodes()]
+
+    # 1. Exact B3 boundary: fn_count=2, high_risk_positive_count=239
+    #    float(2/239) = 0.008368200836820083 < Fraction(2, 239) = 0.00836820083682008368...
+    l2_float_2_239 = float(Fraction(2, 239))
+    assert l2_float_2_239 == 0.008368200836820083
+    assert Fraction(2, 239) > Fraction(Decimal(str(l2_float_2_239)))
+
+    # 1a. Direct evaluate_single_model_verdict with exact integer counts MUST return NO-GO
+    direct_res = evaluate_single_model_verdict(
+        ece_calibrated=0.001,
+        abstain_rate=0.0,
+        false_negative_rate=l2_float_2_239,
+        l2_baseline_fn_rate=l2_float_2_239,
+        thresholds=th,
+        operating_threshold=0.80,
+        abstained_count=0,
+        total_samples=497,
+        false_negative_count=2,
+        high_risk_positive_count=239,
+    )
+    assert direct_res["verdict"] == "NO-GO"
+    assert direct_res["reason"] == "FN_RATE_EXCEEDED"
+
+    # 1b. evaluate_overall_verdict(single_model_mode=True) MUST recover exact Fraction(2, 239)
+    #     from abstain_curve operating point even when summary false_negative_rate is float 2/239
+    l2_rep = _build_valid_l2_report(fn_count=2, high_risk_positive_count=239)
+    assert l2_rep["l2_baseline_fn_rate"] == l2_float_2_239
+    l2_file = tmp_path / "l2-2-239.json"
+    l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    rep_2_239 = _build_synthetic_single_model_report(
+        ece_cal=0.001,
+        abstain_rate=0.0,
+        fn_rate=l2_float_2_239,
+        l2_baseline_fn_rate=l2_float_2_239,
+        verdict="NO-GO",
+    )
+    kev_entry = rep_2_239["models"]["kev-4b"]
+    for pt in kev_entry["abstain_curve"]:
+        pt["abstained_count"] = 0
+        pt["covered_count"] = 497
+        pt["abstain_rate"] = 0.0
+        pt["coverage"] = 1.0
+        pt["high_risk_positive_count"] = 239
+        pt["fn_count"] = 2
+        pt["false_negative_rate"] = l2_float_2_239
+    kev_entry["abstain_rate"] = 0.0
+    kev_entry["false_negative_rate"] = l2_float_2_239
+    kev_entry["verdict"] = "NO-GO"
+    kev_entry["verdict_reason"] = "FN_RATE_EXCEEDED"
+    rep_2_239["abstain_rate"] = 0.0
+    rep_2_239["fn_rate"] = l2_float_2_239
+    rep_2_239["verdict"] = "NO-GO"
+    rep_2_239["verdict_reason"] = "FN_RATE_EXCEEDED"
+    rep_2_239["rollback"]["failed_gates"] = ["FN_RATE_EXCEEDED"]
+    rep_2_239["rollback"]["reason"] = "FN_RATE_EXCEEDED"
+    rep_2_239["error_analysis"]["failed_gates"] = ["FN_RATE_EXCEEDED"]
+
+    top_res = evaluate_overall_verdict(
+        [kev_entry],
+        th,
+        required_models=("kev-4b",),
+        single_model_mode=True,
+    )
+    assert top_res["verdict"] == "NO-GO"
+    assert top_res["reason"] == "FN_RATE_EXCEEDED"
+    assert top_res["verdict"] == kev_entry["verdict"] == "NO-GO"
+
+    # 1c. Verifier accepts the consistent NO-GO report with rollback + 11-node error_analysis (0 errors)
+    errs_ok = verify_report_dict(
+        rep_2_239,
+        expected_thresholds=th,
+        expected_golden_count=497,
+        expected_l1_nodes=l1_node_ids,
+        l2_baseline_path=l2_file,
+    )
+    assert errs_ok == [], errs_ok
+
+    # 1d. Contradictory GO report on exact same 2/239 counts is rejected by verifier
+    bad_go = copy.deepcopy(rep_2_239)
+    bad_go["verdict"] = "GO"
+    bad_go["verdict_reason"] = "ALL_GATES_PASSED"
+    del bad_go["rollback"]
+    del bad_go["error_analysis"]
+    errs_bad = verify_report_dict(
+        bad_go,
+        expected_thresholds=th,
+        expected_golden_count=497,
+        expected_l1_nodes=l1_node_ids,
+        l2_baseline_path=l2_file,
+    )
+    assert any("Top-level verdict mismatch" in e and "NO-GO" in e for e in errs_bad)
+    assert any("rollback" in e for e in errs_bad)
+    assert any("error_analysis" in e for e in errs_bad)
+
+    # 2. Non-terminating rational rounding UP boundary: 81/239 = 0.338912133891213389...
+    #    float(81/239) = 0.3389121338912134 > Fraction(81, 239) -> GO consistently across model & top-level
+    l2_float_81_239 = float(Fraction(81, 239))
+    assert Fraction(81, 239) < Fraction(Decimal(str(l2_float_81_239)))
+    direct_81 = evaluate_single_model_verdict(
+        ece_calibrated=0.001,
+        abstain_rate=0.0,
+        false_negative_rate=l2_float_81_239,
+        l2_baseline_fn_rate=l2_float_81_239,
+        thresholds=th,
+        operating_threshold=0.80,
+        abstained_count=0,
+        total_samples=497,
+        false_negative_count=81,
+        high_risk_positive_count=239,
+    )
+    assert direct_81["verdict"] == "GO"
+
+    kev_81 = copy.deepcopy(kev_entry)
+    for pt in kev_81["abstain_curve"]:
+        pt["fn_count"] = 81
+        pt["high_risk_positive_count"] = 239
+        pt["false_negative_rate"] = l2_float_81_239
+    kev_81["false_negative_rate"] = l2_float_81_239
+    kev_81["l2_baseline_fn_rate"] = l2_float_81_239
+    top_81 = evaluate_overall_verdict(
+        [kev_81],
+        th,
+        required_models=("kev-4b",),
+        single_model_mode=True,
+    )
+    assert top_81["verdict"] == direct_81["verdict"] == "GO"
+
+    # 3. Exact abstain_rate count boundary (700001 / 2000001 > 0.35 even when rounded to 0.35)
+    kev_abs = copy.deepcopy(kev_entry)
+    for pt in kev_abs["abstain_curve"]:
+        pt["total_count"] = 2_000_001
+        pt["abstained_count"] = 700_001
+        pt["covered_count"] = 1_300_000
+        pt["abstain_rate"] = 0.35
+        pt["fn_count"] = 0
+        pt["high_risk_positive_count"] = 239
+        pt["false_negative_rate"] = 0.0
+    kev_abs["sample_count"] = 2_000_001
+    kev_abs["abstain_rate"] = 0.35
+    kev_abs["false_negative_rate"] = 0.0
+    top_abs = evaluate_overall_verdict(
+        [kev_abs],
+        th,
+        required_models=("kev-4b",),
+        single_model_mode=True,
+    )
+    assert top_abs["verdict"] == "NO-GO"
+    assert top_abs["reason"] == "ABSTAIN_RATE_EXCEEDED"
+
+
+def test_m3_b4_single_model_verifier_blocks_checkpoint_id_email_and_secrets(tmp_path: Path) -> None:
+    l2_rep = _build_valid_l2_report(fn_count=12, high_risk_positive_count=200)
+    l2_file = tmp_path / "l2-baseline-benchmark.json"
+    l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    th = registry.load_thresholds()
+    l1_node_ids = [str(n["id"]) for n in registry.l1_nodes()]
+
+    # Clean control passes with 0 errors
+    clean_rep = _build_synthetic_single_model_report(
+        ece_cal=0.08,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="NO-GO",
+        checkpoint_id="checkpoints/kev-4b-lora-r16",
+    )
+    assert (
+        verify_report_dict(
+            clean_rep,
+            expected_thresholds=th,
+            expected_golden_count=497,
+            expected_l1_nodes=l1_node_ids,
+            l2_baseline_path=l2_file,
+        )
+        == []
+    )
+
+    # In-memory report with synthetic email checkpoint_id MUST return non-empty errors with SEC003
+    bad_ckpt = "checkpoints/analyst" + "@example.com"
+    bad_rep = _build_synthetic_single_model_report(
+        ece_cal=0.08,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
+        verdict="NO-GO",
+        checkpoint_id=bad_ckpt,
+    )
+    errs = verify_report_dict(
+        bad_rep,
+        expected_thresholds=th,
+        expected_golden_count=497,
+        expected_l1_nodes=l1_node_ids,
+        l2_baseline_path=l2_file,
+    )
+    assert errs
+    assert any("SEC003" in e for e in errs), errs
+
+    # CLI execution on serialized bad_rep also rejects with exit 1 and SEC003
+    report_file = tmp_path / "bad_single_report.json"
+    report_file.write_text(json.dumps(bad_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(VERIFY_SCRIPT), str(report_file), "--l2-baseline", str(l2_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "SEC003" in proc.stderr

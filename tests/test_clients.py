@@ -702,3 +702,101 @@ def test_kev_checkpoint_revisions_pinned_and_shared(repo_root: Path) -> None:
     assert len(rev_08b) == 40 and all(c in "0123456789abcdef" for c in rev_08b)
     assert len(rev_4b) == 40 and all(c in "0123456789abcdef" for c in rev_4b)
     assert 'source "${SCRIPT_DIR}/serve_kev.sh"' in install_script.read_text(encoding="utf-8")
+
+
+def test_serve_kev_script_run_override_and_bash32_compat(repo_root: Path, tmp_path: Path) -> None:
+    serve_script = repo_root / "scripts" / "serve_kev.sh"
+
+    # 1. Bash syntax check
+    syntax = subprocess.run(
+        ["bash", "-n", str(serve_script)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # Prepare fake vendor/kev and fake uv binary to capture exact invocation args & env
+    fake_vendor = tmp_path / "vendor"
+    fake_py = fake_vendor / "kev" / ".venv" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    capture_file = tmp_path / "uv_capture.txt"
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "HF_HUB_OFFLINE=%s\\nTRANSFORMERS_OFFLINE=%s\\nARGS=%s\\n" '
+        '"${HF_HUB_OFFLINE:-}" "${TRANSFORMERS_OFFLINE:-}" "$*" > '
+        f"'{capture_file}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+
+    ckpt_dir = tmp_path / "lora-ckpt-r16"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "head.pt").write_text("dummy", encoding="utf-8")
+
+    base_env = dict(os.environ)
+    base_env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+    base_env["KEVH_VENDOR_DIR"] = str(fake_vendor)
+    base_env.pop("KEVH_KEV_RUN", None)
+
+    # 2. Default behavior unchanged: serve_kev.sh 4b 18109
+    default_res = subprocess.run(
+        ["bash", str(serve_script), "4b", "18109"],
+        env=base_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert default_res.returncode == 0, default_res.stderr
+    cap_default = capture_file.read_text(encoding="utf-8")
+    assert "HF_HUB_OFFLINE=1" in cap_default
+    assert "TRANSFORMERS_OFFLINE=1" in cap_default
+    assert "--run jaredpalmer/kev-4b@" in cap_default
+    assert "--host 127.0.0.1 --port 18109" in cap_default
+
+    # 3. Explicit --run <local_dir> overrides pinned HF ref
+    override_res = subprocess.run(
+        ["bash", str(serve_script), "4b", "18110", "--run", str(ckpt_dir)],
+        env=base_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert override_res.returncode == 0, override_res.stderr
+    cap_override = capture_file.read_text(encoding="utf-8")
+    assert "HF_HUB_OFFLINE=1" in cap_override
+    assert "TRANSFORMERS_OFFLINE=1" in cap_override
+    assert f"--run {ckpt_dir.resolve()}" in cap_override
+    assert "--host 127.0.0.1 --port 18110" in cap_override
+
+    # 4. KEVH_KEV_RUN env override works, and --run= flag takes precedence
+    env_override = dict(base_env)
+    env_override["KEVH_KEV_RUN"] = str(ckpt_dir)
+    env_res = subprocess.run(
+        ["bash", str(serve_script), "4b", "18111"],
+        env=env_override,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert env_res.returncode == 0, env_res.stderr
+    assert f"--run {ckpt_dir.resolve()}" in capture_file.read_text(encoding="utf-8")
+
+    # 5. Non-existent local checkpoint dir fails closed with exit 2
+    missing_dir = tmp_path / "does-not-exist-ckpt"
+    missing_res = subprocess.run(
+        ["bash", str(serve_script), "4b", "18112", "--run", str(missing_dir)],
+        env=base_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert missing_res.returncode == 2
+    assert "not found" in missing_res.stderr.lower() or "directory" in missing_res.stderr.lower()
