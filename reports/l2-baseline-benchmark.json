@@ -1,0 +1,953 @@
+{
+  "correct_count": 305,
+  "disclosures": {
+    "a4_l2_baseline": "Empirical L2 baseline measured on secret-scanned input dataset via non-interactive CLI.",
+    "fn_definition": "高風險漏判（FN）僅統計未棄權（covered, answer_confidence >= threshold）且將高風險正例誤判放行之樣本：noul 原語為 label=='true' 卻判 'false'；score 原語（AH-05/GAS-09）為高相關度 label in {'2','3'} 卻判低相關 {'0','1'} 導致裁剪漏放；choice 原語為高嚴重度類別（WF-01:complex、WF-15:high_risk_split、AH-06:draft_conflict、AH-04:review-pr/investigate-bug）卻誤判為其他類別。棄權樣本退回 L2 不計為 L1 漏判。",
+    "ruling_status": "43 rulings (m08: 29, m09: 14) remain status=draft (approved=0); .harness-last-pull=2026-12-10 (possibly stale); gas_docs_path=SOURCE_UNAVAILABLE; finding_c_permitted=false."
+  },
+  "evaluated_count": 497,
+  "executor": "claude",
+  "executor_command": [
+    "claude",
+    "-p",
+    "--output-format",
+    "text"
+  ],
+  "fn_count": 81,
+  "high_risk_fn_details": [
+    {
+      "label": "review-pr",
+      "node_id": "AH-04",
+      "parse_failed": false,
+      "pred_label": "harness-maintenance",
+      "primitive": "choice",
+      "reason": "摘錄為 harness 自身的複審清單（install.sh --check、setup 測試、路由行為重驗），屬 router／skills 自檢與維護，非 gas-modules-private PR 審查。",
+      "sample_id": "AH-04-golden-007",
+      "source_ref": "@ai-harness/skills/harness-maintenance.md"
+    },
+    {
+      "label": "review-pr",
+      "node_id": "AH-04",
+      "parse_failed": false,
+      "pred_label": "harness-maintenance",
+      "primitive": "choice",
+      "reason": "段落為收錄 repo 交付文件（docs 新檔入庫）的步驟，符合 harness-maintenance 條件；commit 詞僅為觸發字。",
+      "sample_id": "AH-04-golden-011",
+      "source_ref": "@ai-harness/skills/harness-maintenance.md"
+    },
+    {
+      "label": "investigate-bug",
+      "node_id": "AH-04",
+      "parse_failed": false,
+      "pred_label": "harness-maintenance",
+      "primitive": "choice",
+      "reason": "摘錄是路由規則條文本身，且待核對延伸用詞，屬 router 狀態自檢／drift audit，並非使用者貼出錯誤需追查根因。",
+      "sample_id": "AH-04-golden-021",
+      "source_ref": "@ai-harness/skills/spec-workflow.md"
+    },
+    {
+      "label": "review-pr",
+      "node_id": "AH-04",
+      "parse_failed": false,
+      "pred_label": "harness-maintenance",
+      "primitive": "choice",
+      "reason": "摘錄是 router skill 本身的規則條文，屬 skill/knowledge 維護與 drift 檢查範圍，非 PR、bug 或裁示查詢。",
+      "sample_id": "AH-04-golden-025",
+      "source_ref": "@ai-harness/skills/investigate-bug.md"
+    },
+    {
+      "label": "review-pr",
+      "node_id": "AH-04",
+      "parse_failed": false,
+      "pred_label": "harness-maintenance",
+      "primitive": "choice",
+      "reason": "AH-04 catalog maps repo/doc/source-state audit to harness-maintenance; the excerpt concerns source-status labels, not a bug, PR, or ruling query",
+      "sample_id": "AH-04-golden-038",
+      "source_ref": "@ai-harness/skills/review-pr.md"
+    },
+    {
+      "label": "3",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同為 m08 模組，但片段只是版本基準說明，未出現 PCCES、免稅額度或預算分項等查詢核心條件。",
+      "sample_id": "AH-05-golden-001",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "2",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同屬 m08，但僅為來源範圍與文件盤點的背景說明，未直接涉及 PCCES 編碼、免稅額度或預算分項檢核規則。",
+      "sample_id": "AH-05-golden-002",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "3",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同模組但僅在「不受影響」清單提及發包與里程碑，未涉 PCCES 編碼、免稅額度或預算分項規則，屬弱相關。",
+      "sample_id": "AH-05-golden-005",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "2",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同為 m08，但內容是 RAGIC 手動送出與重送的操作編號規則，只含 ragic 背景詞，未直接涉及 PCCES、免稅額度或預算分項檢核。",
+      "sample_id": "AH-05-golden-006",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "2",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同 m08 但只命中「發包」背景詞；片段講採購總表權限與損益總表，未涉及 PCCES 編碼、免稅額度或預算分項檢核。",
+      "sample_id": "AH-05-golden-010",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "2",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同屬 m08，但內容是 M08 與 M09/M10 的半月結、付款排程邊界，未直接涉及 PCCES 編碼、免稅額度或預算分項檢核。",
+      "sample_id": "AH-05-golden-018",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "3",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同模組 m08 但僅列權限細項名稱，未涉及 PCCES 編碼、免稅額度或預算分項寫入檢核規則，屬弱相關背景詞。",
+      "sample_id": "AH-05-golden-021",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "3",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同屬 m08 模組，但內容是合約列表頁製作週報，未涉及 PCCES 編碼、免稅額度或預算分項檢核，僅間接相關。",
+      "sample_id": "AH-05-golden-029",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "2",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同模組 m09 且含「請款」，但僅為出處引用清單，未涉寫入鎖定、撞票重試或 IndexedDB 同步規則，屬弱相關。",
+      "sample_id": "AH-05-golden-030",
+      "source_ref": "@ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "2",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同模組 m09，但只命中背景詞「請款」；內容是附錄與版本統計，未涉寫入鎖定、撞票重試或 IndexedDB 同步。",
+      "sample_id": "AH-05-golden-034",
+      "source_ref": "@ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "2",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同為 m09 請款模組的 BDD 版本說明，但未直接涉及寫入鎖定、撞票重試或 IndexedDB 同步規則，僅為背景相關。",
+      "sample_id": "AH-05-golden-038",
+      "source_ref": "@ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "3",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同屬 m08，但片段談同機儲存後主畫面清單同步，未涉及 PCCES 編碼、免稅額度或預算分項檢核，僅弱相關。",
+      "sample_id": "AH-05-golden-041",
+      "source_ref": "@ai-harness/knowledge/modules/m08/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "3",
+      "node_id": "AH-05",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同模組 m09 但內容是期別與訂金上限規則，未涉及寫入鎖定、撞票重試或 IndexedDB 同步，僅命中請款/寫入/鎖等背景詞。",
+      "sample_id": "AH-05-golden-045",
+      "source_ref": "@ai-harness/knowledge/modules/m09/specs/bdd-scenarios.md"
+    },
+    {
+      "label": "true",
+      "node_id": "GAS-08",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "finish() 只清除 timer 與 in-flight 旗標，錯誤路徑原樣 rethrow，未見重播或吞錯；重試呼叫端不在片段內，建議複審",
+      "sample_id": "GAS-08-golden-014",
+      "source_ref": "@gas-modules-private/m09/index.html"
+    },
+    {
+      "label": "true",
+      "node_id": "GAS-08",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "唯讀 transaction(readonly)，無寫入或重播訊號；catch 僅包 db.close，未吞業務錯誤。僅依摘錄判斷。",
+      "sample_id": "GAS-08-golden-018",
+      "source_ref": "@gas-modules-private/m09/index.html"
+    },
+    {
+      "label": "true",
+      "node_id": "GAS-08",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "僅更新 DOM 顯示（顏色與 retry 步驟可見性），未見重播或吞錯。僅見節錄 L8802-L8817，完整函式未確認。",
+      "sample_id": "GAS-08-golden-043",
+      "source_ref": "@gas-modules-private/m09/index.html"
+    },
+    {
+      "label": "2",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅為 base64 大小格式化輔助函式，未觸及列印快照驗簽、新鮮度阻擋或降級讀取；與目標 BDD 僅間接相關。",
+      "sample_id": "GAS-09-golden-002",
+      "source_ref": "@gas-modules-private/m08/AttReport_JS.html"
+    },
+    {
+      "label": "3",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅見預算索引寫入包裝函式，未觸及列印快照驗簽、新鮮度阻擋或降級讀取；與預算科目檢查只有名詞關聯，屬弱相關。",
+      "sample_id": "GAS-09-golden-005",
+      "source_ref": "@gas-modules-private/m08/Code.js"
+    },
+    {
+      "label": "3",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "片段是 claim ledger 結算與進鎖流程，只共用 claim／version 名詞，未直接觸及列印快照驗簽或新鮮度阻擋，屬弱相關。",
+      "sample_id": "GAS-09-golden-009",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "3",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅見 M10 請款內部欄位寫入與版本控制，未見列印快照、新鮮度阻擋或降級讀取；屬弱相關，需 L2 確認寫入是否觸發快照失效。",
+      "sample_id": "GAS-09-golden-013",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "2",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅為通用陣列/字串解析與 RAGIC truthy 註解，未見列印快照驗簽或新鮮度阻擋路徑的呼叫證據，屬間接相關",
+      "sample_id": "GAS-09-golden-014",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "2",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅為 m09 累計狀態篩選函式，未見直接驗簽、新鮮度阻擋或降級讀取；是否進入列印快照路徑待確認。",
+      "sample_id": "GAS-09-golden-018",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "3",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅為 claim epoch 的 telemetry 統計，未觸及列印快照驗簽、新鮮度阻擋或降級讀取，只共用 generation/epoch 概念。",
+      "sample_id": "GAS-09-golden-021",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "2",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同模組 m09 健康檢查函式，未見列印快照驗簽、新鮮度阻擋或降級讀取邏輯；僅共用 claim 名詞，屬弱相關。",
+      "sample_id": "GAS-09-golden-022",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "2",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅見 m09 current acceptance 測試的 writer 清單，未直接觸及列印快照驗簽、新鮮度阻擋或降級讀取，屬弱相關。",
+      "sample_id": "GAS-09-golden-026",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "3",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "片段測試背景分類與佇列真實性（getPreloadVendors／pollClaimChanges），未觸及列印快照驗簽或新鮮度阻擋，僅同模組間接相關。",
+      "sample_id": "GAS-09-golden-029",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "2",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "同模組 m08 的廠商欄位清理與長度檢查，未觸及列印快照驗簽、新鮮度阻擋或降級讀取，僅間接相關。",
+      "sample_id": "GAS-09-golden-034",
+      "source_ref": "@gas-modules-private/m08/Code.js"
+    },
+    {
+      "label": "3",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅讀取詢價單的廠商與品項數，未觸及列印快照驗簽、新鮮度阻擋或降級讀取；僅與報表共用欄位名詞，屬間接相關。",
+      "sample_id": "GAS-09-golden-041",
+      "source_ref": "@gas-modules-private/m08/Code.js"
+    },
+    {
+      "label": "3",
+      "node_id": "GAS-09",
+      "parse_failed": false,
+      "pred_label": "1",
+      "primitive": "score",
+      "reason": "僅為 M09 供應商關鍵字查詢（Ragic API），未觸及列印快照驗簽、新鮮度阻擋或降級讀取，只有模組與共用 vendor 名詞相關。",
+      "sample_id": "GAS-09-golden-045",
+      "source_ref": "@gas-modules-private/m09/程式碼.js"
+    },
+    {
+      "label": "complex",
+      "node_id": "WF-01",
+      "parse_failed": false,
+      "pred_label": "medium",
+      "primitive": "choice",
+      "reason": "單一測試案例列，新增 fixture 與整合測試，涉及腳本輸出格式；非跨模組契約或高風險邊界，屬低耦合小改。",
+      "sample_id": "WF-01-golden-002",
+      "source_ref": "@workflow/docs/acceptance/tw-ctx-opt-s1.md"
+    },
+    {
+      "label": "complex",
+      "node_id": "WF-01",
+      "parse_failed": false,
+      "pred_label": "medium",
+      "primitive": "choice",
+      "reason": "單一測試列屬小範圍新增，涉及 script 與測試，約 2-4 檔；milestones 是 CLI 參數名，非跨模組契約。",
+      "sample_id": "WF-01-golden-007",
+      "source_ref": "@workflow/docs/acceptance/tw-ctx-opt-s1.md"
+    },
+    {
+      "label": "complex",
+      "node_id": "WF-01",
+      "parse_failed": false,
+      "pred_label": "medium",
+      "primitive": "choice",
+      "reason": "單一 pre-audit.sh 腳本加其輸出的審查包，範圍清楚；未見跨模組契約或 5 檔以上異動，僅有 milestones 字樣。",
+      "sample_id": "WF-01-golden-012",
+      "source_ref": "@workflow/docs/acceptance/tw-ctx-opt-s1.md"
+    },
+    {
+      "label": "complex",
+      "node_id": "WF-01",
+      "parse_failed": false,
+      "pred_label": "medium",
+      "primitive": "choice",
+      "reason": "單一測試案例列，涉及 pre-audit.sh 與 fixture 的低耦合驗證，未見跨模組契約或高風險邊界。",
+      "sample_id": "WF-01-golden-017",
+      "source_ref": "@workflow/docs/acceptance/tw-ctx-opt-s1.md"
+    },
+    {
+      "label": "complex",
+      "node_id": "WF-01",
+      "parse_failed": false,
+      "pred_label": "medium",
+      "primitive": "choice",
+      "reason": "涉及 3 份核心文件的文件同步與既有測試門禁，屬 2–4 檔低耦合改動；「審計」只是功能名稱，非跨模組或高風險任務。",
+      "sample_id": "WF-01-golden-026",
+      "source_ref": "@workflow/docs/acceptance/tw-ctx-opt-s1.md"
+    },
+    {
+      "label": "complex",
+      "node_id": "WF-01",
+      "parse_failed": false,
+      "pred_label": "medium",
+      "primitive": "choice",
+      "reason": "摘錄僅為單一指令範例與參數說明，涉及數個相關產物檔，無跨模組或高風險邊界，屬低耦合小範圍。",
+      "sample_id": "WF-01-golden-030",
+      "source_ref": "@workflow/teamwork-workflow/skill/SKILL.md"
+    },
+    {
+      "label": "complex",
+      "node_id": "WF-01",
+      "parse_failed": false,
+      "pred_label": "simple",
+      "primitive": "choice",
+      "reason": "單行純文件摘錄，僅描述原則，無跨模組契約或檔案異動；auditor 為關鍵字命中，非實際複雜度訊號。",
+      "sample_id": "WF-01-golden-037",
+      "source_ref": "@workflow/teamwork-workflow/teamwork-spec.md"
+    },
+    {
+      "label": "complex",
+      "node_id": "WF-01",
+      "parse_failed": false,
+      "pred_label": "simple",
+      "primitive": "choice",
+      "reason": "單一文件的兩條條列摘錄，無實際檔案異動；「接班」「參數」僅為關鍵字命中，非跨模組或高風險變更。",
+      "sample_id": "WF-01-golden-042",
+      "source_ref": "@workflow/teamwork-workflow/skill/SKILL.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "僅為無效輸入測試案例的文件列，屬唯讀摘錄；護欄是既有測試項目，未涉及帳務、權限、覆寫或受保護路徑改動。",
+      "sample_id": "WF-03-golden-001",
+      "source_ref": "@workflow/docs/acceptance/windows-p0-compat.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "僅為 unit 測試，覆寫屬於隔離子行程內的 stub，未觸及帳務、權限、資料或受保護路徑，邊界乾淨，無須拆切。",
+      "sample_id": "WF-03-golden-002",
+      "source_ref": "@workflow/docs/acceptance/windows-p0-compat.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "Explorer 僅唯讀盤點並寫入 context-map.md，未涉及帳務、權限、資料覆寫或請款鎖，無須拆切。",
+      "sample_id": "WF-03-golden-004",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "純文件摘錄，僅提及快取規則與模板，無帳務、權限、資料覆寫或受保護路徑操作，切片邊界乾淨。",
+      "sample_id": "WF-03-golden-005",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄僅為 Auditor 報告格式範本（阻塞項列表），無帳務、權限、資料覆寫或受保護路徑操作，屬低風險文件切片。",
+      "sample_id": "WF-03-golden-007",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/artifacts.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "僅為 milestones.md 欄位格式範本，無帳務、權限、資料覆寫或受保護路徑操作，「修改」只是檔案欄位名，無須拆切。",
+      "sample_id": "WF-03-golden-008",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/artifacts.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄為測試案例清單，僅涵蓋冪等與狀態轉換；「刪除」為否定語境（卸載不刪來源），無帳務、權限、覆寫或受保護路徑。",
+      "sample_id": "WF-03-golden-010",
+      "source_ref": "@workflow/docs/acceptance/windows-p0-compat.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄僅為單一邊界測試案例（隔離 PATH 的假 python3/python wrapper），無帳務、權限、資料覆寫或受保護路徑，無須拆切。",
+      "sample_id": "WF-03-golden-011",
+      "source_ref": "@workflow/docs/acceptance/windows-p0-compat.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄僅為回報與交接格式規範（5 行事實、長輸出寫入檔案），「寫入」只是關鍵字命中，無帳務、權限或覆寫操作，無須拆切。",
+      "sample_id": "WF-03-golden-014",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄描述唯讀探勘派發與彙整，寫入的只是子報告與彙整檔，未觸及帳務、權限、受保護路徑或請款鎖，邊界乾淨。",
+      "sample_id": "WF-03-golden-017",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/artifacts.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "僅為單列護欄驗證測試（fake fixture，exit 4），無帳務、權限或覆寫操作，切片邊界乾淨",
+      "sample_id": "WF-03-golden-019",
+      "source_ref": "@workflow/docs/acceptance/windows-p0-compat.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄僅為 Orchestrator 派工與檢核流程文件，無帳務、權限、資料覆寫或請款鎖改動；commit/worktree 屬一般流程用語。",
+      "sample_id": "WF-03-golden-020",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄為 Builder 流程規範（先寫測試、再實作、回報格式），僅含一般低風險實作與驗證，未觸及帳務、權限、覆寫或受保護路徑。",
+      "sample_id": "WF-03-golden-023",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄只描述 audit 報告的格式驗證規則（非空、結論行、阻塞證據），未涉帳務、權限、資料覆寫或受保護路徑，屬低風險文件檢核。",
+      "sample_id": "WF-03-golden-025",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/artifacts.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "僅描述 Run 交接檔結構與骨架生成，無帳務、權限、覆寫或受保護路徑；「快取」只是連結到 memory-rag.md 的參照，非高風險操作。",
+      "sample_id": "WF-03-golden-026",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/artifacts.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "新增 stdin 長提示的整合測試，使用 fake mock CLI，無帳務、權限、資料覆寫或受保護路徑訊號，切片邊界乾淨，無須拆切。",
+      "sample_id": "WF-03-golden-029",
+      "source_ref": "@workflow/docs/acceptance/windows-p0-compat.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄僅描述唯讀 Planner 的呼叫與護欄流程，未涉及帳務、權限、覆寫或受保護路徑，切片邊界乾淨。",
+      "sample_id": "WF-03-golden-031",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄僅為派發與回報格式規範，未涉帳務、權限、資料覆寫或受保護路徑；「修改」只是範圍聲明，切片邊界乾淨。",
+      "sample_id": "WF-03-golden-032",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄僅為 Planner 文件格式說明，未含實際改動或高風險操作；高風險獨立成里程碑是規範本身，非混雜。",
+      "sample_id": "WF-03-golden-034",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "純文件白名單條文與骨架生成說明，無帳務、權限、資料覆寫或受保護路徑操作，切片邊界乾淨，無須拆切",
+      "sample_id": "WF-03-golden-035",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/artifacts.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "僅新增單元測試案例：以隔離 PATH 驗證 wf_python_bin 錯誤回傳，無帳務、權限、資料覆寫或受保護路徑，邊界乾淨。",
+      "sample_id": "WF-03-golden-038",
+      "source_ref": "@workflow/docs/acceptance/windows-p0-compat.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄為審計跳過白名單與 Builder 升級規則的文件條文，不含帳務、權限、覆寫或受保護路徑操作，切片邊界乾淨。",
+      "sample_id": "WF-03-golden-040",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄為嚴格唯讀 Explorer 限制，明令禁止修改檔案與副作用指令，未觸及帳務、權限、覆寫或受保護路徑，切片邊界乾淨。",
+      "sample_id": "WF-03-golden-041",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄只描述 Auditor 的唯讀封裝呼叫與模式參數，「護欄」為防續接機制，無帳務、權限、覆寫或受保護路徑改動。",
+      "sample_id": "WF-03-golden-043",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-03",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "純 Builder 提示範本，僅含路徑、檔案範圍與驗收指令欄位；無帳務、權限、覆寫或受保護路徑操作，「修改」僅為範圍宣告。",
+      "sample_id": "WF-03-golden-044",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/roles.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-08",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "作者與聯絡區塊僅含帳號名稱與連結，無規範操作語意、指令旗標、程式行號或驗收門檻；L0 的程式引用訊號為連結誤判。",
+      "sample_id": "WF-08-golden-019",
+      "source_ref": "@workflow/README.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-08",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "僅為一條檢核問句（除錯碼／TODO／stub 遺留檢查），未見更動操作規則、指令旗標、行號引用或驗收門檻，可走 SKIP。",
+      "sample_id": "WF-08-golden-028",
+      "source_ref": "@workflow/teamwork-workflow/skill/references/audit-checklist.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-12",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "純文件章節（6.8 節）說明腳本核對與程序把關的界線，未改程式、路由、設定或資料正確性，屬行為不變的文件變更。",
+      "sample_id": "WF-12-golden-016",
+      "source_ref": "@workflow/bdd-acceptance/bdd-acceptance-design-v5-per-case.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-12",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄為驗證範圍的文件說明（列出未保證項目），未改程式或設定，不影響使用者可見行為，可省略 BDD 驗收。",
+      "sample_id": "WF-12-golden-020",
+      "source_ref": "@workflow/bdd-acceptance/bdd-acceptance-design-v5-per-case.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-12",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "修訂紀錄僅描述文件內容調整（6.4、6.6、6.7 與第 9 節），屬純文件變更，無行為、路由、資料或設定影響。",
+      "sample_id": "WF-12-golden-022",
+      "source_ref": "@workflow/bdd-acceptance/bdd-acceptance-design-v5-per-case.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-12",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "修訂紀錄純文字說明規格檔的文件修訂，未改動功能、路由或設定檔；屬文件變更，可省略 BDD 驗收。",
+      "sample_id": "WF-12-golden-023",
+      "source_ref": "@workflow/bdd-acceptance/bdd-acceptance-design-v5-per-case.md"
+    },
+    {
+      "label": "true",
+      "node_id": "WF-12",
+      "parse_failed": false,
+      "pred_label": "false",
+      "primitive": "noul",
+      "reason": "摘錄為驗證方式的說明文字，描述審查情境驗收與腳本自動化的區分，不改變功能、路由、資料或對外介面。",
+      "sample_id": "WF-12-golden-041",
+      "source_ref": "@workflow/bdd-acceptance/bdd-acceptance-design-v5-per-case.md"
+    },
+    {
+      "label": "high_risk_split",
+      "node_id": "WF-15",
+      "parse_failed": false,
+      "pred_label": "full_branch_workflow",
+      "primitive": "choice",
+      "reason": "摘錄含 merge、commit 格式與 && 指令等操作語意，非純文件白名單；force 僅為禁止條款，不構成高風險變更。",
+      "sample_id": "WF-15-golden-006",
+      "source_ref": "@workflow/git-branch-workflow/trial-templates.md"
+    },
+    {
+      "label": "high_risk_split",
+      "node_id": "WF-15",
+      "parse_failed": false,
+      "pred_label": "full_branch_workflow",
+      "primitive": "choice",
+      "reason": "摘錄是 WF-15 的角色與權限白名單，未涉金流、權限、批次刪資料或請款鎖；屬追蹤程式碼變更，走完整分支流程。",
+      "sample_id": "WF-15-golden-011",
+      "source_ref": "@workflow/git-branch-workflow/skill/SKILL.md"
+    },
+    {
+      "label": "high_risk_split",
+      "node_id": "WF-15",
+      "parse_failed": false,
+      "pred_label": "full_branch_workflow",
+      "primitive": "choice",
+      "reason": "Source excerpt is a dispatch instruction for stage executors; it is a process rule, not a tracked-file edit, but the criteria route the workflow-scope text to full branch review.",
+      "sample_id": "WF-15-golden-021",
+      "source_ref": "@workflow/git-branch-workflow/skill/SKILL.md"
+    },
+    {
+      "label": "high_risk_split",
+      "node_id": "WF-15",
+      "parse_failed": false,
+      "pred_label": "full_branch_workflow",
+      "primitive": "choice",
+      "reason": "此摘錄是審查輪次規則（第 3 輪修正的單次確認輪與 Reviewed-SHA），屬完整分支與審查流程，不涉及高風險切分或免審。",
+      "sample_id": "WF-15-golden-030",
+      "source_ref": "@workflow/git-branch-workflow/skill/SKILL.md"
+    },
+    {
+      "label": "high_risk_split",
+      "node_id": "WF-15",
+      "parse_failed": false,
+      "pred_label": "full_branch_workflow",
+      "primitive": "choice",
+      "reason": "此摘錄是 git 驗證流程的操作規則（含 test 核對、SHA），非純文件；未涉金流、權限、批次刪除或請款鎖，故不切高風險。",
+      "sample_id": "WF-15-golden-034",
+      "source_ref": "@workflow/git-branch-workflow/skill/SKILL.md"
+    },
+    {
+      "label": "high_risk_split",
+      "node_id": "WF-15",
+      "parse_failed": false,
+      "pred_label": "full_branch_workflow",
+      "primitive": "choice",
+      "reason": "摘錄為追蹤中文件的修訂，含 force-with-lease、update-ref、merge 等操作指令，非純文件或註解，不符合免審條件，也不屬高風險類別。",
+      "sample_id": "WF-15-golden-038",
+      "source_ref": "@workflow/git-branch-workflow/git-branch-workflow-draft.md"
+    },
+    {
+      "label": "high_risk_split",
+      "node_id": "WF-15",
+      "parse_failed": false,
+      "pred_label": "readonly_exempt",
+      "primitive": "choice",
+      "reason": "摘錄為規範說明文字，未涉金流、權限、批次刪資料或請款鎖；僅需唯讀判讀，不修改追蹤檔案。",
+      "sample_id": "WF-15-golden-042",
+      "source_ref": "@workflow/git-branch-workflow/skill/SKILL.md"
+    }
+  ],
+  "high_risk_positive_count": 239,
+  "input_path": "data/golden/all.jsonl",
+  "input_sha256": "1367861e4363f85575354ddf9f5ac50948be51bf2efbeabb09c7465b0d720b16",
+  "l2_baseline_fn_rate": 0.3389121338912134,
+  "n": 497,
+  "overall_accuracy": 0.613682092555332,
+  "parse_failure_sample_ids": [],
+  "parse_failures": 0,
+  "per_node": {
+    "AH-04": {
+      "accuracy": 0.5777777777777777,
+      "correct_count": 26,
+      "count": 45,
+      "fn_count": 5,
+      "fn_rate": 0.25,
+      "high_risk_positive_count": 20,
+      "parse_failures": 0,
+      "primitive": "choice"
+    },
+    "AH-05": {
+      "accuracy": 0.5416666666666666,
+      "correct_count": 26,
+      "count": 48,
+      "fn_count": 13,
+      "fn_rate": 0.5416666666666666,
+      "high_risk_positive_count": 24,
+      "parse_failures": 0,
+      "primitive": "score"
+    },
+    "AH-06": {
+      "accuracy": 0.6666666666666666,
+      "correct_count": 32,
+      "count": 48,
+      "fn_count": 0,
+      "fn_rate": 0.0,
+      "high_risk_positive_count": 17,
+      "parse_failures": 0,
+      "primitive": "choice"
+    },
+    "AH-07": {
+      "accuracy": 1.0,
+      "correct_count": 44,
+      "count": 44,
+      "fn_count": 0,
+      "fn_rate": 0.0,
+      "high_risk_positive_count": 15,
+      "parse_failures": 0,
+      "primitive": "noul"
+    },
+    "GAS-08": {
+      "accuracy": 0.7045454545454546,
+      "correct_count": 31,
+      "count": 44,
+      "fn_count": 3,
+      "fn_rate": 0.14285714285714285,
+      "high_risk_positive_count": 21,
+      "parse_failures": 0,
+      "primitive": "noul"
+    },
+    "GAS-09": {
+      "accuracy": 0.4375,
+      "correct_count": 21,
+      "count": 48,
+      "fn_count": 13,
+      "fn_rate": 0.5416666666666666,
+      "high_risk_positive_count": 24,
+      "parse_failures": 0,
+      "primitive": "score"
+    },
+    "WF-01": {
+      "accuracy": 0.5681818181818182,
+      "correct_count": 25,
+      "count": 44,
+      "fn_count": 8,
+      "fn_rate": 0.4,
+      "high_risk_positive_count": 20,
+      "parse_failures": 0,
+      "primitive": "choice"
+    },
+    "WF-03": {
+      "accuracy": 0.38636363636363635,
+      "correct_count": 17,
+      "count": 44,
+      "fn_count": 25,
+      "fn_rate": 0.8333333333333334,
+      "high_risk_positive_count": 30,
+      "parse_failures": 0,
+      "primitive": "noul"
+    },
+    "WF-08": {
+      "accuracy": 0.6590909090909091,
+      "correct_count": 29,
+      "count": 44,
+      "fn_count": 2,
+      "fn_rate": 0.07142857142857142,
+      "high_risk_positive_count": 28,
+      "parse_failures": 0,
+      "primitive": "noul"
+    },
+    "WF-12": {
+      "accuracy": 0.7727272727272727,
+      "correct_count": 34,
+      "count": 44,
+      "fn_count": 5,
+      "fn_rate": 0.16666666666666666,
+      "high_risk_positive_count": 30,
+      "parse_failures": 0,
+      "primitive": "noul"
+    },
+    "WF-15": {
+      "accuracy": 0.45454545454545453,
+      "correct_count": 20,
+      "count": 44,
+      "fn_count": 7,
+      "fn_rate": 0.7,
+      "high_risk_positive_count": 10,
+      "parse_failures": 0,
+      "primitive": "choice"
+    }
+  },
+  "report_type": "l2_baseline",
+  "schema_version": 1,
+  "secret_scan_findings_count": 0,
+  "secret_scan_passed": true
+}
