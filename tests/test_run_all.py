@@ -92,6 +92,7 @@ esac
     verify_bench_dummy = _make_exec(tmp_path / "verify_benchmark.py", "# stub\n")
     verify_l2_dummy = _make_exec(tmp_path / "verify_l2_baseline.py", "# stub\n")
     verify_rulings_dummy = _make_exec(tmp_path / "verify_ruling_audit_pack.py", "# stub\n")
+    build_dataset_dummy = _make_exec(tmp_path / "build_dataset.py", "# stub\n")
     verify_specs_dummy = _make_exec(tmp_path / "verify_specs.py", "# stub\n")
     secret_scan_dummy = _make_exec(tmp_path / "secret_scan.py", "# stub\n")
 
@@ -121,6 +122,10 @@ case "$(basename "${script}")" in
   verify_ruling_audit_pack.py)
     printf 'verify_ruling_audit_pack:%s\\n' "$*" >> "${KEVH_STUB_LOG}"
     exit "${KEVH_STUB_RC_VERIFY_RULINGS:-0}"
+    ;;
+  build_dataset.py)
+    printf 'build_dataset:%s (KEV_HARNESS_PRIVATE_DIR=%s)\\n' "$*" "${KEV_HARNESS_PRIVATE_DIR-UNSET}" >> "${KEVH_STUB_LOG}"
+    exit "${KEVH_STUB_RC_BUILD_DATASET:-0}"
     ;;
   verify_specs.py)
     spec_name="${2:-}"
@@ -156,6 +161,7 @@ esac
             "KEVH_RUN_ALL_VERIFY_BENCH_SCRIPT": str(verify_bench_dummy),
             "KEVH_RUN_ALL_VERIFY_L2_SCRIPT": str(verify_l2_dummy),
             "KEVH_RUN_ALL_VERIFY_RULINGS_SCRIPT": str(verify_rulings_dummy),
+            "KEVH_RUN_ALL_BUILD_DATASET_SCRIPT": str(build_dataset_dummy),
             "KEVH_RUN_ALL_VERIFY_SPECS_SCRIPT": str(verify_specs_dummy),
             "KEVH_RUN_ALL_SECRET_SCAN_SCRIPT": str(secret_scan_dummy),
             "KEVH_RUN_ALL_CHECK_READONLY_SCRIPT": str(check_ro_stub),
@@ -755,3 +761,85 @@ def test_run_all_readme_and_tests_pass_secret_scan_without_allowlist(
         payload = json.loads(res.stdout)
         assert payload["ok"] is True
         assert payload["findings_count"] == 0, f"Unexpected findings in {rel}: {payload['findings']}"
+
+
+def test_run_all_public_mode_skips_private_steps_loudly_without_baseline_or_reports(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    missing_baseline = tmp_path / "missing-baseline.json"
+    missing_l2 = tmp_path / "missing-l2.json"
+    missing_lora = tmp_path / "missing-lora.json"
+    missing_rulings = tmp_path / "missing-rulings.json"
+    env, log_file, _ = _setup_stubs(
+        tmp_path,
+        repo_root,
+        baseline_path=missing_baseline,
+        l2_report_path=missing_l2,
+        lora_report_path=missing_lora,
+        ruling_pack_path=missing_rulings,
+    )
+    # Even if KEV_HARNESS_PRIVATE_DIR was set before, --public must export it as "".
+    env["KEV_HARNESS_PRIVATE_DIR"] = str(tmp_path / "some_private_dir")
+    env["KEVH_RUN_ALL_PHASE1_REPORT_PATH"] = str(tmp_path / "missing-phase1.json")
+
+    res = _run_all(repo_root, ["--public", "--baseline", str(missing_baseline)], env)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert not missing_baseline.exists()
+
+    combined = res.stdout + "\n" + res.stderr
+    for idx in range(1, 14):
+        assert f"Step {idx}/13:" in combined
+    assert "Public verification passed (6/13 passed, 7 private-only skipped)." in combined
+
+    skip_lines = [line for line in res.stdout.splitlines() if line.startswith("[SKIP] private-only:")]
+    assert len(skip_lines) == 7, f"Expected 7 explicit [SKIP] private-only lines, got: {skip_lines}"
+
+    for skipped_name in (
+        "smoke_test",
+        "verify_benchmark_phase1",
+        "verify_l2_baseline",
+        "verify_benchmark_lora",
+        "verify_ruling_audit_pack",
+        "verify_spec_gas_review_pr",
+        "readonly_compare_baseline",
+    ):
+        assert f"[SKIP] {skipped_name} (exit=0)" in res.stdout
+
+    calls = _read_calls(log_file)
+    run_start_resolved = str((repo_root / ".scratch" / "ro-run-start.json").resolve())
+    assert calls == [
+        f"check_readonly:snapshot {run_start_resolved} --force --public",
+        f"pytest:{repo_root / 'tests'} -q -rs",
+        "build_dataset:--public --check (KEV_HARNESS_PRIVATE_DIR=)",
+        "verify_specs:--spec workflow-rag",
+        calls[4],
+        f"check_readonly:compare {run_start_resolved} --public",
+    ]
+    assert calls[4].startswith("secret_scan:")
+
+
+@pytest.mark.parametrize(
+    ("env_var", "expected_step_name"),
+    [
+        ("KEVH_STUB_RC_SNAPSHOT", "readonly_snapshot"),
+        ("KEVH_STUB_RC_PYTEST", "pytest"),
+        ("KEVH_STUB_RC_BUILD_DATASET", "verify_public_dataset"),
+        ("KEVH_STUB_RC_SPEC_WORKFLOW", "verify_spec_workflow_rag"),
+        ("KEVH_STUB_RC_SECRET_SCAN", "secret_scan"),
+        ("KEVH_STUB_RC_COMPARE_RUN_START", "readonly_compare_run_start"),
+    ],
+)
+def test_run_all_public_mode_propagates_required_public_step_failures(
+    repo_root: Path,
+    tmp_path: Path,
+    env_var: str,
+    expected_step_name: str,
+) -> None:
+    env, _log_file, _ = _setup_stubs(tmp_path, repo_root)
+    env[env_var] = "1"
+
+    res = _run_all(repo_root, ["--public"], env)
+    assert res.returncode == 1
+    combined = res.stdout + "\n" + res.stderr
+    assert f"[FAIL] {expected_step_name}" in combined

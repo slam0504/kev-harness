@@ -17,6 +17,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from kevh import overlay  # noqa: E402
 from kevh.rulings.verifier import verify_audit_pack_file  # noqa: E402
 
 
@@ -47,6 +48,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip live source SHA-256 / line-range comparison (schema & draft-lock checks still run).",
     )
     parser.add_argument(
+        "--public",
+        action="store_true",
+        help="Public-only mode: emit explicit [SKIP] private-only notice and exit 0.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -58,6 +64,36 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.public:
+        reason = (
+            "private-only: ruling audit pack verification requires private "
+            "reports/ruling-audit-pack.json and ai-harness."
+        )
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": reason,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"[SKIP] {reason}")
+        return 0
+
+    if overlay.is_forced_public_mode() and args.ai_harness_root is None:
+        print(
+            "[ERROR] Private-only ruling audit pack verification cannot run in forced public mode "
+            "(KEV_HARNESS_PRIVATE_DIR=''); pass --public to skip explicitly.",
+            file=sys.stderr,
+        )
+        return 2
 
     json_path = Path(args.report_json)
     if not json_path.is_file():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -92,9 +93,12 @@ def _make_synthetic_ai_harness(
 
 def test_parse_real_43_rulings_and_readonly_hashes() -> None:
     """Real external/ai-harness parses 29 m08 + 14 m09 = 43 draft rulings without modifying sources."""
+    from kevh import overlay, registry
     from kevh.rulings.audit_pack import build_ruling_audit_pack, render_audit_pack_markdown
     from kevh.rulings.verifier import verify_audit_pack_dict
-    from kevh import registry
+
+    if not overlay.is_private_mode(REPO_ROOT):
+        pytest.skip("private-only: requires ai-harness private overlay")
 
     ai_root = registry.resolve_root("ai-harness", repo_root=REPO_ROOT)
     m08_path = ai_root / "knowledge" / "modules" / "m08" / "rulings.md"
@@ -160,21 +164,22 @@ def test_parse_real_43_rulings_and_readonly_hashes() -> None:
     assert local_users not in md_text
 
 
-def test_verifier_rejects_forged_approved_ruling() -> None:
+def test_verifier_rejects_forged_approved_ruling(tmp_path: Path) -> None:
     """Forcing any ruling status to 'approved' or approved_count != 0 must fail verification."""
     from kevh.rulings.audit_pack import build_ruling_audit_pack
     from kevh.rulings.verifier import verify_audit_pack_dict
 
-    report = build_ruling_audit_pack(repo_root=REPO_ROOT)
+    synth_ai = _make_synthetic_ai_harness(tmp_path)
+    report = build_ruling_audit_pack(repo_root=REPO_ROOT, ai_harness_root=synth_ai)
 
     forged_entry = copy.deepcopy(report)
     forged_entry["rulings"][0]["status"] = "approved"
-    errors = verify_audit_pack_dict(forged_entry, repo_root=REPO_ROOT)
+    errors = verify_audit_pack_dict(forged_entry, repo_root=REPO_ROOT, ai_harness_root=synth_ai)
     assert errors, "Verifier must fail when a ruling status is forged to 'approved'."
 
     forged_count = copy.deepcopy(report)
     forged_count["disclosures"]["approved_count"] = 1
-    errors_count = verify_audit_pack_dict(forged_count, repo_root=REPO_ROOT)
+    errors_count = verify_audit_pack_dict(forged_count, repo_root=REPO_ROOT, ai_harness_root=synth_ai)
     assert errors_count, "Verifier must fail when approved_count != 0."
 
 
@@ -188,20 +193,23 @@ def test_verifier_rejects_forged_approved_ruling() -> None:
         ("governance_notice", ""),
     ],
 )
-def test_verifier_rejects_missing_or_invalid_disclosures(field_name: str, bad_value: object) -> None:
+def test_verifier_rejects_missing_or_invalid_disclosures(
+    tmp_path: Path, field_name: str, bad_value: object
+) -> None:
     """Missing or altered required disclosures must fail verification."""
     from kevh.rulings.audit_pack import build_ruling_audit_pack
     from kevh.rulings.verifier import verify_audit_pack_dict
 
-    report = build_ruling_audit_pack(repo_root=REPO_ROOT)
+    synth_ai = _make_synthetic_ai_harness(tmp_path)
+    report = build_ruling_audit_pack(repo_root=REPO_ROOT, ai_harness_root=synth_ai)
 
     tampered = copy.deepcopy(report)
     tampered["disclosures"][field_name] = bad_value
-    assert verify_audit_pack_dict(tampered, repo_root=REPO_ROOT)
+    assert verify_audit_pack_dict(tampered, repo_root=REPO_ROOT, ai_harness_root=synth_ai)
 
     removed = copy.deepcopy(report)
     del removed["disclosures"][field_name]
-    assert verify_audit_pack_dict(removed, repo_root=REPO_ROOT)
+    assert verify_audit_pack_dict(removed, repo_root=REPO_ROOT, ai_harness_root=synth_ai)
 
 
 def test_sanitization_strips_urls_local_paths_emails_and_sec005(tmp_path: Path) -> None:
@@ -245,7 +253,8 @@ def test_cli_verify_fails_on_forged_approved_json(tmp_path: Path) -> None:
     """CLI scripts/verify_ruling_audit_pack.py must exit 1 if any ruling is forged to approved."""
     from kevh.rulings.audit_pack import build_ruling_audit_pack
 
-    report = build_ruling_audit_pack(repo_root=REPO_ROOT)
+    synth_ai = _make_synthetic_ai_harness(tmp_path)
+    report = build_ruling_audit_pack(repo_root=REPO_ROOT, ai_harness_root=synth_ai)
     forged = copy.deepcopy(report)
     forged["rulings"][5]["status"] = "approved"
     forged_path = tmp_path / "forged-audit-pack.json"
@@ -254,9 +263,19 @@ def test_cli_verify_fails_on_forged_approved_json(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    priv_dir = tmp_path / "priv_overlay"
+    priv_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, KEV_HARNESS_PRIVATE_DIR=str(priv_dir))
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "verify_ruling_audit_pack.py"), str(forged_path)],
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_ruling_audit_pack.py"),
+            str(forged_path),
+            "--ai-harness-root",
+            str(synth_ai),
+        ],
         cwd=str(REPO_ROOT),
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -266,8 +285,11 @@ def test_cli_verify_fails_on_forged_approved_json(tmp_path: Path) -> None:
 
 def test_m08_r007_preserves_hash_number_and_full_statement() -> None:
     """m08-R007 must preserve 'Build #23' and full statement without inline-comment truncation."""
+    from kevh import overlay
     from kevh.rulings.audit_pack import build_ruling_audit_pack, render_audit_pack_markdown
-    from kevh.rulings.parser import parse_yaml_subset
+
+    if not overlay.is_private_mode(REPO_ROOT):
+        pytest.skip("private-only: requires ai-harness private overlay")
 
     report = build_ruling_audit_pack(repo_root=REPO_ROOT)
     md_text = render_audit_pack_markdown(report)
@@ -283,7 +305,11 @@ def test_m08_r007_preserves_hash_number_and_full_statement() -> None:
     assert "Build #23" in r007["title"]
     assert expected_summary in md_text
 
-    # Also verify parser preserves #<number> and unquoted text # while stripping real YAML comments.
+
+def test_parse_yaml_subset_preserves_hash_number_and_inline_comments() -> None:
+    """Parser preserves #<number> and unquoted text # while stripping real YAML comments."""
+    from kevh.rulings.parser import parse_yaml_subset
+
     parsed = parse_yaml_subset(
         "\n".join(
             [
@@ -314,18 +340,19 @@ def test_m08_r007_preserves_hash_number_and_full_statement() -> None:
     ],
 )
 def test_verifier_rejects_tampered_ruling_content_fields(
-    field_name: str, tampered_value: object
+    tmp_path: Path, field_name: str, tampered_value: object
 ) -> None:
     """Tampering summary, builds, sources, or metadata in memory must fail source verification."""
     from kevh.rulings.audit_pack import build_ruling_audit_pack
     from kevh.rulings.verifier import verify_audit_pack_dict
 
-    report = build_ruling_audit_pack(repo_root=REPO_ROOT)
+    synth_ai = _make_synthetic_ai_harness(tmp_path)
+    report = build_ruling_audit_pack(repo_root=REPO_ROOT, ai_harness_root=synth_ai)
     tampered = copy.deepcopy(report)
     idx = next(i for i, r in enumerate(tampered["rulings"]) if r["id"] == "m08-R007")
     tampered["rulings"][idx][field_name] = tampered_value
 
-    errors = verify_audit_pack_dict(tampered, repo_root=REPO_ROOT)
+    errors = verify_audit_pack_dict(tampered, repo_root=REPO_ROOT, ai_harness_root=synth_ai)
     assert errors, f"Verifier must reject tampered {field_name!r}."
     assert any(field_name in err for err in errors)
 
@@ -334,7 +361,8 @@ def test_cli_verify_fails_on_tampered_summary_json(tmp_path: Path) -> None:
     """CLI scripts/verify_ruling_audit_pack.py must exit 1 if a ruling summary is tampered/truncated."""
     from kevh.rulings.audit_pack import build_ruling_audit_pack
 
-    report = build_ruling_audit_pack(repo_root=REPO_ROOT)
+    synth_ai = _make_synthetic_ai_harness(tmp_path)
+    report = build_ruling_audit_pack(repo_root=REPO_ROOT, ai_harness_root=synth_ai)
     tampered = copy.deepcopy(report)
     idx = next(i for i, r in enumerate(tampered["rulings"]) if r["id"] == "m08-R007")
     tampered["rulings"][idx]["summary"] = "Build"
@@ -344,11 +372,188 @@ def test_cli_verify_fails_on_tampered_summary_json(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    priv_dir = tmp_path / "priv_overlay"
+    priv_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, KEV_HARNESS_PRIVATE_DIR=str(priv_dir))
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "verify_ruling_audit_pack.py"), str(tampered_path)],
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_ruling_audit_pack.py"),
+            str(tampered_path),
+            "--ai-harness-root",
+            str(synth_ai),
+        ],
         cwd=str(REPO_ROOT),
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 1
+
+
+def test_cli_ruling_audit_pack_public_flag_skips_explicitly(tmp_path: Path) -> None:
+    """Both build and verify CLIs print [SKIP] private-only and exit 0 when --public is passed."""
+    env = dict(os.environ, KEV_HARNESS_PRIVATE_DIR="")
+    json_out = tmp_path / "should-not-exist.json"
+    md_out = tmp_path / "should-not-exist.md"
+
+    build_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "build_ruling_audit_pack.py"),
+            "--public",
+            "--json-out",
+            str(json_out),
+            "--md-out",
+            str(md_out),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_proc.returncode == 0, build_proc.stderr
+    assert "[SKIP] private-only:" in build_proc.stdout
+    assert not json_out.exists()
+    assert not md_out.exists()
+
+    build_json_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "build_ruling_audit_pack.py"),
+            "--public",
+            "--json",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_json_proc.returncode == 0, build_json_proc.stderr
+    build_payload = json.loads(build_json_proc.stdout)
+    assert build_payload["ok"] is True
+    assert build_payload["skipped"] is True
+    assert "private-only" in build_payload["reason"]
+
+    verify_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_ruling_audit_pack.py"),
+            str(json_out),
+            "--public",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verify_proc.returncode == 0, verify_proc.stderr
+    assert "[SKIP] private-only:" in verify_proc.stdout
+
+    verify_json_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_ruling_audit_pack.py"),
+            str(json_out),
+            "--public",
+            "--json",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verify_json_proc.returncode == 0, verify_json_proc.stderr
+    verify_payload = json.loads(verify_json_proc.stdout)
+    assert verify_payload["ok"] is True
+    assert verify_payload["skipped"] is True
+    assert "private-only" in verify_payload["reason"]
+
+
+def test_cli_ruling_audit_pack_fail_closed_without_public_flag(tmp_path: Path) -> None:
+    """Without --public, forced public mode or missing ai-harness must fail-closed (exit != 0)."""
+    forced_pub_env = dict(os.environ, KEV_HARNESS_PRIVATE_DIR="")
+    json_out = tmp_path / "fail-build.json"
+    md_out = tmp_path / "fail-build.md"
+
+    build_forced = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "build_ruling_audit_pack.py"),
+            "--json-out",
+            str(json_out),
+            "--md-out",
+            str(md_out),
+        ],
+        cwd=str(REPO_ROOT),
+        env=forced_pub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_forced.returncode != 0
+    assert "[ERROR]" in build_forced.stderr
+
+    verify_forced = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_ruling_audit_pack.py"),
+        ],
+        cwd=str(REPO_ROOT),
+        env=forced_pub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verify_forced.returncode != 0
+    assert "[ERROR]" in verify_forced.stderr
+
+    # Also verify non-forced-public environment without ai-harness root fails closed.
+    priv_dir = tmp_path / "priv_no_ai"
+    priv_dir.mkdir(parents=True, exist_ok=True)
+    missing_ai = tmp_path / "does-not-exist-ai-harness"
+    no_ai_env = dict(os.environ, KEV_HARNESS_PRIVATE_DIR=str(priv_dir))
+
+    build_missing = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "build_ruling_audit_pack.py"),
+            "--ai-harness-root",
+            str(missing_ai),
+            "--json-out",
+            str(json_out),
+            "--md-out",
+            str(md_out),
+        ],
+        cwd=str(REPO_ROOT),
+        env=no_ai_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_missing.returncode != 0
+    assert "[ERROR]" in build_missing.stderr
+
+    dummy_pack = tmp_path / "dummy-pack.json"
+    dummy_pack.write_text("{}\n", encoding="utf-8")
+    verify_missing = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_ruling_audit_pack.py"),
+            str(dummy_pack),
+            "--ai-harness-root",
+            str(missing_ai),
+        ],
+        cwd=str(REPO_ROOT),
+        env=no_ai_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verify_missing.returncode != 0
+    assert "[ERROR]" in verify_missing.stderr

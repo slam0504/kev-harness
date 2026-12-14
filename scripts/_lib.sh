@@ -60,38 +60,30 @@ kevh_resolve_root() {
     kevh_die 2 "Usage: kevh_resolve_root <alias>"
   fi
   local alias="$1"
-  local env_suffix
-  env_suffix="$(printf '%s' "$alias" | tr '[:lower:]-' '[:upper:]_')"
-  local env_key="KEVH_ROOT_${env_suffix}"
-  local override
-  override="$(printenv "$env_key" 2>/dev/null || true)"
   local py
   py="$(_kevh_python)"
-
-  if [ -n "$override" ]; then
-    "$py" -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$override"
-    return 0
-  fi
-
   local root
   root="$(kevh_repo_root)"
   local resolved status=0
   resolved="$("$py" - "$root" "$alias" <<'PY'
-import json
 import os
 import sys
 
 repo_root = os.path.abspath(sys.argv[1])
 alias = sys.argv[2]
-roots_path = os.path.join(repo_root, "config", "roots.json")
-with open(roots_path, "r", encoding="utf-8") as fh:
-    roots = json.load(fh)
-if alias not in roots:
+src_dir = os.path.join(repo_root, "src")
+if src_dir not in sys.path:
+    sys.path.insert(0, src_dir)
+
+try:
+    from kevh.registry import resolve_root
+
+    print(resolve_root(alias, repo_root=repo_root))
+except KeyError:
     sys.exit(2)
-rel = roots[alias]
-if not isinstance(rel, str) or not rel or os.path.isabs(rel) or rel.startswith("/"):
+except Exception as exc:
+    print(str(exc), file=sys.stderr)
     sys.exit(1)
-print(os.path.abspath(os.path.join(repo_root, rel)))
 PY
 )" || status=$?
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -45,11 +46,24 @@ def _init_fake_git_repo(repo_dir: Path) -> None:
     _git(repo_dir, "commit", "-m", "init commit")
 
 
-def _run_readonly(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_readonly(
+    repo_root: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     script = repo_root / "scripts" / "check_readonly.sh"
+    run_env = os.environ.copy()
+    if env is not None:
+        if "KEVH_REPO_ROOT" in env:
+            # Isolate synthetic KEVH_REPO_ROOT workspaces from ambient KEVH_ROOT_* overrides.
+            for key in list(run_env.keys()):
+                if key.startswith("KEVH_ROOT_"):
+                    del run_env[key]
+        run_env.update(env)
     return subprocess.run(
         ["/bin/bash", str(script), *args],
         cwd=str(repo_root),
+        env=run_env,
         capture_output=True,
         text=True,
         check=False,
@@ -342,6 +356,11 @@ def _check_wiring_gate_and_review_pr_diff(repo_root: Path) -> tuple[bool, bool]:
 
 
 def test_compare_against_real_pre_m1_immutable_baseline(repo_root: Path) -> None:
+    from kevh import overlay
+
+    if not overlay.is_private_mode(repo_root):
+        pytest.skip("private-only: requires external workflow-records baseline")
+
     baseline = repo_root.parent / "workflow-records" / "kev-harness-p1" / "ro-baseline-pre-m1-v3.json"
     assert baseline.is_file(), f"Immutable baseline missing: {baseline}"
 
@@ -1057,3 +1076,148 @@ def test_allowlist_nongit_ai_harness_directory(
         ).returncode
         == 1
     )
+
+
+def _create_synthetic_kevh_repo(base: Path) -> Path:
+    syn_repo = base / "kev-harness"
+    (syn_repo / "config").mkdir(parents=True, exist_ok=True)
+    (syn_repo / "pyproject.toml").write_text('[project]\nname = "kevh"\n', encoding="utf-8")
+    return syn_repo
+
+
+def test_dynamic_roots_derivation_dedup_overlay_and_nongit_exclusion(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    syn_repo = _create_synthetic_kevh_repo(scratch_dir / "ws")
+    wf_dir = scratch_dir / "ws" / "workflow"
+    rag_dir = scratch_dir / "ws" / "rag-harness"
+    priv_ext = scratch_dir / "ws" / "private-ext"
+    nongit_dir = scratch_dir / "ws" / "nongit-subdir"
+    _init_fake_git_repo(wf_dir)
+    _init_fake_git_repo(rag_dir)
+    _init_fake_git_repo(priv_ext)
+    nongit_dir.mkdir(parents=True, exist_ok=True)
+    (nongit_dir / "note.txt").write_text("not a git root\n", encoding="utf-8")
+
+    (syn_repo / "config" / "roots.json").write_text(
+        json.dumps(
+            {
+                "workflow": "../workflow",
+                "workflow-l0-integ": "../workflow",
+                "rag-harness": "../rag-harness",
+                "spike06": "../nongit-subdir",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    priv_dir = scratch_dir / "priv_overlay"
+    (priv_dir / "config").mkdir(parents=True, exist_ok=True)
+    (priv_dir / "config" / "roots.local.json").write_text(
+        json.dumps({"private-ext": "../private-ext"}, indent=2),
+        encoding="utf-8",
+    )
+
+    priv_env = {"KEVH_REPO_ROOT": str(syn_repo), "KEV_HARNESS_PRIVATE_DIR": str(priv_dir)}
+    snap_priv = scratch_dir / "snap-priv.json"
+    res_snap = _run_readonly(repo_root, "snapshot", str(snap_priv), env=priv_env)
+    assert res_snap.returncode == 0, res_snap.stderr
+
+    data = json.loads(snap_priv.read_text(encoding="utf-8"))
+    # Deduplicates workflow-l0-integ -> workflow, excludes non-git spike06, includes private overlay alias.
+    assert sorted(data["repos"].keys()) == ["private-ext", "rag-harness", "workflow"]
+
+    res_cmp = _run_readonly(repo_root, "compare", str(snap_priv), env=priv_env)
+    assert res_cmp.returncode == 0, res_cmp.stderr
+
+
+def test_public_mode_skips_private_and_missing_optional_repos_cleanly(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    syn_repo = _create_synthetic_kevh_repo(scratch_dir / "pub_ws")
+    wf_dir = scratch_dir / "pub_ws" / "workflow"
+    _init_fake_git_repo(wf_dir)
+
+    (syn_repo / "config" / "roots.json").write_text(
+        json.dumps(
+            {
+                "workflow": "../workflow",
+                "rag-harness": "../missing-rag-harness",
+                "ai-harness": "../missing-ai-harness",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    # Even if a local overlay exists, --public must ignore it.
+    (syn_repo / "config" / "roots.local.json").write_text(
+        json.dumps({"ai-agent-loop": "../missing-loop"}, indent=2),
+        encoding="utf-8",
+    )
+
+    pub_env = {"KEVH_REPO_ROOT": str(syn_repo), "KEV_HARNESS_PRIVATE_DIR": ""}
+    snap_pub = scratch_dir / "snap-pub.json"
+    res_snap = _run_readonly(repo_root, "snapshot", str(snap_pub), "--public", env=pub_env)
+    assert res_snap.returncode == 0, res_snap.stderr
+    assert "[SKIP] private-only:" in res_snap.stdout
+    assert "[SKIP] optional external public repo 'rag-harness'" in res_snap.stdout
+
+    data = json.loads(snap_pub.read_text(encoding="utf-8"))
+    assert data["public_mode"] is True
+    assert list(data["repos"].keys()) == ["workflow"]
+
+    res_cmp_ok = _run_readonly(repo_root, "compare", str(snap_pub), "--public", env=pub_env)
+    assert res_cmp_ok.returncode == 0, res_cmp_ok.stderr
+
+    # Mutating an existing public external repo must still fail compare --public.
+    (wf_dir / "tracked.txt").write_text("tampered in public mode\n", encoding="utf-8")
+    res_cmp_fail = _run_readonly(repo_root, "compare", str(snap_pub), "--public", env=pub_env)
+    assert res_cmp_fail.returncode == 1
+    assert "workflow" in res_cmp_fail.stderr
+
+    # Clean public environment with zero external repos present must succeed with 0 repos.
+    empty_ws = _create_synthetic_kevh_repo(scratch_dir / "empty_pub_ws")
+    (empty_ws / "config" / "roots.json").write_text(
+        json.dumps({"workflow": "../missing-workflow", "rag-harness": "../missing-rag"}),
+        encoding="utf-8",
+    )
+    empty_env = {"KEVH_REPO_ROOT": str(empty_ws), "KEV_HARNESS_PRIVATE_DIR": ""}
+    empty_snap = scratch_dir / "empty-pub.json"
+    res_empty_snap = _run_readonly(
+        repo_root, "snapshot", str(empty_snap), "--public", env=empty_env
+    )
+    assert res_empty_snap.returncode == 0, res_empty_snap.stderr
+    assert "[SKIP] No optional external public git repos present" in res_empty_snap.stdout
+    assert json.loads(empty_snap.read_text(encoding="utf-8"))["repos"] == {}
+
+    res_empty_cmp = _run_readonly(
+        repo_root, "compare", str(empty_snap), "--public", env=empty_env
+    )
+    assert res_empty_cmp.returncode == 0, res_empty_cmp.stderr
+    assert "0 external repo(s) verified" in res_empty_cmp.stdout
+
+    # --public + --allow must fail closed (exit 2).
+    res_allow_pub = _run_readonly(
+        repo_root,
+        "compare",
+        str(snap_pub),
+        "--public",
+        "--allow",
+        ALLOWLIST_ARG,
+        env=pub_env,
+    )
+    assert res_allow_pub.returncode == 2
+    assert "[ERROR]" in res_allow_pub.stderr
+
+    # Non-public mode must remain fail-closed when configured repos are missing.
+    res_nonpub_fail = _run_readonly(
+        repo_root,
+        "snapshot",
+        str(scratch_dir / "nonpub-fail.json"),
+        env=empty_env,
+    )
+    assert res_nonpub_fail.returncode == 1
+    assert "[ERROR]" in res_nonpub_fail.stderr

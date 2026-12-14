@@ -14,6 +14,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from kevh import overlay  # noqa: E402
 from kevh.rulings.audit_pack import write_ruling_audit_pack  # noqa: E402
 
 
@@ -38,6 +39,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional override path for read-only ai-harness root.",
     )
     parser.add_argument(
+        "--public",
+        action="store_true",
+        help="Public-only mode: emit explicit [SKIP] private-only notice and exit 0.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -49,6 +55,33 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.public:
+        reason = "private-only: ruling audit pack build requires private ai-harness m08/m09 draft rulings."
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": reason,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"[SKIP] {reason}")
+        return 0
+
+    if overlay.is_forced_public_mode() and args.ai_harness_root is None:
+        print(
+            "[ERROR] Private-only ruling audit pack build cannot run in forced public mode "
+            "(KEV_HARNESS_PRIVATE_DIR=''); pass --public to skip explicitly.",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         json_path, md_path, report = write_ruling_audit_pack(

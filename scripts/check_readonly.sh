@@ -2,8 +2,8 @@
 # Readonly snapshot & comparison guard for kevh (Bash 3.2 + Python 3.9+ stdlib).
 #
 # Usage:
-#   scripts/check_readonly.sh snapshot <out.json> [--force] [--repos-json <json>]
-#   scripts/check_readonly.sh compare  <baseline.json> [--repos-json <json>] [--allow <path>]
+#   scripts/check_readonly.sh snapshot <out.json> [--force] [--repos-json <json>] [--public]
+#   scripts/check_readonly.sh compare  <baseline.json> [--repos-json <json>] [--allow <path>] [--public]
 #
 # Exit codes:
 #   0  Success / no differences
@@ -19,8 +19,8 @@ source "${SCRIPT_DIR}/_lib.sh"
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/check_readonly.sh snapshot <out.json> [--force] [--repos-json <json>]
-  scripts/check_readonly.sh compare <baseline.json> [--repos-json <json>] [--allow <path>]
+  scripts/check_readonly.sh snapshot <out.json> [--force] [--repos-json <json>] [--public]
+  scripts/check_readonly.sh compare <baseline.json> [--repos-json <json>] [--allow <path>] [--public]
 EOF
 }
 
@@ -49,6 +49,7 @@ FORCE_FLAG="0"
 REPOS_JSON=""
 ALLOW_PATH=""
 ALLOW_SEEN="0"
+PUBLIC_MODE="0"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -58,6 +59,10 @@ while [ "$#" -gt 0 ]; do
         kevh_die 2 "--force is only valid with the 'snapshot' subcommand."
       fi
       FORCE_FLAG="1"
+      shift
+      ;;
+    --public)
+      PUBLIC_MODE="1"
       shift
       ;;
     --allow)
@@ -138,10 +143,14 @@ if [ "$ALLOW_SEEN" = "1" ] && [ "$ALLOW_PATH" != "external/ai-harness/skills/rev
   kevh_die 2 "Disallowed --allow path '${ALLOW_PATH}'; only exact 'external/ai-harness/skills/review-pr.md' is permitted."
 fi
 
+if [ "$PUBLIC_MODE" = "1" ] && [ "$ALLOW_SEEN" = "1" ]; then
+  kevh_die 2 "--allow is private-only and cannot be used with --public."
+fi
+
 REPO_ROOT="$(kevh_repo_root)"
 PY_BIN="$(_kevh_python)"
 
-"$PY_BIN" - "$SUBCMD" "$TARGET_FILE" "$FORCE_FLAG" "$REPOS_JSON" "$REPO_ROOT" "$ALLOW_PATH" <<'PY'
+"$PY_BIN" - "$SUBCMD" "$TARGET_FILE" "$FORCE_FLAG" "$REPOS_JSON" "$REPO_ROOT" "$ALLOW_PATH" "$PUBLIC_MODE" <<'PY'
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -152,14 +161,9 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Sequence
 
-DEFAULT_READONLY_ALIASES = (
-    "ai-harness",
-    "gas-modules-private",
-    "rag-harness",
-    "workflow",
-)
+_PRIVATE_ONLY_ALIASES = frozenset({"ai-harness", "gas-modules-private", "spike06"})
 SCHEMA_VERSION = 2
 ALLOWED_SINGLE_FILE_ARG = "external/ai-harness/skills/review-pr.md"
 ALLOWED_REPO_ALIAS = "ai-harness"
@@ -740,28 +744,83 @@ def snapshot_repo(repo_path: Path) -> dict[str, Any]:
     }
 
 
-def resolve_default_repos(repo_root: Path, aliases: tuple[str, ...]) -> dict[str, Path]:
-    roots_file = repo_root / "config" / "roots.json"
-    if not roots_file.is_file():
-        raise FileNotFoundError(f"config/roots.json not found at {roots_file}")
-    roots_data = json.loads(roots_file.read_text(encoding="utf-8"))
-    if not isinstance(roots_data, dict):
-        raise ValueError("config/roots.json must be a JSON object.")
+def _ensure_src_on_path(script_repo_root: Path) -> None:
+    src_dir = str((script_repo_root / "src").resolve())
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+
+
+def _resolve_effective_repo_root(script_repo_root: Path) -> Path:
+    env_root = os.environ.get("KEVH_REPO_ROOT")
+    if env_root and env_root.strip():
+        candidate = Path(env_root.strip()).expanduser().resolve()
+        if (candidate / "config").is_dir():
+            return candidate
+    return script_repo_root
+
+
+def _is_private_root_entry(alias: str, raw_rel: str) -> bool:
+    norm = raw_rel.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return (
+        alias in _PRIVATE_ONLY_ALIASES
+        or norm.startswith("../external/")
+        or "spikes" in norm
+    )
+
+
+def resolve_default_repos(
+    repo_root: Path,
+    *,
+    public_only: bool = False,
+    preferred_aliases: Sequence[str] = (),
+) -> tuple[dict[str, Path], list[str]]:
+    from kevh import registry
+
+    if public_only:
+        os.environ["KEV_HARNESS_PRIVATE_DIR"] = ""
+
+    roots_data = registry.load_roots(repo_root=repo_root)
+    preferred_set = set(preferred_aliases)
+    ordered_aliases = sorted(
+        roots_data.keys(),
+        key=lambda a: (0 if a in preferred_set else 1, len(a), a),
+    )
 
     resolved: dict[str, Path] = {}
-    for alias in aliases:
-        env_key = f"KEVH_ROOT_{alias.upper().replace('-', '_')}"
-        override = os.environ.get(env_key)
-        if override:
-            resolved[alias] = Path(override).expanduser().resolve()
+    seen_paths: dict[Path, str] = {}
+    skipped_notices: list[str] = []
+
+    for alias in ordered_aliases:
+        raw_rel = roots_data[alias]
+        if public_only and _is_private_root_entry(alias, raw_rel):
+            skipped_notices.append(f"[SKIP] private-only: root alias {alias!r} ({raw_rel})")
             continue
-        if alias not in roots_data:
-            raise ValueError(f"Alias {alias!r} missing from config/roots.json.")
-        rel = roots_data[alias]
-        if not isinstance(rel, str) or not rel:
-            raise ValueError(f"Invalid path for alias {alias!r} in config/roots.json.")
-        resolved[alias] = (repo_root / rel).resolve()
-    return resolved
+
+        target = registry.resolve_root(alias, repo_root=repo_root)
+        if target in seen_paths:
+            continue
+
+        if public_only:
+            if not target.is_dir():
+                skipped_notices.append(
+                    f"[SKIP] optional external public repo {alias!r} not found at {target}"
+                )
+                continue
+            if not is_git_repo_root(target):
+                skipped_notices.append(
+                    f"[SKIP] non-git root alias {alias!r} at {target}"
+                )
+                continue
+        else:
+            if target.is_dir() and not is_git_repo_root(target):
+                continue
+
+        seen_paths[target] = alias
+        resolved[alias] = target
+
+    return resolved, skipped_notices
 
 
 def load_repos_json(repos_json_arg: str) -> dict[str, Path]:
@@ -813,7 +872,14 @@ def diff_hash_maps(expected: dict[str, Any], actual: dict[str, Any], field_name:
     return reasons
 
 
-def run_snapshot(out_arg: str, force: bool, repos_json_arg: str, repo_root: Path) -> int:
+def run_snapshot(
+    out_arg: str,
+    force: bool,
+    repos_json_arg: str,
+    repo_root: Path,
+    *,
+    public_only: bool = False,
+) -> int:
     out_path = Path(out_arg)
     if out_path.exists() and not force:
         print(
@@ -822,14 +888,38 @@ def run_snapshot(out_arg: str, force: bool, repos_json_arg: str, repo_root: Path
         )
         return 1
 
+    skipped_notices: list[str] = []
     try:
-        repos_map = (
-            load_repos_json(repos_json_arg)
-            if repos_json_arg
-            else resolve_default_repos(repo_root, DEFAULT_READONLY_ALIASES)
-        )
-    except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
+        if repos_json_arg:
+            repos_map = load_repos_json(repos_json_arg)
+            if public_only:
+                filtered: dict[str, Path] = {}
+                for alias in sorted(repos_map.keys()):
+                    target = repos_map[alias]
+                    if alias in _PRIVATE_ONLY_ALIASES:
+                        skipped_notices.append(f"[SKIP] private-only: root alias {alias!r}")
+                    elif not target.is_dir():
+                        skipped_notices.append(
+                            f"[SKIP] optional external public repo {alias!r} not found at {target}"
+                        )
+                    elif not is_git_repo_root(target):
+                        skipped_notices.append(
+                            f"[SKIP] non-git root alias {alias!r} at {target}"
+                        )
+                    else:
+                        filtered[alias] = target
+                repos_map = filtered
+        else:
+            repos_map, skipped_notices = resolve_default_repos(repo_root, public_only=public_only)
+    except (FileNotFoundError, KeyError, ValueError, json.JSONDecodeError, OSError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
+    for notice in skipped_notices:
+        print(notice)
+
+    if not repos_map and not public_only:
+        print("[ERROR] No readonly repositories resolved from config/roots.json.", file=sys.stderr)
         return 2
 
     repos_snapshot: dict[str, Any] = {}
@@ -840,17 +930,25 @@ def run_snapshot(out_arg: str, force: bool, repos_json_arg: str, repo_root: Path
             print(f"[ERROR] Failed to snapshot repo {alias!r}: {exc}", file=sys.stderr)
             return 1
 
-    payload = {
+    payload: dict[str, Any] = {
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "repos": repos_snapshot,
         "schema_version": SCHEMA_VERSION,
     }
+    if public_only:
+        payload["public_mode"] = True
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    print(f"[OK] Wrote readonly snapshot ({len(repos_snapshot)} repos) to {out_arg}")
+    if public_only and not repos_snapshot:
+        print(
+            f"[SKIP] No optional external public git repos present; "
+            f"wrote empty public snapshot (0 repos) to {out_arg}"
+        )
+    else:
+        print(f"[OK] Wrote readonly snapshot ({len(repos_snapshot)} repos) to {out_arg}")
     return 0
 
 
@@ -859,8 +957,16 @@ def run_compare(
     repos_json_arg: str,
     repo_root: Path,
     allow_arg: str = "",
+    *,
+    public_only: bool = False,
 ) -> int:
     allowlist_active = bool(allow_arg)
+    if public_only and allowlist_active:
+        print(
+            "[ERROR] --allow is private-only and cannot be used with --public.",
+            file=sys.stderr,
+        )
+        return 2
     if allowlist_active and allow_arg != ALLOWED_SINGLE_FILE_ARG:
         print(
             f"[ERROR] Disallowed --allow path {allow_arg!r}; "
@@ -888,7 +994,7 @@ def run_compare(
         return 2
 
     baseline_repos = baseline.get("repos")
-    if not isinstance(baseline_repos, dict) or not baseline_repos:
+    if not isinstance(baseline_repos, dict) or (not baseline_repos and not public_only):
         print(
             f"[ERROR] Baseline {baseline_arg} missing non-empty 'repos' mapping.",
             file=sys.stderr,
@@ -919,15 +1025,45 @@ def run_compare(
                 )
                 return 2
 
+    skipped_notices: list[str] = []
     try:
         if repos_json_arg:
             repos_map = load_repos_json(repos_json_arg)
+            if public_only:
+                filtered: dict[str, Path] = {}
+                for alias in sorted(repos_map.keys()):
+                    target = repos_map[alias]
+                    if alias in _PRIVATE_ONLY_ALIASES:
+                        skipped_notices.append(f"[SKIP] private-only: root alias {alias!r}")
+                    elif not target.is_dir():
+                        skipped_notices.append(
+                            f"[SKIP] optional external public repo {alias!r} not found at {target}"
+                        )
+                    elif not is_git_repo_root(target):
+                        skipped_notices.append(
+                            f"[SKIP] non-git root alias {alias!r} at {target}"
+                        )
+                    else:
+                        filtered[alias] = target
+                repos_map = filtered
         else:
-            aliases = tuple(sorted(set(DEFAULT_READONLY_ALIASES) | set(baseline_repos.keys())))
-            repos_map = resolve_default_repos(repo_root, aliases)
-    except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
+            repos_map, skipped_notices = resolve_default_repos(
+                repo_root,
+                public_only=public_only,
+                preferred_aliases=sorted(baseline_repos.keys()),
+            )
+            if not public_only:
+                from kevh import registry
+
+                for alias in sorted(baseline_repos.keys()):
+                    if alias not in repos_map:
+                        repos_map[alias] = registry.resolve_root(alias, repo_root=repo_root)
+    except (FileNotFoundError, KeyError, ValueError, json.JSONDecodeError, OSError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
+
+    for notice in skipped_notices:
+        print(notice)
 
     if allowlist_active:
         if ALLOWED_REPO_ALIAS not in baseline_repos or ALLOWED_REPO_ALIAS not in repos_map:
@@ -1038,6 +1174,10 @@ def run_compare(
             f"[OK] Readonly check passed (allowlist: {allow_arg}): "
             f"{len(all_aliases)} repo(s) verified."
         )
+    elif public_only:
+        print(
+            f"[OK] Public readonly check passed: {len(all_aliases)} external repo(s) verified."
+        )
     else:
         print(
             f"[OK] Readonly check passed: {len(all_aliases)} repo(s) match baseline."
@@ -1046,15 +1186,38 @@ def run_compare(
 
 
 def main() -> int:
-    subcmd, target_file, force_flag, repos_json_arg, repo_root_arg, allow_arg = sys.argv[1:7]
-    repo_root = Path(repo_root_arg).resolve()
+    (
+        subcmd,
+        target_file,
+        force_flag,
+        repos_json_arg,
+        repo_root_arg,
+        allow_arg,
+        public_flag,
+    ) = sys.argv[1:8]
+    script_repo_root = Path(repo_root_arg).resolve()
+    _ensure_src_on_path(script_repo_root)
+    repo_root = _resolve_effective_repo_root(script_repo_root)
+    public_only = public_flag == "1"
     if subcmd == "snapshot":
         if allow_arg:
             print("[ERROR] --allow is only valid with the 'compare' subcommand.", file=sys.stderr)
             return 2
-        return run_snapshot(target_file, force_flag == "1", repos_json_arg, repo_root)
+        return run_snapshot(
+            target_file,
+            force_flag == "1",
+            repos_json_arg,
+            repo_root,
+            public_only=public_only,
+        )
     if subcmd == "compare":
-        return run_compare(target_file, repos_json_arg, repo_root, allow_arg=allow_arg)
+        return run_compare(
+            target_file,
+            repos_json_arg,
+            repo_root,
+            allow_arg=allow_arg,
+            public_only=public_only,
+        )
     print(f"[ERROR] Unknown subcommand: {subcmd}", file=sys.stderr)
     return 2
 
