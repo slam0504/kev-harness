@@ -461,7 +461,10 @@ PY
     PYTEST_BIN="pytest"
   fi
   KEVH_ENABLE_PRIVATE_TESTS=1 KEV_HARNESS_PRIVATE_DIR="${PRIVATE_DIR}" \
-    "${PYTEST_BIN}" -q "${REPO_ROOT}/tests/test_verify_specs_gas.py"
+    "${PYTEST_BIN}" -q \
+      "${REPO_ROOT}/tests/test_verify_specs_gas.py" \
+      "${REPO_ROOT}/tests/test_dataset_pipeline.py::test_committed_dataset_exact_11_l1_nodes_and_min_golden" \
+      "${REPO_ROOT}/tests/test_dataset_pipeline.py::test_100_percent_source_sha256_draft_status_and_schema"
 fi
 
 # ---------------------------------------------------------------------------

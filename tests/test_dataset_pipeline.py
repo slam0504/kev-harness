@@ -177,7 +177,7 @@ def test_100_percent_source_sha256_draft_status_and_schema(repo_root: Path) -> N
 
     corpus = "\n".join(full_corpus_text_parts)
     expected_terms = (
-        ("PCCES", "寫入鎖 fence", "Finding A/B/C", "Ragic")
+        ("PCCES", "\u8acb\u6b3e\u9396 fence", "Finding A/B/C", "Ragic")
         if overlay.is_private_mode(repo_root)
         else ("worktree", "BDD", "teamwork")
     )
