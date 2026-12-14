@@ -15,16 +15,16 @@ Node Contract
 Read-Only Source Partition (Globally Disjoint across Splits)
 ------------------------------------------------------------
 - `golden`:
-  - `@gas-modules-private/m09/程式碼.js`
-  - `@gas-modules-private/m08/Code.js`
-  - `@gas-modules-private/m08/AttReport_JS.html`
+  - `@gas_modules_private/m09/程式碼.js`
+  - `@gas_modules_private/m08/Code.js`
+  - `@gas_modules_private/m08/AttReport_JS.html`
 - `train`:
-  - `@gas-modules-private/m13/Code.js`
-  - `@gas-modules-private/m10/Code.js`
-  - `@gas-modules-private/m08/BookFormat.js`
+  - `@gas_modules_private/m13/Code.js`
+  - `@gas_modules_private/m10/Code.js`
+  - `@gas_modules_private/m08/BookFormat.js`
 - `val`:
-  - `@gas-modules-private/m08/Budget_JS.html`
-  - `@gas-modules-private/m08/Package_JS.html`
+  - `@gas_modules_private/m08/Budget_JS.html`
+  - `@gas_modules_private/m08/Package_JS.html`
 
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
@@ -60,14 +60,14 @@ PRIMITIVE = "score"
 SOURCE_ROLE = "paired_target_and_excerpt"
 
 SOURCE_SPECS: tuple[tuple[str, str, str], ...] = (
-    ("gas-modules-private", "m09/程式碼.js", "golden"),
-    ("gas-modules-private", "m08/Code.js", "golden"),
-    ("gas-modules-private", "m08/AttReport_JS.html", "golden"),
-    ("gas-modules-private", "m13/Code.js", "train"),
-    ("gas-modules-private", "m10/Code.js", "train"),
-    ("gas-modules-private", "m08/BookFormat.js", "train"),
-    ("gas-modules-private", "m08/Budget_JS.html", "val"),
-    ("gas-modules-private", "m08/Package_JS.html", "val"),
+    ("gas_modules_private", "m09/程式碼.js", "golden"),
+    ("gas_modules_private", "m08/Code.js", "golden"),
+    ("gas_modules_private", "m08/AttReport_JS.html", "golden"),
+    ("gas_modules_private", "m13/Code.js", "train"),
+    ("gas_modules_private", "m10/Code.js", "train"),
+    ("gas_modules_private", "m08/BookFormat.js", "train"),
+    ("gas_modules_private", "m08/Budget_JS.html", "val"),
+    ("gas_modules_private", "m08/Package_JS.html", "val"),
 )
 
 QUESTION_SPEC: dict[str, dict[str, Any]] = {

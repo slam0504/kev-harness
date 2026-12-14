@@ -160,7 +160,7 @@ PHASE1_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_PHASE1_REPORT_PATH:-repo
 L2_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_L2_REPORT_PATH:-reports/l2-baseline-benchmark.json}")"
 LORA_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_LORA_REPORT_PATH:-reports/phase1-lora-benchmark.json}")"
 RULING_PACK_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_RULING_PACK_PATH:-reports/ruling-audit-pack.json}")"
-READONLY_GO_ALLOW_PATH="external/ai-harness/skills/review-pr.md"
+READONLY_GO_ALLOW_PATH="${KEVH_RUN_ALL_READONLY_ALLOW_PATH:-ai-harness/skills/review-pr.md}"
 
 if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
   PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
@@ -440,7 +440,7 @@ fi
 # verify_spec_gas_review_pr
 run_step_banner "verify_spec_gas_review_pr"
 if [ "${PUBLIC_MODE}" -eq 1 ]; then
-  skip_private_step "verify_spec_gas_review_pr" "requires private gas-review-pr spec and gas-modules-private"
+  skip_private_step "verify_spec_gas_review_pr" "requires private gas-review-pr spec and private modules overlay"
 else
   step_rc=0
   "${VERIFY_PYTHON_BIN}" "${VERIFY_SPECS_SCRIPT}" --spec gas-review-pr || step_rc=$?
@@ -533,7 +533,7 @@ PY
   step_rc=0
   if [ "${USE_GO_ALLOWLIST}" -eq 1 ]; then
     kevh_log_info "Readonly baseline mode: GO allowlist (--allow ${READONLY_GO_ALLOW_PATH}) [${GO_DECISION_NOTE}]"
-    bash "${CHECK_READONLY_SCRIPT}" compare "${BASELINE_PATH}" --allow "${READONLY_GO_ALLOW_PATH}" || step_rc=$?
+    KEVH_READONLY_ALLOW_PATH="${READONLY_GO_ALLOW_PATH}" bash "${CHECK_READONLY_SCRIPT}" compare "${BASELINE_PATH}" --allow "${READONLY_GO_ALLOW_PATH}" || step_rc=$?
   else
     kevh_log_info "Readonly baseline mode: strict 4-repo full readonly (no --allow) [${GO_DECISION_NOTE}]"
     bash "${CHECK_READONLY_SCRIPT}" compare "${BASELINE_PATH}" || step_rc=$?

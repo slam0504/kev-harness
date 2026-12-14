@@ -38,8 +38,15 @@ def load_source_docs(
     """Load read-only source files resolved via config/roots.json (never writes to sources)."""
     docs: list[SourceDoc] = []
     for alias, rel_path, split in source_specs:
-        if root_overrides is not None and alias in root_overrides:
-            base = Path(root_overrides[alias]).expanduser().resolve()
+        if root_overrides is not None:
+            if alias in root_overrides:
+                base = Path(root_overrides[alias]).expanduser().resolve()
+            elif alias.replace("_", "-") in root_overrides:
+                base = Path(root_overrides[alias.replace("_", "-")]).expanduser().resolve()
+            elif alias.replace("-", "_") in root_overrides:
+                base = Path(root_overrides[alias.replace("-", "_")]).expanduser().resolve()
+            else:
+                base = registry.resolve_root(alias, repo_root=repo_root)
         else:
             base = registry.resolve_root(alias, repo_root=repo_root)
         full_path = (base / rel_path).resolve()

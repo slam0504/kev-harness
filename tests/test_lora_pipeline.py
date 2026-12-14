@@ -75,6 +75,16 @@ from kevh.lora.train_wrapper import (
 from kevh.redline import RedlineViolation
 
 
+_PUBLIC_DATA_ARGS = (
+    "--train-data",
+    "data/public/train.jsonl",
+    "--val-data",
+    "data/public/val.jsonl",
+    "--golden-data",
+    "data/public/all.jsonl",
+)
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -251,8 +261,8 @@ def test_adapter_converts_all_primitives_and_preserves_original_files(
     assert score_out["questions"]["q"]["label"] == 2
     assert type(score_out["questions"]["q"]["label"]) is int
 
-    train_src = repo_root / "data" / "lora" / "train.jsonl"
-    val_src = repo_root / "data" / "lora" / "val.jsonl"
+    train_src = repo_root / "data" / "public" / "train.jsonl"
+    val_src = repo_root / "data" / "public" / "val.jsonl"
     train_sha_before = _sha256_file(train_src)
     val_sha_before = _sha256_file(val_src)
 
@@ -266,13 +276,13 @@ def test_adapter_converts_all_primitives_and_preserves_original_files(
         val_src, val_dest, expected_split="val", allowed_scratch_root=scratch_root
     )
 
-    assert train_summary["count"] == 265
-    assert val_summary["count"] == 135
+    assert train_summary["count"] == 120
+    assert val_summary["count"] == 60
     assert _sha256_file(train_src) == train_sha_before
     assert _sha256_file(val_src) == val_sha_before
 
     converted_train = load_jsonl(train_dest)
-    assert len(converted_train) == 265
+    assert len(converted_train) == 120
     for rec in converted_train:
         assert set(rec.keys()) == {"state", "questions"}
         q = rec["questions"]["q"]
@@ -287,10 +297,14 @@ def test_adapter_converts_all_primitives_and_preserves_original_files(
             assert 0 <= q["label"] < len(q["criteria"])
 
 
-def test_adapter_rejects_redlines_draft_violation_finding_c_and_bad_types(tmp_path: Path) -> None:
+def test_adapter_rejects_redlines_draft_violation_finding_c_and_bad_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     scratch_root = tmp_path / ".scratch"
     with pytest.raises(RedlineViolation):
         convert_sample_for_kev(_make_sample(node_id="WF-09"))
+    with pytest.raises(RedlineViolation):
+        convert_sample_for_kev(_make_sample(node_id="WF-02"))
     with pytest.raises(RedlineViolation):
         convert_sample_for_kev(_make_sample(node_id="AH-10"))
     with pytest.raises(RedlineViolation):
@@ -299,15 +313,23 @@ def test_adapter_rejects_redlines_draft_violation_finding_c_and_bad_types(tmp_pa
     with pytest.raises(LoraAdapterError, match="draft"):
         convert_sample_for_kev(_make_sample(status="approved"))
 
-    with pytest.raises(LoraAdapterError, match="Finding C"):
-        convert_sample_for_kev(
-            _make_sample(
-                node_id="AH-06",
-                primitive="choice",
-                label="C",
-                criteria={"A": "defect", "B": "ux", "C": "forbidden"},
+    priv_dir = tmp_path / "priv_finding_c"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps({"nodes": [{"id": "AH-06", "tier": "L1", "primitive": "choice", "threshold": 0.8}]}),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+        with pytest.raises(LoraAdapterError, match="Finding C"):
+            convert_sample_for_kev(
+                _make_sample(
+                    node_id="AH-06",
+                    primitive="choice",
+                    label="C",
+                    criteria={"A": "defect", "B": "ux", "C": "forbidden"},
+                )
             )
-        )
 
     with pytest.raises(LoraAdapterError):
         convert_sample_for_kev(_make_sample(primitive="noul", label="yes"))
@@ -339,21 +361,21 @@ def test_adapter_rejects_redlines_draft_violation_finding_c_and_bad_types(tmp_pa
 def test_adapter_and_cli_enforce_scratch_boundary_and_protect_sources(
     repo_root: Path, tmp_path: Path
 ) -> None:
-    train_src = repo_root / "data" / "lora" / "train.jsonl"
-    val_src = repo_root / "data" / "lora" / "val.jsonl"
-    golden_src = repo_root / "data" / "golden" / "all.jsonl"
+    train_src = repo_root / "data" / "public" / "train.jsonl"
+    val_src = repo_root / "data" / "public" / "val.jsonl"
+    golden_src = repo_root / "data" / "public" / "all.jsonl"
 
     train_sha_before = _sha256_file(train_src)
     val_sha_before = _sha256_file(val_src)
     golden_sha_before = _sha256_file(golden_src)
 
-    # Attempting to overwrite data/lora/train.jsonl or data/lora/val.jsonl or data/golden/all.jsonl fails with ValueError
+    # Attempting to overwrite data/public/train.jsonl or data/public/val.jsonl or data/public/all.jsonl fails with ValueError
     with pytest.raises(ValueError):
         convert_jsonl_for_kev(train_src, train_src, expected_split="train")
     with pytest.raises(ValueError):
         convert_jsonl_for_kev(val_src, val_src, expected_split="val")
     with pytest.raises(ValueError):
-        convert_jsonl_for_kev(train_src, repo_root / "data" / "lora" / "new_file.jsonl", expected_split="train")
+        convert_jsonl_for_kev(train_src, repo_root / "data" / "public" / "new_file.jsonl", expected_split="train")
     with pytest.raises(ValueError):
         convert_jsonl_for_kev(train_src, golden_src, expected_split="train")
 
@@ -374,15 +396,31 @@ def test_adapter_and_cli_enforce_scratch_boundary_and_protect_sources(
 
     # CLI also rejects data/ and non-.scratch/ --work-dir / --out-dir
     cli_mod = _load_cli_module(repo_root)
-    rc_data = cli_mod.main(["--dry-run", "--work-dir", "data/lora", "--out-dir", ".scratch/lora/ckpt"])
+    rc_data = cli_mod.main(
+        ["--dry-run", *_PUBLIC_DATA_ARGS, "--work-dir", "data/public", "--out-dir", ".scratch/lora/ckpt"]
+    )
     assert rc_data != 0
     rc_outside = cli_mod.main(
-        ["--dry-run", "--work-dir", str(tmp_path / "outside_work"), "--out-dir", str(scratch_root / "ckpt")],
+        [
+            "--dry-run",
+            *_PUBLIC_DATA_ARGS,
+            "--work-dir",
+            str(tmp_path / "outside_work"),
+            "--out-dir",
+            str(scratch_root / "ckpt"),
+        ],
         allowed_scratch_root=scratch_root,
     )
     assert rc_outside != 0
     rc_outside_out = cli_mod.main(
-        ["--dry-run", "--work-dir", str(scratch_root / "work"), "--out-dir", str(tmp_path / "outside_ckpt")],
+        [
+            "--dry-run",
+            *_PUBLIC_DATA_ARGS,
+            "--work-dir",
+            str(scratch_root / "work"),
+            "--out-dir",
+            str(tmp_path / "outside_ckpt"),
+        ],
         allowed_scratch_root=scratch_root,
     )
     assert rc_outside_out != 0
@@ -395,9 +433,9 @@ def test_adapter_and_cli_enforce_scratch_boundary_and_protect_sources(
 
 def test_four_layer_leakage_passes_real_splits_and_rejects_overlap(repo_root: Path) -> None:
     report = verify_split_isolation(
-        repo_root / "data" / "lora" / "train.jsonl",
-        repo_root / "data" / "lora" / "val.jsonl",
-        repo_root / "data" / "golden" / "all.jsonl",
+        repo_root / "data" / "public" / "train.jsonl",
+        repo_root / "data" / "public" / "val.jsonl",
+        repo_root / "data" / "public" / "all.jsonl",
     )
     assert report["ok"] is True
     assert report["source_sha256"]["global_overlap_count"] == 0
@@ -505,7 +543,7 @@ def test_zero_drops_preflight_and_log_assertions(repo_root: Path, tmp_path: Path
     scratch_root = tmp_path / ".scratch"
     train_dest = scratch_root / "train_kev.jsonl"
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "train.jsonl",
+        repo_root / "data" / "public" / "train.jsonl",
         train_dest,
         expected_split="train",
         allowed_scratch_root=scratch_root,
@@ -514,7 +552,7 @@ def test_zero_drops_preflight_and_log_assertions(repo_root: Path, tmp_path: Path
 
     summary = check_zero_drops_preflight(records, max_state=8192)
     assert summary["ok"] is True
-    assert summary["checked"] == 265
+    assert summary["checked"] == 120
     assert summary["max_observed_tokens"] <= 8192
     assert summary["max_observed_row_tokens"] <= summary["max_branch"]
     assert summary["max_observed_packed_tokens"] <= summary["max_packed"]
@@ -639,7 +677,7 @@ def test_cli_end_to_end_epoch_early_stopping_and_val_calibration_stubs(
     scratch_root = tmp_path / ".scratch"
     work_dir = scratch_root / "lora"
     out_dir = scratch_root / "lora" / "checkpoints" / "kev-4b-r16"
-    golden_sha_before = _sha256_file(repo_root / "data" / "golden" / "all.jsonl")
+    golden_sha_before = _sha256_file(repo_root / "data" / "public" / "all.jsonl")
 
     trainer_calls: list[dict[str, Any]] = []
     eval_calls: list[dict[str, Any]] = []
@@ -679,7 +717,7 @@ def test_cli_end_to_end_epoch_early_stopping_and_val_calibration_stubs(
         val_kev_path: Path,
         **_: Any,
     ) -> list[dict[str, Any]]:
-        assert len(val_records) == 135
+        assert len(val_records) == 60
         assert all(r.get("split") == "val" for r in val_records)
         assert "golden" not in str(val_kev_path).lower()
         eval_calls.append({"epoch": epoch, "checkpoint_dir": checkpoint_dir, "count": len(val_records)})
@@ -694,6 +732,7 @@ def test_cli_end_to_end_epoch_early_stopping_and_val_calibration_stubs(
     capsys.readouterr()
     rc = cli_mod.main(
         [
+            *_PUBLIC_DATA_ARGS,
             "--work-dir",
             str(work_dir),
             "--out-dir",
@@ -749,7 +788,7 @@ def test_cli_end_to_end_epoch_early_stopping_and_val_calibration_stubs(
     cal_disk = json.loads(cal_path.read_text(encoding="utf-8"))
     assert cal_disk["best_epoch"] == 2
     assert cal_disk["fitted_split"] == "val"
-    assert cal_disk["sample_count"] == 135
+    assert cal_disk["sample_count"] == 60
     assert cal_disk["temperature"] == payload["temperature"]
     assert cal_disk["val_nll_before"] == payload["val_nll_before"]
     assert cal_disk["val_nll_after"] == payload["val_nll_after"]
@@ -762,7 +801,7 @@ def test_cli_end_to_end_epoch_early_stopping_and_val_calibration_stubs(
     verify_checkpoint_artifacts(out_dir / "epochs" / "epoch_2")
     verify_checkpoint_artifacts(out_dir)
 
-    assert _sha256_file(repo_root / "data" / "golden" / "all.jsonl") == golden_sha_before
+    assert _sha256_file(repo_root / "data" / "public" / "all.jsonl") == golden_sha_before
 
 
 def test_cli_non_dry_run_fails_when_checkpoint_artifacts_or_metrics_missing(
@@ -781,6 +820,7 @@ def test_cli_non_dry_run_fails_when_checkpoint_artifacts_or_metrics_missing(
 
     rc_no_metrics = cli_mod.main(
         [
+            *_PUBLIC_DATA_ARGS,
             "--work-dir",
             str(scratch_root / "work_no_metrics"),
             "--out-dir",
@@ -801,6 +841,7 @@ def test_cli_non_dry_run_fails_when_checkpoint_artifacts_or_metrics_missing(
 
     rc_no_adapter = cli_mod.main(
         [
+            *_PUBLIC_DATA_ARGS,
             "--work-dir",
             str(scratch_root / "work_no_adapter"),
             "--out-dir",
@@ -821,6 +862,7 @@ def test_cli_non_dry_run_fails_when_checkpoint_artifacts_or_metrics_missing(
 
     rc_empty_head = cli_mod.main(
         [
+            *_PUBLIC_DATA_ARGS,
             "--work-dir",
             str(scratch_root / "work_empty_head"),
             "--out-dir",
@@ -849,6 +891,7 @@ def test_cli_non_dry_run_fails_when_checkpoint_artifacts_or_metrics_missing(
 
     rc_golden = cli_mod.main(
         [
+            *_PUBLIC_DATA_ARGS,
             "--work-dir",
             str(scratch_root / "work_golden_leak"),
             "--out-dir",
@@ -877,6 +920,7 @@ def test_cli_dry_run_and_stubbed_training_mode(
                 sys.executable,
                 str(repo_root / "scripts" / "run_lora_train.py"),
                 "--dry-run",
+                *_PUBLIC_DATA_ARGS,
                 "--work-dir",
                 str(work_dir),
                 "--out-dir",
@@ -928,6 +972,7 @@ def test_cli_dry_run_and_stubbed_training_mode(
     monkeypatch.setattr(cli_mod.subprocess, "run", _fake_run)
     rc = cli_mod.main(
         [
+            *_PUBLIC_DATA_ARGS,
             "--work-dir",
             str(scratch_root / "work_stub"),
             "--out-dir",
@@ -950,12 +995,13 @@ def test_cli_dry_run_and_stubbed_training_mode(
         out_idx = cmd.index("--out") + 1
         _write_fake_checkpoint_artifacts((Path(cwd) / cmd[out_idx]).resolve())
         return subprocess.CompletedProcess(
-            cmd, 0, stdout="dropped 2 of 265 records that exceed the training context\n", stderr=""
+            cmd, 0, stdout="dropped 2 of 120 records that exceed the training context\n", stderr=""
         )
 
     monkeypatch.setattr(cli_mod.subprocess, "run", _fake_run_dropped)
     rc_drop = cli_mod.main(
         [
+            *_PUBLIC_DATA_ARGS,
             "--work-dir",
             str(scratch_root / "work_stub_drop"),
             "--out-dir",
@@ -1086,7 +1132,7 @@ def test_cli_default_val_evaluator_wiring_with_fake_subprocess(
     fake_kev_pkg.mkdir(parents=True, exist_ok=True)
     (fake_kev_pkg / "train.py").write_text("# stub\n", encoding="utf-8")
 
-    val_sources = load_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+    val_sources = load_jsonl(repo_root / "data" / "public" / "val.jsonl")
     train_cmds: list[list[str]] = []
     probe_cmds: list[list[str]] = []
     eval_cmds: list[list[str]] = []
@@ -1138,6 +1184,7 @@ def test_cli_default_val_evaluator_wiring_with_fake_subprocess(
     out_dir = scratch_root / "ckpt_real_wire"
     rc = cli_mod.main(
         [
+            *_PUBLIC_DATA_ARGS,
             "--work-dir",
             str(scratch_root / "work_real_wire"),
             "--out-dir",
@@ -1162,7 +1209,7 @@ def test_cli_default_val_evaluator_wiring_with_fake_subprocess(
     assert [c["label"] for c in lsof_calls] == ["lora-val-eval-pre-infer", "lora-val-eval-post-infer"]
     assert all(c["pid"] == 91001 and c["strict_zero_sockets"] is True for c in lsof_calls)
     assert payload["best_epoch"] == 1
-    assert payload["sample_count"] == 135
+    assert payload["sample_count"] == 60
     assert payload["fitted_split"] == "val"
     assert (out_dir / "lora_calibration.json").is_file()
     assert (out_dir / "lora_train_summary.json").is_file()
@@ -1174,7 +1221,7 @@ def test_default_val_evaluator_enforces_sandbox_exec_and_lsof_fail_closed(
     scratch_root = tmp_path / ".scratch"
     ckpt_dir = scratch_root / "ckpt_eval"
     _write_fake_checkpoint_artifacts(ckpt_dir)
-    val_sources = load_jsonl(repo_root / "data" / "lora" / "val.jsonl")[:5]
+    val_sources = load_jsonl(repo_root / "data" / "public" / "val.jsonl")[:5]
     val_kev = scratch_root / "val_kev.jsonl"
     val_kev.write_text('{"state": {"x": 1}, "questions": {"q": {"type": "noul", "label": true}}}\n', encoding="utf-8")
     env = build_offline_env({})
@@ -1298,8 +1345,18 @@ def test_default_val_evaluator_enforces_sandbox_exec_and_lsof_fail_closed(
         )
 
 
-def test_default_val_evaluator_executes_inline_script_with_real_lsof(tmp_path: Path) -> None:
+def test_default_val_evaluator_executes_inline_script_with_real_lsof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Execute the actual _VAL_EVAL_INLINE_SCRIPT subprocess against a stub kev package with real lsof audits."""
+    priv_dir = tmp_path / "priv_score"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps({"nodes": [{"id": "AH-05", "tier": "L1", "primitive": "score", "threshold": 0.8}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+
     scratch_root = tmp_path / ".scratch"
     ckpt_dir = scratch_root / "ckpt_inline"
     _write_fake_checkpoint_artifacts(ckpt_dir)
@@ -1406,17 +1463,17 @@ def test_output_json_secret_scan_blocks_local_paths_and_secrets(
     scratch_root = tmp_path / ".scratch"
     work_dir = scratch_root / "work_sec"
     out_dir = scratch_root / "ckpt_sec"
-    val_sources = load_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+    val_sources = load_jsonl(repo_root / "data" / "public" / "val.jsonl")
     train_kev = work_dir / "train_kev.jsonl"
     val_kev = work_dir / "val_kev.jsonl"
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "train.jsonl",
+        repo_root / "data" / "public" / "train.jsonl",
         train_kev,
         expected_split="train",
         allowed_scratch_root=scratch_root,
     )
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "val.jsonl",
+        repo_root / "data" / "public" / "val.jsonl",
         val_kev,
         expected_split="val",
         allowed_scratch_root=scratch_root,
@@ -1488,17 +1545,17 @@ def test_epoch_dir_cleaned_before_training_rejects_stale_artifacts(
     scratch_root = tmp_path / ".scratch"
     work_dir = scratch_root / "work_stale"
     out_dir = scratch_root / "ckpt_stale"
-    val_sources = load_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+    val_sources = load_jsonl(repo_root / "data" / "public" / "val.jsonl")
     train_kev = work_dir / "train_kev.jsonl"
     val_kev = work_dir / "val_kev.jsonl"
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "train.jsonl",
+        repo_root / "data" / "public" / "train.jsonl",
         train_kev,
         expected_split="train",
         allowed_scratch_root=scratch_root,
     )
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "val.jsonl",
+        repo_root / "data" / "public" / "val.jsonl",
         val_kev,
         expected_split="val",
         allowed_scratch_root=scratch_root,
@@ -1576,17 +1633,17 @@ def test_training_config_sidecar_sanitized_and_scanned_end_to_end(
     out_dir = scratch_root / "ckpt_tcfg"
     kev_dir = tmp_path / "vendor" / "kev"
     kev_dir.mkdir(parents=True, exist_ok=True)
-    val_sources = load_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+    val_sources = load_jsonl(repo_root / "data" / "public" / "val.jsonl")
     train_kev = work_dir / "train_kev.jsonl"
     val_kev = work_dir / "val_kev.jsonl"
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "train.jsonl",
+        repo_root / "data" / "public" / "train.jsonl",
         train_kev,
         expected_split="train",
         allowed_scratch_root=scratch_root,
     )
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "val.jsonl",
+        repo_root / "data" / "public" / "val.jsonl",
         val_kev,
         expected_split="val",
         allowed_scratch_root=scratch_root,
@@ -1766,7 +1823,7 @@ def test_default_val_evaluator_handshake_timeout_terminates_hung_child(
     scratch_root = tmp_path / ".scratch"
     ckpt_dir = scratch_root / "ckpt_timeout"
     _write_fake_checkpoint_artifacts(ckpt_dir)
-    val_sources = load_jsonl(repo_root / "data" / "lora" / "val.jsonl")[:2]
+    val_sources = load_jsonl(repo_root / "data" / "public" / "val.jsonl")[:2]
     val_kev = scratch_root / "val_timeout.jsonl"
     val_kev.write_text('{"state": {"x": 1}, "questions": {"q": {"type": "noul", "label": true}}}\n', encoding="utf-8")
     env = build_offline_env({"PATH": os.environ.get("PATH", "")})
@@ -2182,17 +2239,17 @@ def test_scan_all_checkpoint_artifacts_blocks_tainted_head_pt_and_promotion(
     # 3. End-to-end orchestration refuses to promote/copy a checkpoint with tainted head.pt
     work_dir = scratch_root / "work_head_taint"
     out_dir = scratch_root / "ckpt_head_taint"
-    val_sources = load_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+    val_sources = load_jsonl(repo_root / "data" / "public" / "val.jsonl")
     train_kev = work_dir / "train_kev.jsonl"
     val_kev = work_dir / "val_kev.jsonl"
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "train.jsonl",
+        repo_root / "data" / "public" / "train.jsonl",
         train_kev,
         expected_split="train",
         allowed_scratch_root=scratch_root,
     )
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "val.jsonl",
+        repo_root / "data" / "public" / "val.jsonl",
         val_kev,
         expected_split="val",
         allowed_scratch_root=scratch_root,
@@ -2230,17 +2287,17 @@ def test_trainer_nonzero_exit_cleans_epoch_dir_leaving_no_sec004_files(
     scratch_root = tmp_path / ".scratch"
     work_dir = scratch_root / "work_fail_cleanup"
     out_dir = scratch_root / "ckpt_fail_cleanup"
-    val_sources = load_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+    val_sources = load_jsonl(repo_root / "data" / "public" / "val.jsonl")
     train_kev = work_dir / "train_kev.jsonl"
     val_kev = work_dir / "val_kev.jsonl"
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "train.jsonl",
+        repo_root / "data" / "public" / "train.jsonl",
         train_kev,
         expected_split="train",
         allowed_scratch_root=scratch_root,
     )
     convert_jsonl_for_kev(
-        repo_root / "data" / "lora" / "val.jsonl",
+        repo_root / "data" / "public" / "val.jsonl",
         val_kev,
         expected_split="val",
         allowed_scratch_root=scratch_root,

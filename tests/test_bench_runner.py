@@ -204,12 +204,139 @@ def test_verify_kev_model_identity_custom_checkpoint_and_fallback_rejection() ->
         )
 
 
+def _setup_synthetic_bench_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    val_samples: list[dict[str, Any]] | None = None,
+    golden_samples: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Create a self-contained public repo layout with data/lora/val.jsonl and data/golden/all.jsonl."""
+    import shutil
+
+    pub_repo = tmp_path / "syn_bench_repo"
+    (pub_repo / "config").mkdir(parents=True, exist_ok=True)
+    (pub_repo / "data" / "lora").mkdir(parents=True, exist_ok=True)
+    (pub_repo / "data" / "golden").mkdir(parents=True, exist_ok=True)
+
+    for cfg_name in ("nodes.json", "roots.json", "thresholds.json", "secret_patterns.txt"):
+        shutil.copy2(REPO_ROOT / "config" / cfg_name, pub_repo / "config" / cfg_name)
+
+    if val_samples is None:
+        (pub_repo / "data" / "lora" / "val.jsonl").write_text(
+            (REPO_ROOT / "data" / "public" / "val.jsonl").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    else:
+        (pub_repo / "data" / "lora" / "val.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in val_samples) + "\n",
+            encoding="utf-8",
+        )
+
+    if golden_samples is None:
+        (pub_repo / "data" / "golden" / "all.jsonl").write_text(
+            (REPO_ROOT / "data" / "public" / "all.jsonl").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    else:
+        (pub_repo / "data" / "golden" / "all.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in golden_samples) + "\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    return pub_repo
+
+
+def _make_wf_samples(split: str, count: int, *, target_hrp: int | None = None) -> list[dict[str, Any]]:
+    wf_l1 = registry.l1_nodes()
+    rows: list[dict[str, Any]] = []
+    if target_hrp is not None and count >= 10:
+        # Ensure exact target_hrp high-risk positives, with 2 of them in the last 5 samples
+        # (for accuracy_ratio=0.99 on 497 -> 5 errors at indices 492..496, yielding fn_count=2).
+        hrp_indices = set(range(target_hrp - 2)) | {count - 5, count - 4}
+        non_hrp_nodes = [n for n in wf_l1 if n["id"] != "WF-03"]
+        for idx in range(count):
+            if idx in hrp_indices:
+                nid = "WF-03"
+                prim = "noul"
+                crit: Any = {"true": "yes", "false": "no"}
+                lbl = "true"
+            else:
+                node = non_hrp_nodes[idx % len(non_hrp_nodes)]
+                nid = str(node["id"])
+                prim = str(node["primitive"])
+                if prim == "choice":
+                    crit = {"complex": "hard", "medium": "mid", "simple": "easy"}
+                    lbl = "simple"
+                else:
+                    crit = {"true": "yes", "false": "no"}
+                    lbl = "false"
+            rows.append(
+                {
+                    "sample_id": f"{nid}-{split}-{idx:03d}",
+                    "node_id": nid,
+                    "primitive": prim,
+                    "split": split,
+                    "label": lbl,
+                    "status": "draft",
+                    "conflict_note": "可能衝突，待核准",
+                    "source_ref": "@workflow/README.md",
+                    "source_sha256": "c" * 64,
+                    "state": {"section_heading": "test", "source_excerpt": f"sample {idx}"},
+                    "questions": {
+                        "q": {
+                            "type": prim,
+                            "instructions": f"Evaluate {nid}",
+                            "criteria": crit,
+                        }
+                    },
+                }
+            )
+        return rows
+
+    for idx in range(count):
+        node = wf_l1[idx % len(wf_l1)]
+        nid = str(node["id"])
+        prim = str(node["primitive"])
+        if prim == "choice":
+            crit = {"complex": "hard", "medium": "mid", "simple": "easy"}
+            lbl = "complex" if idx % 2 == 0 else "simple"
+        else:
+            crit = {"true": "yes", "false": "no"}
+            lbl = "true" if idx % 2 == 0 else "false"
+        rows.append(
+            {
+                "sample_id": f"{nid}-{split}-{idx:03d}",
+                "node_id": nid,
+                "primitive": prim,
+                "split": split,
+                "label": lbl,
+                "status": "draft",
+                "conflict_note": "可能衝突，待核准",
+                "source_ref": "@workflow/README.md",
+                "source_sha256": "c" * 64,
+                "state": {"section_heading": "test", "source_excerpt": f"sample {idx}"},
+                "questions": {
+                    "q": {
+                        "type": prim,
+                        "instructions": f"Evaluate {nid}",
+                        "criteria": crit,
+                    }
+                },
+            }
+        )
+    return rows
+
+
 def test_run_offline_benchmark_single_model_go_and_nogo(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    pub_repo = _setup_synthetic_bench_repo(tmp_path, monkeypatch)
     l2_file = tmp_path / "l2-baseline-benchmark.json"
-    l2_rep = _write_valid_l2_file(l2_file, fn_count=20, hrp=200)  # 0.10
+    l2_rep = _write_valid_l2_file(l2_file, fn_count=20, hrp=100, n=220)  # 0.20
 
     captured_calls: list[dict[str, Any]] = []
 
@@ -280,7 +407,7 @@ def test_run_offline_benchmark_single_model_go_and_nogo(
     # 1. GO scenario (well-calibrated high accuracy, low abstain, low FN)
     monkeypatch.setattr(runner_mod, "run_kev_model", _make_stub_run_kev(conf=0.95, acc=0.95))
     report_go = run_offline_benchmark(
-        repo_root=REPO_ROOT,
+        repo_root=pub_repo,
         report_mode="single_model",
         model="kev-4b",
         checkpoint_id="lora/kev-4b-r16-v1",
@@ -301,7 +428,7 @@ def test_run_offline_benchmark_single_model_go_and_nogo(
     errs_go = _VERIFY_MOD.verify_report_dict(
         report_go,
         expected_thresholds=registry.load_thresholds(),
-        expected_golden_count=497,
+        expected_golden_count=220,
         expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
         raw_text=raw_go,
         l2_baseline_path=l2_file,
@@ -311,10 +438,10 @@ def test_run_offline_benchmark_single_model_go_and_nogo(
     assert "single_model" in md_go or "kev-4b" in md_go
     assert ("/" + "Users/") not in md_go
 
-    # 2. NO-GO scenario (miscalibrated / high error -> must include rollback + 11-node error_analysis)
+    # 2. NO-GO scenario (miscalibrated / high error -> must include rollback + 5-node error_analysis)
     monkeypatch.setattr(runner_mod, "run_kev_model", _make_stub_run_kev(conf=0.95, acc=0.55))
     report_nogo = run_offline_benchmark(
-        repo_root=REPO_ROOT,
+        repo_root=pub_repo,
         report_mode="single_model",
         model="kev-4b",
         checkpoint_id="lora/kev-4b-r16-bad",
@@ -325,14 +452,14 @@ def test_run_offline_benchmark_single_model_go_and_nogo(
     assert "rollback" in report_nogo and report_nogo["rollback"]["deprecated"] is True
     assert report_nogo["rollback"]["checkpoint_id"] == "lora/kev-4b-r16-bad"
     assert "error_analysis" in report_nogo
-    assert len(report_nogo["error_analysis"]["per_node"]) == 11
+    assert len(report_nogo["error_analysis"]["per_node"]) == 5
 
     raw_nogo = json.dumps(report_nogo, ensure_ascii=False)
     assert ("/" + "Users/") not in raw_nogo
     errs_nogo = _VERIFY_MOD.verify_report_dict(
         report_nogo,
         expected_thresholds=registry.load_thresholds(),
-        expected_golden_count=497,
+        expected_golden_count=220,
         expected_l1_nodes=[str(n["id"]) for n in registry.l1_nodes()],
         raw_text=raw_nogo,
         l2_baseline_path=l2_file,
@@ -345,7 +472,7 @@ def test_run_offline_benchmark_single_model_go_and_nogo(
     # 3. Absolute path in checkpoint_id MUST fail loud
     with pytest.raises(ValueError):
         run_offline_benchmark(
-            repo_root=REPO_ROOT,
+            repo_root=pub_repo,
             report_mode="single_model",
             model="kev-4b",
             checkpoint_id="/" + "Users/example/lora-ckpt",
@@ -356,7 +483,7 @@ def test_run_offline_benchmark_single_model_go_and_nogo(
     # 4. Missing L2 baseline in single_model mode MUST fail loud
     with pytest.raises(FileNotFoundError):
         run_offline_benchmark(
-            repo_root=REPO_ROOT,
+            repo_root=pub_repo,
             report_mode="single_model",
             model="kev-4b",
             checkpoint_id="lora/kev-4b-r16-v1",
@@ -459,8 +586,9 @@ def test_single_model_runner_rejects_degraded_or_unavailable_sandbox(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    pub_repo = _setup_synthetic_bench_repo(tmp_path, monkeypatch)
     l2_file = tmp_path / "l2-baseline-benchmark.json"
-    _write_valid_l2_file(l2_file, fn_count=20, hrp=200)
+    _write_valid_l2_file(l2_file, fn_count=20, hrp=100, n=220)
 
     kev_called = False
 
@@ -475,7 +603,7 @@ def test_single_model_runner_rejects_degraded_or_unavailable_sandbox(
     # 1. Explicit require_sandbox=False in single_model mode MUST raise OfflineAuditError immediately
     with pytest.raises(OfflineAuditError, match="require_sandbox=True"):
         run_offline_benchmark(
-            repo_root=REPO_ROOT,
+            repo_root=pub_repo,
             report_mode="single_model",
             model="kev-4b",
             checkpoint_id="lora/kev-4b-r16-v1",
@@ -494,7 +622,7 @@ def test_single_model_runner_rejects_degraded_or_unavailable_sandbox(
     )
     with pytest.raises(OfflineAuditError, match="sandbox-exec"):
         run_offline_benchmark(
-            repo_root=REPO_ROOT,
+            repo_root=pub_repo,
             report_mode="single_model",
             model="kev-4b",
             checkpoint_id="lora/kev-4b-r16-v1",
@@ -519,7 +647,7 @@ def test_single_model_runner_rejects_degraded_or_unavailable_sandbox(
     )
     with pytest.raises(OfflineAuditError, match="sandbox-exec"):
         run_offline_benchmark(
-            repo_root=REPO_ROOT,
+            repo_root=pub_repo,
             report_mode="single_model",
             model="kev-4b",
             checkpoint_id="lora/kev-4b-r16-v1",
@@ -533,12 +661,18 @@ def test_m3_b3_non_terminating_fn_boundary_2_over_239_consistency_and_guard(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    # Exact audit-m3-r2.md B3 reproduction:
-    # Real 135 val + 497 golden samples across 11 L1 nodes, confidence=0.95, accuracy_ratio=0.99
+    # Exact audit-m3-r2.md B3 reproduction on 5 WF-* nodes:
+    # 135 val + 497 golden samples (239 high-risk positives), confidence=0.95, accuracy_ratio=0.99
     # produces fn_count=2, high_risk_positive_count=239 (exact 2/239 = 0.00836820083682008368...).
     # L2 baseline report stores float(2/239) = 0.008368200836820083 < Fraction(2, 239).
     # Model verdict, top-level verdict, and verify_report_dict MUST all agree on NO-GO
-    # and produce full rollback + 11-node error_analysis.
+    # and produce full rollback + error_analysis.
+    pub_repo = _setup_synthetic_bench_repo(
+        tmp_path,
+        monkeypatch,
+        val_samples=_make_wf_samples("val", 135),
+        golden_samples=_make_wf_samples("golden", 497, target_hrp=239),
+    )
     l2_file = tmp_path / "l2-baseline-2-239.json"
     l2_rep = _write_valid_l2_file(l2_file, fn_count=2, hrp=239)
     assert l2_rep["l2_baseline_fn_rate"] == 0.008368200836820083
@@ -595,7 +729,7 @@ def test_m3_b3_non_terminating_fn_boundary_2_over_239_consistency_and_guard(
     monkeypatch.setattr(runner_mod, "run_kev_model", _stub_run_kev)
 
     report = run_offline_benchmark(
-        repo_root=REPO_ROOT,
+        repo_root=pub_repo,
         report_mode="single_model",
         model="kev-4b",
         checkpoint_id="lora/kev-4b-r16-b3",
@@ -620,7 +754,7 @@ def test_m3_b3_non_terminating_fn_boundary_2_over_239_consistency_and_guard(
     assert "FN_RATE_EXCEEDED" in report["rollback"]["failed_gates"]
 
     expected_nodes = sorted(str(n["id"]) for n in registry.l1_nodes())
-    assert len(expected_nodes) == 11
+    assert len(expected_nodes) == 5
     assert isinstance(report.get("error_analysis"), dict) and report["error_analysis"]
     assert sorted(report["error_analysis"]["per_node"].keys()) == expected_nodes
 
@@ -651,7 +785,7 @@ def test_m3_b3_non_terminating_fn_boundary_2_over_239_consistency_and_guard(
     )
     with pytest.raises(RuntimeError, match="consistency violation"):
         run_offline_benchmark(
-            repo_root=REPO_ROOT,
+            repo_root=pub_repo,
             report_mode="single_model",
             model="kev-4b",
             checkpoint_id="lora/kev-4b-r16-b3",
@@ -665,8 +799,9 @@ def test_m3_b4_rejects_pii_and_secrets_before_any_report_write(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    pub_repo = _setup_synthetic_bench_repo(tmp_path, monkeypatch)
     l2_file = tmp_path / "l2-baseline-benchmark.json"
-    _write_valid_l2_file(l2_file, fn_count=20, hrp=200)
+    _write_valid_l2_file(l2_file, fn_count=20, hrp=100, n=220)
 
     bad_email = "checkpoints/analyst" + "@example.com"
     bad_url = "https" + "://example.com/checkpoints/lora"
@@ -700,7 +835,7 @@ def test_m3_b4_rejects_pii_and_secrets_before_any_report_write(
     for bad_ckpt in (bad_email, bad_url, bad_sec005):
         with pytest.raises(ValueError, match="secret/PII scan"):
             run_offline_benchmark(
-                repo_root=REPO_ROOT,
+                repo_root=pub_repo,
                 report_mode="single_model",
                 model="kev-4b",
                 checkpoint_id=bad_ckpt,

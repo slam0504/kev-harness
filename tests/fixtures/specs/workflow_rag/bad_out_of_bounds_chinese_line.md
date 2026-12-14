@@ -6,7 +6,7 @@
 
 ## 前後置 L0 護欄銜接
 
-- `@gas-modules-private/m09/程式碼.js:999999`
+- `@workflow/locales/zh-TW.sh:999999`
 - `@workflow/lib/wf-dispatch.sh:262-292`
 - `@workflow/git-branch-workflow/skill/scripts/verify-trailers.sh:28-39`
 - `@workflow/teamwork-workflow/skill/scripts/l0-state-gate.py:955-1010`

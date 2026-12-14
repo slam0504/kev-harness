@@ -77,7 +77,7 @@ _GAS09_AREAS: frozenset[str] = frozenset(
 
 # Areas tied to permanent L0 deterministic code redlines (permission/payment/state/lock/hash)
 _L0_DOMAIN_GUARDS: dict[str, tuple[str, str]] = {
-    "permissions": ("GAS-01", "權限控管（enforceActionPermission_）屬永久 L0 紅線，不得下放 L1"),
+    "permissions": ("GAS-01", "權限控管（permission gate）屬永久 L0 紅線，不得下放 L1"),
     "claim-write": ("GAS-02", "請款寫入守門與撞票保護屬永久 L0 寫入鎖紅線"),
     "write-fence": ("GAS-02", "請款寫入 fence 開關屬永久 L0 寫入鎖紅線"),
     "concurrent-edit": ("GAS-03", "併發寫入與版本狀態轉移屬永久 L0 state 紅線"),

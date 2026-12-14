@@ -255,7 +255,7 @@ def _build_synthetic_report(
             "golden_path": "data/golden/all.jsonl",
             "val_count": 135,
             "golden_count": golden_count,
-            "l1_node_count": 11,
+            "l1_node_count": len(l1_nodes),
             "l1_nodes": sorted(str(n["id"]) for n in l1_nodes),
         },
         "thresholds_used": thresholds,
@@ -287,8 +287,11 @@ def _build_synthetic_report(
 def _run_verify(tmp_path: Path, report: dict) -> subprocess.CompletedProcess[str]:
     report_file = tmp_path / "report.json"
     report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    golden_count = int(report.get("dataset", {}).get("golden_count", 220))
+    golden_file = tmp_path / "_golden_for_verify.jsonl"
+    _write_dummy_jsonl(golden_file, golden_count)
     return subprocess.run(
-        [sys.executable, str(VERIFY_SCRIPT), str(report_file)],
+        [sys.executable, str(VERIFY_SCRIPT), str(report_file), "--golden", str(golden_file)],
         capture_output=True,
         text=True,
         check=False,
@@ -1908,8 +1911,18 @@ def test_m3_verify_benchmark_single_model_go_and_nogo_and_l2_crosscheck(tmp_path
     )
     rep_go_file = tmp_path / "single-go.json"
     rep_go_file.write_text(json.dumps(rep_go, ensure_ascii=False, indent=2), encoding="utf-8")
+    golden_file = tmp_path / "golden_497.jsonl"
+    _write_dummy_jsonl(golden_file, 497)
     proc_go = subprocess.run(
-        [sys.executable, str(VERIFY_SCRIPT), str(rep_go_file), "--l2-baseline", str(l2_file)],
+        [
+            sys.executable,
+            str(VERIFY_SCRIPT),
+            str(rep_go_file),
+            "--l2-baseline",
+            str(l2_file),
+            "--golden",
+            str(golden_file),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -2184,15 +2197,20 @@ def test_m3_three_model_strictness_regression_and_phase1_report() -> None:
     assert any("lsof_checks_passed" in e and ">= 4" in e for e in errs)
     assert any("Missing required model" in e for e in errs)
 
-    # 2. Existing Phase 1 3-model report MUST remain exit 0
-    phase1_report = REPO_ROOT / "reports" / "phase1-ece-benchmark.json"
-    proc = subprocess.run(
-        [sys.executable, str(VERIFY_SCRIPT), str(phase1_report)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
+    # 2. Existing Phase 1 3-model report (when present under private overlay) MUST remain exit 0
+    from kevh import overlay
+
+    if overlay.is_private_mode(REPO_ROOT):
+        phase1_report = overlay.overlay_path("reports/phase1-ece-benchmark.json", repo_root=REPO_ROOT) or (
+            REPO_ROOT / "reports" / "phase1-ece-benchmark.json"
+        )
+        proc = subprocess.run(
+            [sys.executable, str(VERIFY_SCRIPT), str(phase1_report)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
 
 
 def test_m3_b3_single_model_non_terminating_rational_fn_and_abstain_boundaries(tmp_path: Path) -> None:
@@ -2402,8 +2420,18 @@ def test_m3_b4_single_model_verifier_blocks_checkpoint_id_email_and_secrets(tmp_
     # CLI execution on serialized bad_rep also rejects with exit 1 and SEC003
     report_file = tmp_path / "bad_single_report.json"
     report_file.write_text(json.dumps(bad_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    golden_file = tmp_path / "golden_497.jsonl"
+    _write_dummy_jsonl(golden_file, 497)
     proc = subprocess.run(
-        [sys.executable, str(VERIFY_SCRIPT), str(report_file), "--l2-baseline", str(l2_file)],
+        [
+            sys.executable,
+            str(VERIFY_SCRIPT),
+            str(report_file),
+            "--l2-baseline",
+            str(l2_file),
+            "--golden",
+            str(golden_file),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -2473,7 +2501,14 @@ def test_public_and_overlay_probe_l2_baseline_and_threshold_locks(
     # 2. Overlay mode: 11 L1 nodes + spike06 alias + 497 samples
     priv_dir = tmp_path / "private_overlay"
     (priv_dir / "config").mkdir(parents=True)
-    private_nodes = [n for n in all_nodes["nodes"] if not str(n["id"]).startswith("WF-")]
+    private_nodes = [
+        {"id": "AH-04", "project": "ai_harness", "tier": "L1", "primitive": "choice", "threshold": 0.75},
+        {"id": "AH-05", "project": "ai_harness", "tier": "L1", "primitive": "score", "threshold": 0.75},
+        {"id": "AH-06", "project": "ai_harness", "tier": "L1", "primitive": "choice", "threshold": 0.85},
+        {"id": "AH-07", "project": "ai_harness", "tier": "L1", "primitive": "noul", "threshold": 0.8},
+        {"id": "GAS-08", "project": "priv", "tier": "L1", "primitive": "noul", "threshold": 0.85},
+        {"id": "GAS-09", "project": "priv", "tier": "L1", "primitive": "score", "threshold": 0.85},
+    ]
     (priv_dir / "config" / "nodes.local.json").write_text(
         json.dumps({"nodes": private_nodes}, ensure_ascii=False, indent=2),
         encoding="utf-8",

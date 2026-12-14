@@ -75,6 +75,24 @@ def _sample_record(
     }
 
 
+def _all_5_wf_l1_samples(count: int = 5) -> list[dict[str, Any]]:
+    """Build deterministic L1 samples covering all 5 public WF-* L1 nodes."""
+    node_defs = [
+        ("WF-01", "choice", "complex", {"complex": "hard", "medium": "mid", "simple": "easy"}),
+        ("WF-03", "noul", "true", None),
+        ("WF-08", "noul", "true", None),
+        ("WF-12", "noul", "true", None),
+        ("WF-15", "choice", "high_risk_split", {"high_risk_split": "split", "full_branch_workflow": "full"}),
+    ]
+    records: list[dict[str, Any]] = []
+    for idx in range(count):
+        nid, prim, lbl, crit = node_defs[idx % len(node_defs)]
+        records.append(
+            _sample_record(f"{nid}-syn-{idx:03d}", nid, prim, lbl, criteria=crit)
+        )
+    return records
+
+
 def _all_11_l1_samples(count: int = 11) -> list[dict[str, Any]]:
     """Build deterministic L1 samples covering all 11 L1 nodes."""
     node_defs = [
@@ -106,7 +124,7 @@ def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> str:
 
 
 def test_secret_scan_rejects_input_before_execution(tmp_path: Path) -> None:
-    secret_payload = _all_11_l1_samples(11)
+    secret_payload = _all_5_wf_l1_samples(5)
     # Dynamically construct secret-like token and local path without triggering source scan
     fake_token = "ghp_" + "A" * 36
     fake_local_path = "/" + "Users/demo/private.txt"
@@ -137,7 +155,7 @@ def test_json_unicode_escaped_forbidden_path_blocked_after_decode_and_before_exe
     from kevh import secrets
     from kevh.l2.runner import _execute_single_sample
 
-    records = _all_11_l1_samples(11)
+    records = _all_5_wf_l1_samples(5)
     placeholder = "__ESCAPED_FORBIDDEN_PATH__"
     records[0]["state"]["source_excerpt"] = f"leak at {placeholder}"
 
@@ -187,7 +205,7 @@ def test_json_unicode_escaped_forbidden_path_blocked_after_decode_and_before_exe
 
 
 def test_redline_rejects_l0_and_l2_nodes(tmp_path: Path) -> None:
-    records = _all_11_l1_samples(11)
+    records = _all_5_wf_l1_samples(5)
     records[0]["node_id"] = "WF-09"  # L2 node must be rejected by assert_l1
     input_file = tmp_path / "bad_node.jsonl"
     _write_jsonl(input_file, records)
@@ -259,8 +277,8 @@ def test_executor_env_and_cli_commands() -> None:
 
 
 def test_pipeline_with_stub_fn_parse_failure_and_resume(tmp_path: Path) -> None:
-    records = _all_11_l1_samples(22)
-    input_file = tmp_path / "syn22.jsonl"
+    records = _all_5_wf_l1_samples(15)
+    input_file = tmp_path / "syn15.jsonl"
     expected_sha = _write_jsonl(input_file, records)
     ckpt_dir = tmp_path / "ckpt"
 
@@ -268,10 +286,10 @@ def test_pipeline_with_stub_fn_parse_failure_and_resume(tmp_path: Path) -> None:
 
     def _first_stub(prompt: str, sample: dict[str, Any]) -> str:
         seen_ids.append(sample["sample_id"])
-        # Simulate deliberate FN on AH-07-syn-003, parse failure on WF-03-syn-007
-        if sample["sample_id"] == "AH-07-syn-003":
+        # Simulate deliberate FN on WF-08-syn-002, parse failure on WF-03-syn-006
+        if sample["sample_id"] == "WF-08-syn-002":
             return json.dumps({"answer": "false", "reason": "missed positive"})
-        if sample["sample_id"] == "WF-03-syn-007":
+        if sample["sample_id"] == "WF-03-syn-006":
             return "UNPARSEABLE_OUTPUT"
         return json.dumps({"answer": sample["label"], "reason": "matched"})
 
@@ -282,14 +300,14 @@ def test_pipeline_with_stub_fn_parse_failure_and_resume(tmp_path: Path) -> None:
         batch_size=5,
         stub_fn=_first_stub,
     )
-    assert len(seen_ids) == 22
-    assert report1["n"] == 22
+    assert len(seen_ids) == 15
+    assert report1["n"] == 15
     assert report1["input_sha256"] == expected_sha
     assert report1["secret_scan_passed"] is True
     assert report1["executor"] == "claude"
     assert report1["parse_failures"] == 1
-    assert report1["parse_failure_sample_ids"] == ["WF-03-syn-007"]
-    # Both AH-07-syn-003 (false vs true) and WF-03-syn-007 (parse failure on true) are FNs
+    assert report1["parse_failure_sample_ids"] == ["WF-03-syn-006"]
+    # Both WF-08-syn-002 (false vs true) and WF-03-syn-006 (parse failure on true) are FNs
     assert report1["fn_count"] == 2
     assert len(report1["high_risk_fn_details"]) == 2
     expected_fn_rate = float(Fraction(2, report1["high_risk_positive_count"]))
@@ -332,7 +350,7 @@ def test_pipeline_with_stub_fn_parse_failure_and_resume(tmp_path: Path) -> None:
         stub_fn=_partial_stub,
     )
     assert len(partial_calls) == 3
-    assert report3["n"] == 22
+    assert report3["n"] == 15
 
     # Verify checkpoint provenance fields written to disk
     ckpt_entries = [
@@ -340,7 +358,7 @@ def test_pipeline_with_stub_fn_parse_failure_and_resume(tmp_path: Path) -> None:
         for line in ckpt_files[0].read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(ckpt_entries) == 22
+    assert len(ckpt_entries) == 15
     rec_nodes = {r["sample_id"]: r["node_id"] for r in records}
     for entry in ckpt_entries:
         assert entry["input_sha256"] == expected_sha
@@ -352,8 +370,8 @@ def test_pipeline_with_stub_fn_parse_failure_and_resume(tmp_path: Path) -> None:
 def test_checkpoint_resume_rejects_mismatched_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    records = _all_11_l1_samples(11)
-    input_file = tmp_path / "syn11.jsonl"
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5.jsonl"
     expected_sha = _write_jsonl(input_file, records)
     ckpt_dir = tmp_path / "ckpt"
 
@@ -430,7 +448,7 @@ def test_dry_run_cli_does_not_call_external_cli_or_write_prod_report(tmp_path: P
             str(_RUN_SCRIPT),
             "--dry-run",
             "--input",
-            "data/golden/all.jsonl",
+            "data/public/all.jsonl",
             "--output-json",
             str(tmp_out_json),
             "--output-md",
@@ -466,6 +484,8 @@ def test_dry_run_cli_preserves_existing_output_file(tmp_path: Path) -> None:
             sys.executable,
             str(_RUN_SCRIPT),
             "--dry-run",
+            "--input",
+            "data/public/all.jsonl",
             "--output-json",
             str(existing_report),
         ],
@@ -513,7 +533,7 @@ def test_dry_run_default_report_path_when_l2_report_already_exists(
     assert cli_mod._resolve_path("reports/l2-baseline-benchmark.md") == default_md
 
     rc = cli_mod.main(
-        ["--dry-run", "--input", str(_REPO_ROOT / "data" / "golden" / "all.jsonl")]
+        ["--dry-run", "--input", str(_REPO_ROOT / "data" / "public" / "all.jsonl")]
     )
     captured = capsys.readouterr()
     assert rc == 0, captured.err
@@ -525,12 +545,12 @@ def test_dry_run_default_report_path_when_l2_report_already_exists(
 
 
 def test_verifier_passes_valid_497_and_rejects_contract_violations(tmp_path: Path) -> None:
-    records = _all_11_l1_samples(497)
+    records = _all_5_wf_l1_samples(497)
     input_file = tmp_path / "golden497.jsonl"
     _write_jsonl(input_file, records)
 
     def _stub(prompt: str, sample: dict[str, Any]) -> str:
-        if sample["sample_id"] == "AH-07-syn-003":
+        if sample["sample_id"] == "WF-03-syn-001":
             return json.dumps({"answer": "false", "reason": "fn"})
         return json.dumps({"answer": sample["label"], "reason": "ok"})
 
@@ -623,11 +643,11 @@ def test_verifier_passes_valid_497_and_rejects_contract_violations(tmp_path: Pat
 def test_dry_run_rejects_missing_l1_node(tmp_path: Path) -> None:
     from kevh.l2.runner import dry_run_l2_evaluation
 
-    records = _all_11_l1_samples(11)[:-1]  # only 10 of 11 L1 nodes
+    records = _all_5_wf_l1_samples(5)[:-1]  # only 4 of 5 L1 nodes
     input_file = tmp_path / "missing_node.jsonl"
     _write_jsonl(input_file, records)
 
-    with pytest.raises(ValueError, match="11-node completeness"):
+    with pytest.raises(ValueError, match="completeness check"):
         dry_run_l2_evaluation(input_path=input_file, executor="claude")
 
 
@@ -637,8 +657,8 @@ def test_mocked_cli_subprocess_executor_and_markdown_render(
     from kevh import secrets
     from kevh.l2.runner import render_l2_markdown_report
 
-    records = _all_11_l1_samples(11)
-    input_file = tmp_path / "syn11.jsonl"
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5.jsonl"
     _write_jsonl(input_file, records)
 
     recorded_cmds: list[list[str]] = []
@@ -664,7 +684,7 @@ def test_mocked_cli_subprocess_executor_and_markdown_render(
         executor="codex",
         checkpoint_dir=tmp_path / "ckpt",
     )
-    assert len(recorded_cmds) == 11
+    assert len(recorded_cmds) == 5
     assert all(cmd == ["codex", "exec", "-s", "read-only", "-"] for cmd in recorded_cmds)
     assert all("/opt/homebrew/bin" in p.split(":") for p in recorded_paths)
     assert report["overall_accuracy"] == 1.0
@@ -676,7 +696,7 @@ def test_mocked_cli_subprocess_executor_and_markdown_render(
         for line in cli_ckpt_file.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(cli_ckpt_entries) == 11
+    assert len(cli_ckpt_entries) == 5
     assert all(entry["source"] == "cli" and entry["executor"] == "codex" for entry in cli_ckpt_entries)
 
     md_text = render_l2_markdown_report(report)
@@ -691,7 +711,14 @@ def test_verifier_dynamic_expected_n_public_5_wf_and_overlay_11_nodes(
     """Verify verify_l2_report_dict supports dynamic expected_n in 5-WF public mode and 11-node overlay mode."""
     all_nodes_cfg = json.loads((_REPO_ROOT / "config" / "nodes.json").read_text(encoding="utf-8"))
     wf_nodes = [n for n in all_nodes_cfg["nodes"] if str(n["id"]).startswith("WF-")]
-    private_nodes = [n for n in all_nodes_cfg["nodes"] if not str(n["id"]).startswith("WF-")]
+    private_nodes = [
+        {"id": "AH-04", "tier": "L1", "primitive": "choice", "threshold": 0.8},
+        {"id": "AH-05", "tier": "L1", "primitive": "score", "threshold": 0.8},
+        {"id": "AH-06", "tier": "L1", "primitive": "choice", "threshold": 0.8},
+        {"id": "AH-07", "tier": "L1", "primitive": "noul", "threshold": 0.8},
+        {"id": "GAS-08", "tier": "L1", "primitive": "noul", "threshold": 0.8},
+        {"id": "GAS-09", "tier": "L1", "primitive": "score", "threshold": 0.8},
+    ]
 
     # 1. Public mode: 5 WF-* L1 nodes, smaller counts (n=20 and n=220)
     pub_repo = tmp_path / "pub_repo"

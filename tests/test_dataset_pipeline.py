@@ -13,7 +13,7 @@ import sys
 
 import pytest
 
-from kevh import redline, registry, secrets
+from kevh import overlay, redline, registry, secrets
 from kevh.dataset.extractors import (
     EXTRACTORS_BY_NODE_ID,
     L1_EXTRACTOR_MODULES,
@@ -86,9 +86,14 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 
 def _load_all_committed_samples(repo_root: Path) -> list[dict]:
-    golden = _read_jsonl(repo_root / "data" / "golden" / "all.jsonl")
-    train = _read_jsonl(repo_root / "data" / "lora" / "train.jsonl")
-    val = _read_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+    if not overlay.is_private_mode(repo_root):
+        golden = _read_jsonl(repo_root / "data" / "public" / "all.jsonl")
+        train = _read_jsonl(repo_root / "data" / "public" / "train.jsonl")
+        val = _read_jsonl(repo_root / "data" / "public" / "val.jsonl")
+        return golden + train + val
+    golden = _read_jsonl(overlay.overlay_path("data/golden/all.jsonl", repo_root=repo_root))
+    train = _read_jsonl(overlay.overlay_path("data/lora/train.jsonl", repo_root=repo_root))
+    val = _read_jsonl(overlay.overlay_path("data/lora/val.jsonl", repo_root=repo_root))
     return golden + train + val
 
 
@@ -114,20 +119,31 @@ def test_eleven_independent_l1_extractors_documented(repo_root: Path) -> None:
 
 
 def test_committed_dataset_exact_11_l1_nodes_and_min_golden(repo_root: Path) -> None:
-    """Dataset contains exactly the 11 L1 nodes (0 L0/L2) and >= 40 golden samples per node."""
+    """Dataset contains exact registered L1 nodes (0 L0/L2) and >= MIN_GOLDEN_PER_NODE golden samples per node."""
     all_samples = _load_all_committed_samples(repo_root)
     assert len(all_samples) > 0
 
+    is_priv = overlay.is_private_mode(repo_root)
+    expected_nodes = EXPECTED_L1_NODES if is_priv else {"WF-01", "WF-03", "WF-08", "WF-12", "WF-15"}
     present_nodes = {s["node_id"] for s in all_samples}
-    assert present_nodes == EXPECTED_L1_NODES
+    assert present_nodes == expected_nodes
 
     l0_ids = {n["id"] for n in registry.l0_nodes()}
     l2_ids = {n["id"] for n in registry.l2_nodes()}
     assert present_nodes.isdisjoint(l0_ids)
     assert present_nodes.isdisjoint(l2_ids)
 
-    for node_id in sorted(EXPECTED_L1_NODES):
-        per_node_golden = _read_jsonl(repo_root / "data" / "golden" / f"{node_id}.jsonl")
+    if not is_priv:
+        assert sum(1 for s in all_samples if s["split"] == "golden") == 220
+        assert sum(1 for s in all_samples if s["split"] == "train") == 120
+        assert sum(1 for s in all_samples if s["split"] == "val") == 60
+
+    for node_id in sorted(expected_nodes):
+        if is_priv:
+            node_golden_path = overlay.overlay_path(f"data/golden/{node_id}.jsonl", repo_root=repo_root)
+        else:
+            node_golden_path = repo_root / "data" / "public" / f"{node_id}.jsonl"
+        per_node_golden = _read_jsonl(node_golden_path)
         assert len(per_node_golden) >= MIN_GOLDEN_PER_NODE
         assert all(s["node_id"] == node_id and s["split"] == "golden" for s in per_node_golden)
 
@@ -160,39 +176,57 @@ def test_100_percent_source_sha256_draft_status_and_schema(repo_root: Path) -> N
         full_corpus_text_parts.append(json.dumps(sample, ensure_ascii=False))
 
     corpus = "\n".join(full_corpus_text_parts)
-    for term in ("PCCES", "請款鎖 fence", "Finding A/B/C", "Ragic"):
+    expected_terms = (
+        ("PCCES", "寫入鎖 fence", "Finding A/B/C", "Ragic")
+        if overlay.is_private_mode(repo_root)
+        else ("worktree", "BDD", "teamwork")
+    )
+    for term in expected_terms:
         assert term in corpus, f"Expected domain term {term!r} in dataset corpus"
 
 
-def test_ah06_zero_finding_c_and_redline_guards(repo_root: Path) -> None:
+def test_ah06_zero_finding_c_and_redline_guards(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AH-06 never outputs Finding C, and redline guards reject L0/L2/Finding C."""
-    all_samples = _load_all_committed_samples(repo_root)
-    ah06_samples = [s for s in all_samples if s["node_id"] == "AH-06"]
-    assert len(ah06_samples) >= MIN_GOLDEN_PER_NODE
-    assert all(str(s["label"]).strip().upper() != "C" for s in ah06_samples)
-    assert "draft_conflict" in {s["label"] for s in ah06_samples}
+    if overlay.is_private_mode(repo_root):
+        all_samples = _load_all_committed_samples(repo_root)
+        ah06_samples = [s for s in all_samples if s["node_id"] == "AH-06"]
+        assert len(ah06_samples) >= MIN_GOLDEN_PER_NODE
+        assert all(str(s["label"]).strip().upper() != "C" for s in ah06_samples)
+        assert "draft_conflict" in {s["label"] for s in ah06_samples}
 
-    # Verify build_sample actively blocks Finding C on AH-06
-    with pytest.raises(ValueError, match="Finding C"):
-        build_sample(
-            sample_id="NEG-AH06-C",
-            node_id="AH-06",
-            primitive="choice",
-            state={"section_heading": "測試", "source_excerpt": "請款欄位檢查"},
-            questions={
-                "q": {
-                    "type": "choice",
-                    "instructions": "test",
-                    "criteria": {"A": "a", "B": "b", "C": "c"},
-                }
-            },
-            label="C",
-            split="golden",
-            source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
-            source_sha256="1" * 64,
-            case_kind="negative",
-            rule_id="TEST",
-        )
+    # Verify build_sample actively blocks Finding C on AH-06 (using synthetic overlay in public mode)
+    priv_dir = tmp_path / "priv_ah06"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps({"nodes": [{"id": "AH-06", "tier": "L1", "primitive": "choice", "threshold": 0.8}]}),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+        with pytest.raises(ValueError, match="Finding C"):
+            build_sample(
+                sample_id="NEG-AH06-C",
+                node_id="AH-06",
+                primitive="choice",
+                state={"section_heading": "測試", "source_excerpt": "請款欄位檢查"},
+                questions={
+                    "q": {
+                        "type": "choice",
+                        "instructions": "test",
+                        "criteria": {"A": "a", "B": "b", "C": "c"},
+                    }
+                },
+                label="C",
+                split="golden",
+                source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
+                source_sha256="1" * 64,
+                case_kind="negative",
+                rule_id="TEST",
+            )
 
     # Verify build_sample actively blocks L0 and L2 nodes via redline.assert_l1
     for forbidden_node in ("WF-02", "WF-09", "WF-14", "AH-01", "AH-10", "GAS-02", "GAS-03"):
@@ -218,8 +252,45 @@ def test_ah06_zero_finding_c_and_redline_guards(repo_root: Path) -> None:
             )
 
 
-def test_ah06_and_ah04_zero_answer_label_leakage_in_state(repo_root: Path) -> None:
+def test_ah06_and_ah04_zero_answer_label_leakage_in_state(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AH-06 state never contains Finding A/B/C or A/B/C 類; AH-04 state never contains literal skill slugs."""
+    # Verify build_sample and validate_sample actively block AH-06 answer leakage in state
+    priv_dir = tmp_path / "priv_ah06_leak"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps({"nodes": [{"id": "AH-06", "tier": "L1", "primitive": "choice", "threshold": 0.8}]}),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+        for leaky_text in (
+            "純技術缺陷（Finding A）：缺少空值保護。",
+            "屬 Finding B 行為變動提案。",
+            "嚴禁輸出 Finding C。",
+            "不得作 C 類依據。",
+        ):
+            with pytest.raises(ValueError, match="Answer-leakage guard"):
+                build_sample(
+                    sample_id="NEG-AH06-LEAK",
+                    node_id="AH-06",
+                    primitive="choice",
+                    state={"section_heading": "測試", "source_excerpt": leaky_text},
+                    questions=ah_06.QUESTION_SPEC,
+                    label="A",
+                    split="golden",
+                    source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
+                    source_sha256="3" * 64,
+                    case_kind="negative",
+                    rule_id="TEST",
+                )
+
+    if not overlay.is_private_mode(repo_root):
+        pytest.skip("private-only: AH-06/AH-04 committed dataset moved to .private/")
+
     all_samples = _load_all_committed_samples(repo_root)
 
     ah06_samples = [s for s in all_samples if s["node_id"] == "AH-06"]
@@ -235,28 +306,6 @@ def test_ah06_and_ah04_zero_answer_label_leakage_in_state(repo_root: Path) -> No
         )
         assert check_answer_leakage("AH-06", sample["state"]) == []
 
-    # Verify build_sample and validate_sample actively block AH-06 answer leakage in state
-    for leaky_text in (
-        "純技術缺陷（Finding A）：缺少空值保護。",
-        "屬 Finding B 行為變動提案。",
-        "嚴禁輸出 Finding C。",
-        "不得作 C 類依據。",
-    ):
-        with pytest.raises(ValueError, match="Answer-leakage guard"):
-            build_sample(
-                sample_id="NEG-AH06-LEAK",
-                node_id="AH-06",
-                primitive="choice",
-                state={"section_heading": "測試", "source_excerpt": leaky_text},
-                questions=ah_06.QUESTION_SPEC,
-                label="A",
-                split="golden",
-                source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
-                source_sha256="3" * 64,
-                case_kind="negative",
-                rule_id="TEST",
-            )
-
     ah04_samples = [s for s in all_samples if s["node_id"] == "AH-04"]
     assert len(ah04_samples) >= MIN_GOLDEN_PER_NODE
     for sample in ah04_samples:
@@ -265,6 +314,8 @@ def test_ah06_and_ah04_zero_answer_label_leakage_in_state(repo_root: Path) -> No
 
 def test_score_nodes_separate_score_and_answer_confidence(repo_root: Path) -> None:
     """Score nodes (AH-05, GAS-09) explicitly distinguish score target from answer_confidence."""
+    if not overlay.is_private_mode(repo_root):
+        pytest.skip("private-only: score nodes AH-05/GAS-09 committed dataset moved to .private/")
     all_samples = _load_all_committed_samples(repo_root)
     for node_id in ("AH-05", "GAS-09"):
         node_samples = [s for s in all_samples if s["node_id"] == node_id]
@@ -303,7 +354,7 @@ def test_b1_score_classifiers_pure_deterministic_and_zero_rule_violations(repo_r
         start_line=100,
         end_line=115,
         text="function handleGenerateClaimPrint(claimId) { var snap = buildSnapshot(claimId); return printReceipt(snap); }",
-        source_ref="@gas-modules-private/m09/程式碼.js",
+        source_ref="@gas_modules_private/m09/程式碼.js",
         source_sha256="b" * 64,
         split="golden",
     )
@@ -321,7 +372,7 @@ def test_b1_score_classifiers_pure_deterministic_and_zero_rule_violations(repo_r
         start_line=1,
         end_line=2,
         text="function noopHelper(x) { return x + 1; }",
-        source_ref="@gas-modules-private/m08/Code.js",
+        source_ref="@gas_modules_private/m08/Code.js",
         source_sha256="d" * 64,
         split="golden",
     )
@@ -446,7 +497,7 @@ def test_zero_cross_split_leakage_and_negative_fixtures(repo_root: Path) -> None
     assert full_check["decision_core"]["exact_match_count"] == 0
 
     # Verify zero train/val -> golden exact lookup overlap on decision_core and key text fields per node
-    for node_id in sorted(EXPECTED_L1_NODES):
+    for node_id in sorted({str(n["id"]) for n in registry.l1_nodes()}):
         node_rows = [s for s in all_samples if s["node_id"] == node_id]
         train_cores = {normalize_for_similarity(r["decision_core"]) for r in node_rows if r["split"] == "train"}
         val_cores = {normalize_for_similarity(r["decision_core"]) for r in node_rows if r["split"] == "val"}
@@ -517,7 +568,7 @@ def test_independent_handcrafted_rules_all_11_nodes() -> None:
     assert wf_12.classify_state({"section_heading": "文件附錄", "source_excerpt": "調整段落空行與標題字體"}) == ("false", "negative", "WF12_R2_NO_BEHAVIOR_IMPACT")
 
     # WF-15
-    assert wf_15.classify_state({"section_heading": "帳務修改", "source_excerpt": "更新請款鎖與高風險權限檢查"})[0] == "high_risk_split"
+    assert wf_15.classify_state({"section_heading": "帳務修改", "source_excerpt": "更新寫入鎖與高風險權限檢查"})[0] == "high_risk_split"
     assert wf_15.classify_state({"section_heading": "腳本實作", "source_excerpt": "在 worktree 開發並提交 commit 與測試"})[0] == "full_branch_workflow"
     assert wf_15.classify_state({"section_heading": "文件排版", "source_excerpt": "修正說明文字錯字與純文件格式"})[0] == "skip_review_candidate"
     assert wf_15.classify_state({"section_heading": "現況盤點", "source_excerpt": "僅做唯讀檢視與 git status 調查，不修改檔案"})[0] == "readonly_exempt"
@@ -534,11 +585,11 @@ def test_independent_handcrafted_rules_all_11_nodes() -> None:
     assert ah_05.classify_state({"query_module": "m09", "chunk_module": "m09", "section_heading": "欄位附註", "source_excerpt": "此處僅列出一般文字與請款日期格式"}) == ("2", "positive", "AH05_R2_SCORE_2_MEDIUM")
     assert ah_05.classify_state({"query_module": "m09", "chunk_module": "m08", "section_heading": "共用表單", "source_excerpt": "透過 Ragic API 讀取基本主檔資料"}) == ("1", "boundary", "AH05_R3_SCORE_1_WEAK")
     assert ah_05.classify_state({"query_module": "m09", "chunk_module": "m09", "section_heading": "簡介", "source_excerpt": "本章節概述系統背景與團隊分工"}) == ("1", "boundary", "AH05_R3_SCORE_1_WEAK")
-    assert ah_05.classify_state({"query_module": "unrelated", "chunk_module": "m09", "section_heading": "請款鎖", "source_excerpt": "請款鎖與快取同步規則"}) == ("0", "negative", "AH05_R4_SCORE_0_IRRELEVANT")
+    assert ah_05.classify_state({"query_module": "unrelated", "chunk_module": "m09", "section_heading": "寫入鎖", "source_excerpt": "寫入鎖與快取同步規則"}) == ("0", "negative", "AH05_R4_SCORE_0_IRRELEVANT")
     assert ah_05.classify_state({"query_module": "m08", "chunk_module": "m09", "section_heading": "簡介", "source_excerpt": "一般文字無任何相符關鍵字"}) == ("0", "negative", "AH05_R4_SCORE_0_IRRELEVANT")
 
     # AH-06 (Zero Finding C)
-    assert ah_06.classify_state({"section_heading": "鎖定爭議", "source_excerpt": "改動觸及 m09-R001 draft 裁示與請款鎖衝突"}) == ("draft_conflict", "positive", "AH06_R1_DRAFT_CONFLICT_NO_C")
+    assert ah_06.classify_state({"section_heading": "鎖定爭議", "source_excerpt": "改動觸及 m09-R001 draft 裁示與寫入鎖衝突"}) == ("draft_conflict", "positive", "AH06_R1_DRAFT_CONFLICT_NO_C")
     assert ah_06.classify_state({"section_heading": "介面調整", "source_excerpt": "儲存失敗時跳出確認視窗並要求同仁重新操作"}) == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE")
     assert ah_06.classify_state({"section_heading": "型別保護", "source_excerpt": "數值解析前補上空字串檢查避免 NaN"}) == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
 
@@ -665,30 +716,31 @@ def test_b3_ah07_strict_four_conditions_and_negative_cases(repo_root: Path) -> N
     assert ah_07.classify_state(no_c4) == ("false", "boundary", "AH07_R2_MISSING_CONDITION_NO_ESCALATE")
 
     # 4. Verify committed AH-07 samples strictly satisfy four-condition invariants and have ample +/- coverage
-    all_samples = _load_all_committed_samples(repo_root)
-    ah07_samples = [s for s in all_samples if s["node_id"] == "AH-07"]
-    for split, min_pos, min_neg in (("golden", 12, 20), ("train", 6, 12), ("val", 3, 6)):
-        rows = [s for s in ah07_samples if s["split"] == split]
-        pos_rows = [s for s in rows if s["label"] == "true"]
-        neg_rows = [s for s in rows if s["label"] == "false"]
-        assert len(pos_rows) >= min_pos, f"AH-07 {split} positive count too low: {len(pos_rows)}"
-        assert len(neg_rows) >= min_neg, f"AH-07 {split} negative count too low: {len(neg_rows)}"
-        for s in pos_rows:
-            conds = ah_07.evaluate_four_conditions(s["state"])
-            assert all(conds.values()), f"{s['sample_id']} labeled true without all 4 conditions: {conds}"
-            assert "knowledge/README.md" not in s["source_ref"], f"{s['sample_id']} must not label README as true"
-        for s in neg_rows:
-            conds = ah_07.evaluate_four_conditions(s["state"])
-            assert not all(conds.values()), f"{s['sample_id']} labeled false despite all 4 conditions true"
+    if overlay.is_private_mode(repo_root):
+        all_samples = _load_all_committed_samples(repo_root)
+        ah07_samples = [s for s in all_samples if s["node_id"] == "AH-07"]
+        for split, min_pos, min_neg in (("golden", 12, 20), ("train", 6, 12), ("val", 3, 6)):
+            rows = [s for s in ah07_samples if s["split"] == split]
+            pos_rows = [s for s in rows if s["label"] == "true"]
+            neg_rows = [s for s in rows if s["label"] == "false"]
+            assert len(pos_rows) >= min_pos, f"AH-07 {split} positive count too low: {len(pos_rows)}"
+            assert len(neg_rows) >= min_neg, f"AH-07 {split} negative count too low: {len(neg_rows)}"
+            for s in pos_rows:
+                conds = ah_07.evaluate_four_conditions(s["state"])
+                assert all(conds.values()), f"{s['sample_id']} labeled true without all 4 conditions: {conds}"
+                assert "knowledge/README.md" not in s["source_ref"], f"{s['sample_id']} must not label README as true"
+            for s in neg_rows:
+                conds = ah_07.evaluate_four_conditions(s["state"])
+                assert not all(conds.values()), f"{s['sample_id']} labeled false despite all 4 conditions true"
 
-    golden_neg_with_uria = [
-        s
-        for s in ah07_samples
-        if s["split"] == "golden"
-        and s["label"] == "false"
-        and "uria" in s["state"]["source_excerpt"].lower()
-    ]
-    assert len(golden_neg_with_uria) >= 3, "AH-07 golden must include Uria-mentioning negative examples"
+        golden_neg_with_uria = [
+            s
+            for s in ah07_samples
+            if s["split"] == "golden"
+            and s["label"] == "false"
+            and "uria" in s["state"]["source_excerpt"].lower()
+        ]
+        assert len(golden_neg_with_uria) >= 3, "AH-07 golden must include Uria-mentioning negative examples"
 
 
 def test_b4_wf01_excludes_heading_noise_and_simple_definitions_stay_simple(repo_root: Path) -> None:
@@ -735,7 +787,7 @@ def test_b4_wf01_excludes_heading_noise_and_simple_definitions_stay_simple(repo_
     # 4. Adversarial check: adding genuine cross-module / high-risk conditions MUST NOT be downgraded to simple
     mixed_high_risk = {
         "section_heading": "任務分級",
-        "source_excerpt": "單一檔案微調，但涉及跨模組契約與請款鎖權限變更。",
+        "source_excerpt": "單一檔案微調，但涉及跨模組契約與寫入鎖權限變更。",
     }
     assert wf_01.classify_state(mixed_high_risk)[0] == "complex"
 
@@ -751,9 +803,14 @@ def test_b4_wf01_excludes_heading_noise_and_simple_definitions_stay_simple(repo_
         {"section_heading": noisy_heading, "source_excerpt": "數值解析前補上空字串檢查避免 NaN"}
     ) == ("A", "negative", "AH06_R3_FINDING_A_TECH_DEFECT")
 
-    # 6. Exhaustive check over committed data/golden/WF-01.jsonl AND all real WF-01 golden source units:
+    # 6. Exhaustive check over committed WF-01 golden AND all real WF-01 golden source units:
     #    any excerpt explicitly stating '單一檔案微調、純文件／註解更新' without high-risk/cross-module/medium clauses -> simple
-    wf01_golden = _read_jsonl(repo_root / "data" / "golden" / "WF-01.jsonl")
+    wf01_golden_path = (
+        overlay.overlay_path("data/golden/WF-01.jsonl", repo_root=repo_root)
+        if overlay.is_private_mode(repo_root)
+        else repo_root / "data" / "public" / "WF-01.jsonl"
+    )
+    wf01_golden = _read_jsonl(wf01_golden_path)
     matched_simple_defs = 0
     for sample in wf01_golden:
         excerpt = sample["state"]["source_excerpt"]
@@ -803,8 +860,8 @@ def test_b5_ascii_word_boundary_prevents_substring_false_hits(repo_root: Path) -
     assert keyword_hits("調整 ui/ux 排版", ("ui", "ux")) == ["ui", "ux"]
 
     # 2. Prefix / CLI flag / file extension and cross-extractor substring false-hit guards
-    assert keyword_hits("使用 M09_CWR2_LOCK 保護請款", ("M09_CWR2_",)) == ["M09_CWR2_"]
-    assert keyword_hits("XM09_CWR2_LOCK", ("M09_CWR2_",)) == []
+    assert keyword_hits("使用 MOD_KEY_LOCK 保護寫入", ("MOD_KEY_",)) == ["MOD_KEY_"]
+    assert keyword_hits("XMOD_KEY_LOCK", ("MOD_KEY_",)) == []
     assert keyword_hits("執行 --mode fast", ("--mode",)) == ["--mode"]
     assert keyword_hits("執行 --mode-extra 與 foo--mode", ("--mode",)) == []
     assert keyword_hits("更新 README.md 文件", (".md",)) == [".md"]
@@ -962,24 +1019,25 @@ def test_b6_ah06_neutral_definition_with_workflow_word_is_not_class_b(repo_root:
         }
     ) == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE")
 
-    # 3. Exhaustive check over committed data/golden/AH-06.jsonl:
+    # 3. Exhaustive check over committed data/golden/AH-06.jsonl (when private overlay active):
     #    - ai-operations.md:55 never appears labeled B (or at all)
     #    - every golden B sample satisfies the compound UX-change rule with non-empty signals and zero neutral tables
-    ah06_golden = _read_jsonl(repo_root / "data" / "golden" / "AH-06.jsonl")
-    b_samples = [s for s in ah06_golden if s["label"] == "B"]
-    assert len(b_samples) >= 8, f"Expected >= 8 genuine B samples in AH-06 golden, got {len(b_samples)}"
-    for sample in ah06_golden:
-        excerpt = sample["state"]["source_excerpt"]
-        assert "多條流程都會經過的層" not in excerpt, (
-            f"{sample['sample_id']} must not include neutral responsibility table from ai-operations.md:55"
-        )
-    for sample in b_samples:
-        st = sample["state"]
-        excerpt = st["source_excerpt"]
-        assert st["l0_ux_change_signals"], f"{sample['sample_id']} labeled B without UX change signals"
-        assert not ah_06._is_non_finding_unit(strip_metadata_headers(excerpt)), (
-            f"{sample['sample_id']} labeled B is a non-finding neutral unit"
-        )
+    if overlay.is_private_mode(repo_root):
+        ah06_golden = _read_jsonl(overlay.overlay_path("data/golden/AH-06.jsonl", repo_root=repo_root))
+        b_samples = [s for s in ah06_golden if s["label"] == "B"]
+        assert len(b_samples) >= 8, f"Expected >= 8 genuine B samples in AH-06 golden, got {len(b_samples)}"
+        for sample in ah06_golden:
+            excerpt = sample["state"]["source_excerpt"]
+            assert "多條流程都會經過的層" not in excerpt, (
+                f"{sample['sample_id']} must not include neutral responsibility table from ai-operations.md:55"
+            )
+        for sample in b_samples:
+            st = sample["state"]
+            excerpt = st["source_excerpt"]
+            assert st["l0_ux_change_signals"], f"{sample['sample_id']} labeled B without UX change signals"
+            assert not ah_06._is_non_finding_unit(strip_metadata_headers(excerpt)), (
+                f"{sample['sample_id']} labeled B is a non-finding neutral unit"
+            )
 
     # 4. Horizontal cross-extractor negative guards (WF-08, WF-12, WF-15) against loose-word / heading false hits
     # WF-08: version/status metadata header & directory tree comment must stay false (allow SKIP)
@@ -1079,42 +1137,43 @@ def test_b7_ah06_tech_conflict_and_negated_conflict_not_draft_conflict(repo_root
 
     # 5. Genuine m09-R001 draft ruling write-lock conflict MUST yield draft_conflict and NEVER Finding C
     genuine_draft_ruling_state = {
-        "section_heading": "請款寫入鎖審查發現",
+        "section_heading": "寫入鎖審查發現",
         "source_excerpt": "本修法在未取得寫入鎖情況下直接覆寫請款狀態，違反 m09-R001 draft ruling 寫入鎖裁示，可能衝突，待核准。",
     }
     res_r001 = ah_06.classify_state(genuine_draft_ruling_state)
     assert res_r001 == ("draft_conflict", "positive", "AH06_R1_DRAFT_CONFLICT_NO_C")
     assert res_r001[0] != "C"
 
-    # 6. Exhaustive check over committed data/golden/AH-06.jsonl (and all AH-06 splits):
+    # 6. Exhaustive check over committed data/golden/AH-06.jsonl (when private overlay active):
     #    - Zero CSS/tech conflicts or negated conflict phrases labeled draft_conflict
     #    - Healthy non-zero class balance across A, B, draft_conflict in golden
-    ah06_golden = _read_jsonl(repo_root / "data" / "golden" / "AH-06.jsonl")
-    assert len(ah06_golden) == 48
-    golden_counts = {
-        lbl: sum(1 for s in ah06_golden if s["label"] == lbl)
-        for lbl in ("A", "B", "draft_conflict")
-    }
-    assert golden_counts["A"] >= 10, f"AH-06 golden A count too low: {golden_counts}"
-    assert golden_counts["B"] >= 10, f"AH-06 golden B count too low: {golden_counts}"
-    assert golden_counts["draft_conflict"] >= 10, f"AH-06 golden draft_conflict count too low: {golden_counts}"
+    if overlay.is_private_mode(repo_root):
+        ah06_golden = _read_jsonl(overlay.overlay_path("data/golden/AH-06.jsonl", repo_root=repo_root))
+        assert len(ah06_golden) == 48
+        golden_counts = {
+            lbl: sum(1 for s in ah06_golden if s["label"] == lbl)
+            for lbl in ("A", "B", "draft_conflict")
+        }
+        assert golden_counts["A"] >= 10, f"AH-06 golden A count too low: {golden_counts}"
+        assert golden_counts["B"] >= 10, f"AH-06 golden B count too low: {golden_counts}"
+        assert golden_counts["draft_conflict"] >= 10, f"AH-06 golden draft_conflict count too low: {golden_counts}"
 
-    forbidden_in_draft_conflict_re = re.compile(
-        r"border-collapse|merge\s+conflict|css\s*衝突|alias\s*衝突|"
-        r"未見與[^。\n；;]*衝突|無衝突|未衝突|不衝突|沒有衝突|未違反[^。\n；;]*裁示|不涉及裁示|\|\s*非裁示來源\s*\|",
-        re.IGNORECASE,
-    )
-    all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
-    for sample in all_ah06:
-        st = sample["state"]
-        assert "衝突" not in st["l0_draft_signals"], (
-            f"{sample['sample_id']} still emits bare '衝突' in l0_draft_signals"
+        forbidden_in_draft_conflict_re = re.compile(
+            r"border-collapse|merge\s+conflict|css\s*衝突|alias\s*衝突|"
+            r"未見與[^。\n；;]*衝突|無衝突|未衝突|不衝突|沒有衝突|未違反[^。\n；;]*裁示|不涉及裁示|\|\s*非裁示來源\s*\|",
+            re.IGNORECASE,
         )
-        if sample["label"] == "draft_conflict":
-            assert st["l0_draft_signals"], f"{sample['sample_id']} labeled draft_conflict with empty signals"
-            assert not forbidden_in_draft_conflict_re.search(st["source_excerpt"]), (
-                f"{sample['sample_id']} labeled draft_conflict despite tech/negated conflict: {st['source_excerpt']!r}"
+        all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
+        for sample in all_ah06:
+            st = sample["state"]
+            assert "衝突" not in st["l0_draft_signals"], (
+                f"{sample['sample_id']} still emits bare '衝突' in l0_draft_signals"
             )
+            if sample["label"] == "draft_conflict":
+                assert st["l0_draft_signals"], f"{sample['sample_id']} labeled draft_conflict with empty signals"
+                assert not forbidden_in_draft_conflict_re.search(st["source_excerpt"]), (
+                    f"{sample['sample_id']} labeled draft_conflict despite tech/negated conflict: {st['source_excerpt']!r}"
+                )
 
 
 def test_b8_ah06_terminology_and_authority_order_not_draft_conflict(repo_root: Path) -> None:
@@ -1169,29 +1228,30 @@ def test_b8_ah06_terminology_and_authority_order_not_draft_conflict(repo_root: P
         lbl, _, _ = ah_06.classify_state({"section_heading": "說明", "source_excerpt": non_conflict_text})
         assert lbl != "draft_conflict", f"Terminology/mention-only text falsely labeled draft_conflict: {non_conflict_text!r}"
 
-    # 4. Exhaustive check over committed data/golden/AH-06.jsonl (and all AH-06 splits):
+    # 4. Exhaustive check over committed data/golden/AH-06.jsonl (when private overlay active):
     #    - build-changelog-127-triage.md:65 never appears labeled draft_conflict (and is filtered from golden)
     #    - Zero terminology/authority-order definitions labeled draft_conflict
-    ah06_golden = _read_jsonl(repo_root / "data" / "golden" / "AH-06.jsonl")
-    for sample in ah06_golden:
-        excerpt = sample["state"]["source_excerpt"]
-        assert "均為本任務指定的影響判定用語" not in excerpt, (
-            f"{sample['sample_id']} must not include build-changelog-127-triage.md:65 terminology definition"
-        )
-        assert "權威順序（Uria 裁示" not in excerpt, (
-            f"{sample['sample_id']} must not include authority-order definition"
-        )
+    if overlay.is_private_mode(repo_root):
+        ah06_golden = _read_jsonl(overlay.overlay_path("data/golden/AH-06.jsonl", repo_root=repo_root))
+        for sample in ah06_golden:
+            excerpt = sample["state"]["source_excerpt"]
+            assert "均為本任務指定的影響判定用語" not in excerpt, (
+                f"{sample['sample_id']} must not include build-changelog-127-triage.md:65 terminology definition"
+            )
+            assert "權威順序（Uria 裁示" not in excerpt, (
+                f"{sample['sample_id']} must not include authority-order definition"
+            )
 
-    all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
-    for sample in all_ah06:
-        st = sample["state"]
-        assert "Uria 裁示" not in st["l0_draft_signals"]
-        assert "同一裁示" not in st["l0_draft_signals"]
-        if sample["label"] == "draft_conflict":
-            assert not ah_06._is_non_finding_unit(
-                strip_metadata_headers(st["source_excerpt"]),
-                section_heading=st.get("section_heading", ""),
-            ), f"{sample['sample_id']} labeled draft_conflict is a non-finding definition unit"
+        all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
+        for sample in all_ah06:
+            st = sample["state"]
+            assert "Uria 裁示" not in st["l0_draft_signals"]
+            assert "同一裁示" not in st["l0_draft_signals"]
+            if sample["label"] == "draft_conflict":
+                assert not ah_06._is_non_finding_unit(
+                    strip_metadata_headers(st["source_excerpt"]),
+                    section_heading=st.get("section_heading", ""),
+                ), f"{sample['sample_id']} labeled draft_conflict is a non-finding definition unit"
 
 
 def test_b9_ah06_clause_scoped_negation_preserves_explicit_conflict_and_ux_change() -> None:
@@ -1252,7 +1312,6 @@ def test_b10_ah06_raw_draft_ruling_metadata_is_not_draft_conflict(repo_root: Pat
         "草稿裁示",
         "待核准",
         "未核准",
-        "請款鎖",
         "寫入鎖",
         "請款寫入守門",
     ):
@@ -1278,23 +1337,24 @@ def test_b10_ah06_raw_draft_ruling_metadata_is_not_draft_conflict(repo_root: Pat
     res_r268 = ah_06.classify_state({"section_heading": "m09 有效裁示總表", "source_excerpt": m09_r268_raw})
     assert res_r268[0] != "draft_conflict", f"Raw m09/rulings.md:268 mislabeled draft_conflict: {res_r268}"
 
-    # Verify live read-only m09/rulings.md:268 block directly from disk as well
-    ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
-    m09_lines = (ai_harness_root / "knowledge" / "modules" / "m09" / "rulings.md").read_text(encoding="utf-8").splitlines()
-    live_r268 = "\n".join(m09_lines[267:277])
-    assert "review_impact: none" in live_r268 and "superseded_by: null" in live_r268
-    assert ah_06.classify_state({"section_heading": "m09 rulings", "source_excerpt": live_r268})[0] != "draft_conflict"
+    # Verify live read-only m09/rulings.md:268 block directly from disk when private overlay active
+    if overlay.is_private_mode(repo_root):
+        ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+        m09_lines = (ai_harness_root / "knowledge" / "modules" / "m09" / "rulings.md").read_text(encoding="utf-8").splitlines()
+        live_r268 = "\n".join(m09_lines[267:277])
+        assert "review_impact: none" in live_r268 and "superseded_by: null" in live_r268
+        assert ah_06.classify_state({"section_heading": "m09 rulings", "source_excerpt": live_r268})[0] != "draft_conflict"
 
-    r268_unit = TextUnit(
-        title="m09 有效裁示總表",
-        start_line=268,
-        end_line=277,
-        text=live_r268,
-        source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
-        source_sha256="a" * 64,
-        split="golden",
-    )
-    assert ah_06.build_candidate(r268_unit, "golden") is None
+        r268_unit = TextUnit(
+            title="m09 有效裁示總表",
+            start_line=268,
+            end_line=277,
+            text=live_r268,
+            source_ref="@ai-harness/knowledge/modules/m09/rulings.md",
+            source_sha256="a" * 64,
+            split="golden",
+        )
+        assert ah_06.build_candidate(r268_unit, "golden") is None
 
     # 3. Any metadata-only paragraph (status: draft + superseded_by: null + m09-R001 / m09-R011 without
     #    contradiction/violation finding semantics) MUST NEVER trigger draft_conflict
@@ -1330,41 +1390,42 @@ def test_b10_ah06_raw_draft_ruling_metadata_is_not_draft_conflict(repo_root: Pat
     )
     assert boundary_conflict == ("draft_conflict", "boundary", "AH06_R1_DRAFT_CONFLICT_NO_C")
 
-    # 5. Exhaustive check over ALL committed AH-06 samples (golden 48 + train 24 + val 12 = 84):
+    # 5. Exhaustive check over ALL committed AH-06 samples (when private overlay active):
     #    - Zero raw ruling YAML / review_impact: none / superseded_by: null / m09-R008 / m08-R013
     #    - Every sample carries paired finding_proposal & zero cross-split finding_proposal near-duplicates
     #    - Every draft_conflict sample has genuine conflict-action semantics (not metadata-only)
-    all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
-    assert len(all_ah06) == 84
-    raw_meta_re = re.compile(r"superseded_by\s*:|review_impact\s*:\s*none|status\s*:\s*draft", re.IGNORECASE)
-    for sample in all_ah06:
-        st = sample["state"]
-        assert sample["source_role"] == "paired_target_and_excerpt"
-        assert isinstance(st.get("finding_proposal"), str) and st["finding_proposal"].strip()
-        assert not raw_meta_re.search(st["source_excerpt"]), (
-            f"{sample['sample_id']} contains raw ruling YAML metadata in source_excerpt"
-        )
-        assert not raw_meta_re.search(st["finding_proposal"]), (
-            f"{sample['sample_id']} contains raw ruling YAML metadata in finding_proposal"
-        )
-        assert "m09-R008" not in st["source_excerpt"] and "m08-R013" not in st["source_excerpt"], (
-            f"{sample['sample_id']} includes review_impact: none ruling"
-        )
-        if sample["label"] == "draft_conflict":
-            prop = st["finding_proposal"]
-            assert any(
-                tok in prop
-                for tok in ("違反", "牴觸", "衝突", "背離", "繞過", "推翻", "覆寫", "未遵守", "不符", "落在鐵律禁止")
-            ), f"{sample['sample_id']} labeled draft_conflict without explicit conflict action: {prop!r}"
+    if overlay.is_private_mode(repo_root):
+        all_ah06 = [s for s in _load_all_committed_samples(repo_root) if s["node_id"] == "AH-06"]
+        assert len(all_ah06) == 84
+        raw_meta_re = re.compile(r"superseded_by\s*:|review_impact\s*:\s*none|status\s*:\s*draft", re.IGNORECASE)
+        for sample in all_ah06:
+            st = sample["state"]
+            assert sample["source_role"] == "paired_target_and_excerpt"
+            assert isinstance(st.get("finding_proposal"), str) and st["finding_proposal"].strip()
+            assert not raw_meta_re.search(st["source_excerpt"]), (
+                f"{sample['sample_id']} contains raw ruling YAML metadata in source_excerpt"
+            )
+            assert not raw_meta_re.search(st["finding_proposal"]), (
+                f"{sample['sample_id']} contains raw ruling YAML metadata in finding_proposal"
+            )
+            assert "m09-R008" not in st["source_excerpt"] and "m08-R013" not in st["source_excerpt"], (
+                f"{sample['sample_id']} includes review_impact: none ruling"
+            )
+            if sample["label"] == "draft_conflict":
+                prop = st["finding_proposal"]
+                assert any(
+                    tok in prop
+                    for tok in ("違反", "牴觸", "衝突", "背離", "繞過", "推翻", "覆寫", "未遵守", "不符", "落在鐵律禁止")
+                ), f"{sample['sample_id']} labeled draft_conflict without explicit conflict action: {prop!r}"
 
-    from kevh.dataset.leakage import _detect_cross_split_text_duplicates
+        from kevh.dataset.leakage import _detect_cross_split_text_duplicates
 
-    prop_records = [
-        (s["sample_id"], s["node_id"], s["split"], "finding_proposal", s["state"]["finding_proposal"])
-        for s in all_ah06
-    ]
-    prop_leak = _detect_cross_split_text_duplicates(prop_records, threshold=0.80, shingle_k=5)
-    assert prop_leak["ok"] is True, f"Cross-split finding_proposal leakage detected: {prop_leak}"
+        prop_records = [
+            (s["sample_id"], s["node_id"], s["split"], "finding_proposal", s["state"]["finding_proposal"])
+            for s in all_ah06
+        ]
+        prop_leak = _detect_cross_split_text_duplicates(prop_records, threshold=0.80, shingle_k=5)
+        assert prop_leak["ok"] is True, f"Cross-split finding_proposal leakage detected: {prop_leak}"
 
 
 def test_b11_ah06_entry_point_expansion_is_class_b_and_leakage_checks_finding_proposal(repo_root: Path) -> None:
@@ -1388,24 +1449,25 @@ def test_b11_ah06_entry_point_expansion_is_class_b_and_leakage_checks_finding_pr
         }
     ) == ("B", "positive", "AH06_R2_FINDING_B_UX_CHANGE")
 
-    # Verify live read-only build-changelog-127-triage.md line 307 AND line 197 (same Build #37) BOTH classify as B
-    ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
-    triage_lines = (
-        ai_harness_root / "knowledge" / "modules" / "m09" / "specs" / "evidence" / "build-changelog-127-triage.md"
-    ).read_text(encoding="utf-8").splitlines()
-    live_l197 = triage_lines[196]
-    live_l307 = triage_lines[306]
-    assert "#37" in live_l197 and "#37" in live_l307 and "入口擴充" in live_l307
-    assert ah_06.classify_state({"section_heading": "表格一：127 筆逐筆分類", "source_excerpt": live_l197}) == (
-        "B",
-        "positive",
-        "AH06_R2_FINDING_B_UX_CHANGE",
-    )
-    assert ah_06.classify_state({"section_heading": "表格二：相關條目的情境影響判定（101 筆）", "source_excerpt": live_l307}) == (
-        "B",
-        "positive",
-        "AH06_R2_FINDING_B_UX_CHANGE",
-    )
+    # Verify live read-only build-changelog-127-triage.md line 307 AND line 197 when private overlay active
+    if overlay.is_private_mode(repo_root):
+        ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+        triage_lines = (
+            ai_harness_root / "knowledge" / "modules" / "m09" / "specs" / "evidence" / "build-changelog-127-triage.md"
+        ).read_text(encoding="utf-8").splitlines()
+        live_l197 = triage_lines[196]
+        live_l307 = triage_lines[306]
+        assert "#37" in live_l197 and "#37" in live_l307 and "入口擴充" in live_l307
+        assert ah_06.classify_state({"section_heading": "表格一：127 筆逐筆分類", "source_excerpt": live_l197}) == (
+            "B",
+            "positive",
+            "AH06_R2_FINDING_B_UX_CHANGE",
+        )
+        assert ah_06.classify_state({"section_heading": "表格二：相關條目的情境影響判定（101 筆）", "source_excerpt": live_l307}) == (
+            "B",
+            "positive",
+            "AH06_R2_FINDING_B_UX_CHANGE",
+        )
 
     # Additional entry-point / editing-scope expansion phrasings MUST classify as B
     for expansion_text in (
@@ -1432,27 +1494,28 @@ def test_b11_ah06_entry_point_expansion_is_class_b_and_leakage_checks_finding_pr
             "AH06_R3_FINDING_A_TECH_DEFECT",
         )
 
-    # 2. Exhaustive audit over committed data/golden/AH-06.jsonl:
+    # 2. Exhaustive audit over committed data/golden/AH-06.jsonl (when private overlay active):
     #    - Zero A-class samples contain entry-point/capability expansion semantics
     #    - Zero duplicate Build IDs across golden (no contradictory Table 1 vs Table 2 duplicates)
-    ah06_golden = _read_jsonl(repo_root / "data" / "golden" / "AH-06.jsonl")
-    entry_expansion_guard_re = re.compile(
-        r"入口擴充|新增入口|入口新增|開放編輯|開放操作|窄幅開啟|原僅[^。\n；;，,]{1,16}可用|原無[^。\n；;，,]{0,8}入口|inline編輯範圍擴充"
-    )
-    seen_build_ids: dict[str, str] = {}
-    for sample in ah06_golden:
-        prop = sample["state"]["finding_proposal"]
-        if sample["label"] == "A":
-            assert not entry_expansion_guard_re.search(prop), (
-                f"{sample['sample_id']} labeled A despite entry-point expansion wording: {prop!r}"
-            )
-        m = re.search(r"\|\s*(#[0-9A-Za-z_]+)\s*\|", prop)
-        if m:
-            bid = m.group(1)
-            assert bid not in seen_build_ids, (
-                f"Duplicate Build {bid} in AH-06 golden: {seen_build_ids[bid]} and {sample['sample_id']}"
-            )
-            seen_build_ids[bid] = sample["sample_id"]
+    if overlay.is_private_mode(repo_root):
+        ah06_golden = _read_jsonl(overlay.overlay_path("data/golden/AH-06.jsonl", repo_root=repo_root))
+        entry_expansion_guard_re = re.compile(
+            r"入口擴充|新增入口|入口新增|開放編輯|開放操作|窄幅開啟|原僅[^。\n；;，,]{1,16}可用|原無[^。\n；;，,]{0,8}入口|inline編輯範圍擴充"
+        )
+        seen_build_ids: dict[str, str] = {}
+        for sample in ah06_golden:
+            prop = sample["state"]["finding_proposal"]
+            if sample["label"] == "A":
+                assert not entry_expansion_guard_re.search(prop), (
+                    f"{sample['sample_id']} labeled A despite entry-point expansion wording: {prop!r}"
+                )
+            m = re.search(r"\|\s*(#[0-9A-Za-z_]+)\s*\|", prop)
+            if m:
+                bid = m.group(1)
+                assert bid not in seen_build_ids, (
+                    f"Duplicate Build {bid} in AH-06 golden: {seen_build_ids[bid]} and {sample['sample_id']}"
+                )
+                seen_build_ids[bid] = sample["sample_id"]
 
     # 3. leakage.py natively includes 'finding_proposal' in _EXPLICIT_SCENARIO_KEYS and catches
     #    cross-split identical finding_proposal even with different source_sha256, different
@@ -1520,7 +1583,7 @@ def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root:
         )
 
     unit_train = TextUnit(
-        title="請款鎖定檢查",
+        title="寫入鎖定檢查",
         start_line=10,
         end_line=18,
         text="送出請款單前應先核對鎖定狀態並記錄異動來源雜湊。",
@@ -1529,7 +1592,7 @@ def test_scenario_group_id_independent_of_split_and_caught_by_leakage(repo_root:
         split="train",
     )
     unit_golden = TextUnit(
-        title="請款鎖定檢查",
+        title="寫入鎖定檢查",
         start_line=92,
         end_line=100,
         text="送出請款單前應先核對鎖定狀態並記錄異動來源雜湊。",
@@ -1599,8 +1662,12 @@ def test_no_secrets_or_local_paths_in_outputs_and_sanitizer(repo_root: Path) -> 
 
 def test_validation_report_discloses_assumption_a3(repo_root: Path) -> None:
     """reports/dataset-validation.json passes all gates and explicitly discloses Assumption A3 and source roles."""
+    if not overlay.is_private_mode(repo_root):
+        pytest.skip("private-only: reports/dataset-validation.json moved to .private/")
     report = json.loads(
-        (repo_root / "reports" / "dataset-validation.json").read_text(encoding="utf-8")
+        overlay.overlay_path("reports/dataset-validation.json", repo_root=repo_root).read_text(
+            encoding="utf-8"
+        )
     )
     assert report["ok"] is True
     a3 = report["assumption_a3"]
@@ -1738,7 +1805,7 @@ def test_incremental_idempotency_selective_recompute_and_check_cli(
     )
     assert res4["cache_status"]["WF-01"] == "recomputed"
     other_cached = [k for k, v in res4["cache_status"].items() if k != "WF-01" and v == "cached"]
-    assert len(other_cached) == 10
+    assert len(other_cached) == len(registry.l1_nodes()) - 1
 
     # Verify --check catches tampered artifact without overwriting it
     check_ok = check_dataset(repo_root=repo_root, output_root=out_dir, root_overrides={"workflow": wf_copy})
@@ -1870,12 +1937,9 @@ def test_public_5_wf_nodes_and_overlay_11_nodes_dynamic_pipeline(
     assert MOD_EXPECTED_L1_NODE_COUNT == 11
 
     wf_root = registry.resolve_root("workflow", repo_root=repo_root)
-    ah_root = registry.resolve_root("ai-harness", repo_root=repo_root)
-    gas_root = registry.resolve_root("gas-modules-private", repo_root=repo_root)
 
     all_nodes_cfg = json.loads((repo_root / "config" / "nodes.json").read_text(encoding="utf-8"))
     wf_only_nodes = [n for n in all_nodes_cfg["nodes"] if str(n["id"]).startswith("WF-")]
-    non_wf_nodes = [n for n in all_nodes_cfg["nodes"] if not str(n["id"]).startswith("WF-")]
 
     # 1. Public mode: 5 WF-* L1 nodes only (no AH-*/GAS-*, no spike06)
     pub_repo = tmp_path / "pub_repo"
@@ -1930,39 +1994,44 @@ def test_public_5_wf_nodes_and_overlay_11_nodes_dynamic_pipeline(
     assert pub_check["ok"] is True, pub_check["errors"]
 
     # 2. Overlay mode: merge 6 private AH-*/GAS-* L1 nodes via KEV_HARNESS_PRIVATE_DIR -> 11 nodes
-    priv_dir = tmp_path / "priv_overlay"
-    (priv_dir / "config").mkdir(parents=True)
-    (priv_dir / "config" / "nodes.local.json").write_text(
-        json.dumps({"nodes": non_wf_nodes}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    if overlay.is_private_mode(repo_root):
+        ah_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+        gas_root = registry.resolve_root("gas_modules_private", repo_root=repo_root)
+        merged_nodes = registry.load_nodes(repo_root=repo_root)
+        non_wf_nodes = [n for n in merged_nodes if not str(n["id"]).startswith("WF-")]
+        priv_dir = tmp_path / "priv_overlay"
+        (priv_dir / "config").mkdir(parents=True)
+        (priv_dir / "config" / "nodes.local.json").write_text(
+            json.dumps({"nodes": non_wf_nodes}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
 
-    overlay_out = tmp_path / "overlay_out"
-    overlay_res = build_dataset(
-        repo_root=pub_repo,
-        output_root=overlay_out,
-        root_overrides={
-            "workflow": wf_root,
-            "ai-harness": ah_root,
-            "gas-modules-private": gas_root,
-        },
-        use_cache=False,
-    )
-    assert overlay_res["ok"] is True
-    assert overlay_res["report"]["node_guard"]["l1_node_count"] == 11
-    assert overlay_res["report"]["node_guard"]["l1_exact_match"] is True
-    assert overlay_res["report"]["totals"]["golden"] == 497
-    overlay_check = check_dataset(
-        repo_root=pub_repo,
-        output_root=overlay_out,
-        root_overrides={
-            "workflow": wf_root,
-            "ai-harness": ah_root,
-            "gas-modules-private": gas_root,
-        },
-    )
-    assert overlay_check["ok"] is True, overlay_check["errors"]
+        overlay_out = tmp_path / "overlay_out"
+        overlay_res = build_dataset(
+            repo_root=pub_repo,
+            output_root=overlay_out,
+            root_overrides={
+                "workflow": wf_root,
+                "ai-harness": ah_root,
+                "gas_modules_private": gas_root,
+            },
+            use_cache=False,
+        )
+        assert overlay_res["ok"] is True
+        assert overlay_res["report"]["node_guard"]["l1_node_count"] == 11
+        assert overlay_res["report"]["node_guard"]["l1_exact_match"] is True
+        assert overlay_res["report"]["totals"]["golden"] == 497
+        overlay_check = check_dataset(
+            repo_root=pub_repo,
+            output_root=overlay_out,
+            root_overrides={
+                "workflow": wf_root,
+                "ai-harness": ah_root,
+                "gas_modules_private": gas_root,
+            },
+        )
+        assert overlay_check["ok"] is True, overlay_check["errors"]
 
     # 3. Empty L1 node set -> ValueError
     monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")

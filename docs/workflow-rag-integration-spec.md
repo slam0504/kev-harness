@@ -23,7 +23,7 @@
 
 1. **知識庫現況誠實揭露**：依 `@spike06/REPORT.md:83` 與 `@spike06/docs/03-nodes-ai-harness.md:6-9` 實地盤點，`ai-harness` 全庫 43 條 ruling（`m08`: 29、`m09`: 14）目前 `approved = 0`、`draft = 43`，`.harness-last-pull` 為 `2026-12-10`（`possibly stale`），且 `gas_docs_path` 為 `SOURCE_UNAVAILABLE`。凡涉及 `draft` 條目之評估與提示一律保留 `status: "draft"` 與「可能衝突，待核准」標註，嚴禁輸出為已核准之 Class C 阻斷。
 2. **紅線不可下放原則**：21 個 L0 節點（含 `WF-02`、`WF-04`、`WF-05`、`WF-06`、`WF-07`、`WF-10`、`WF-11`、`WF-13`、`WF-14` 與 `AH-01`）與 2 個 L2 深度推理節點（`WF-09`、`AH-10`）嚴禁下放至 Kev/Laya；僅 11 個已註冊 L1 節點（含 `workflow` 的 `WF-01`、`WF-03`、`WF-08`、`WF-12`、`WF-15` 與 `ai_harness` 的 `AH-05` 等）可於 Phase 1 離線評測及後續 Shadow Mode 觀測。
-3. **唯讀專案邊界**：`@workflow`、`@rag-harness`、`@ai-harness/knowledge/README.md` 與 `@gas-modules-private` 所在倉儲全程維持唯讀，所有 L1 包裝器與旁路邏輯以外層 sidecar 形式實作於本專案。
+3. **唯讀專案邊界**：`@workflow`、`@rag-harness`、`@ai-harness/knowledge/README.md` 與私有業務模組倉儲（透過本地 overlay 掛載）全程維持唯讀，所有 L1 包裝器與旁路邏輯以外層 sidecar 形式實作於本專案。
 
 ---
 

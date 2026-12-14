@@ -12,17 +12,17 @@ Node Contract
 Read-Only Source Partition (Globally Disjoint across Splits)
 ------------------------------------------------------------
 - `golden`:
-  - `@gas-modules-private/m09/index.html`
-  - `@gas-modules-private/m09/VendorClaim_JS.html`
-  - `@gas-modules-private/m09/PreReview_JS.html`
+  - `@gas_modules_private/m09/index.html`
+  - `@gas_modules_private/m09/VendorClaim_JS.html`
+  - `@gas_modules_private/m09/PreReview_JS.html`
 - `train`:
-  - `@gas-modules-private/m09/admin_JS.html`
-  - `@gas-modules-private/m09/VendorAdvance_JS.html`
-  - `@gas-modules-private/m09/AP_JS.html`
+  - `@gas_modules_private/m09/admin_JS.html`
+  - `@gas_modules_private/m09/VendorAdvance_JS.html`
+  - `@gas_modules_private/m09/AP_JS.html`
 - `val`:
-  - `@gas-modules-private/m09/Sign_JS.html`
-  - `@gas-modules-private/m09/CreditNote_JS.html`
-  - `@gas-modules-private/m09/WFStamp_JS.html`
+  - `@gas_modules_private/m09/Sign_JS.html`
+  - `@gas_modules_private/m09/CreditNote_JS.html`
+  - `@gas_modules_private/m09/WFStamp_JS.html`
 
 Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
@@ -59,15 +59,15 @@ PRIMITIVE = "noul"
 SOURCE_ROLE = "direct_decision_excerpt"
 
 SOURCE_SPECS: tuple[tuple[str, str, str], ...] = (
-    ("gas-modules-private", "m09/index.html", "golden"),
-    ("gas-modules-private", "m09/VendorClaim_JS.html", "golden"),
-    ("gas-modules-private", "m09/PreReview_JS.html", "golden"),
-    ("gas-modules-private", "m09/admin_JS.html", "train"),
-    ("gas-modules-private", "m09/VendorAdvance_JS.html", "train"),
-    ("gas-modules-private", "m09/AP_JS.html", "train"),
-    ("gas-modules-private", "m09/Sign_JS.html", "val"),
-    ("gas-modules-private", "m09/CreditNote_JS.html", "val"),
-    ("gas-modules-private", "m09/WFStamp_JS.html", "val"),
+    ("gas_modules_private", "m09/index.html", "golden"),
+    ("gas_modules_private", "m09/VendorClaim_JS.html", "golden"),
+    ("gas_modules_private", "m09/PreReview_JS.html", "golden"),
+    ("gas_modules_private", "m09/admin_JS.html", "train"),
+    ("gas_modules_private", "m09/VendorAdvance_JS.html", "train"),
+    ("gas_modules_private", "m09/AP_JS.html", "train"),
+    ("gas_modules_private", "m09/Sign_JS.html", "val"),
+    ("gas_modules_private", "m09/CreditNote_JS.html", "val"),
+    ("gas_modules_private", "m09/WFStamp_JS.html", "val"),
 )
 
 QUESTION_SPEC: dict[str, dict[str, Any]] = {
@@ -75,11 +75,11 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
         "type": "noul",
         "instructions": (
             "預篩這段 M09 前端程式碼（GAS-08）是否構成「變相掩蓋重試」、「擴大非冪等 mutation 重播風險」"
-            "或觸及請款鎖 fence／m09-R001（draft）衝突邊界（true = 有風險須升級 L2；false = 符合安全邊界）。"
+            "或觸及寫入鎖 fence／m09-R001（draft）衝突邊界（true = 有風險須升級 L2；false = 符合安全邊界）。"
         ),
         "criteria": {
             "false": "未擴大重播風險：僅為唯讀顯示、格式化或無自動重播／錯誤吞沒之安全實作",
-            "true": "有掩蓋重試、靜默吞錯、票後重播或請款鎖 fence 語意張力風險，須保守升級 L2 複審",
+            "true": "有掩蓋重試、靜默吞錯、票後重播或寫入鎖 fence 語意張力風險，須保守升級 L2 複審",
         },
     }
 }

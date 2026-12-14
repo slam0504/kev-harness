@@ -106,7 +106,7 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
         ),
         "criteria": {
             "query-ruling": "查裁示、查規劃書、查取代鏈與 ruling 狀態",
-            "review-pr": "審查 gas-modules-private 的 PR、diff、commit 或追蹤功能落地位置",
+            "review-pr": "審查私有業務模組倉儲的 PR、diff、commit 或追蹤功能落地位置",
             "investigate-bug": "使用者貼出錯誤訊息、卡單或資料異常，需追查根因與驗證修法",
             "spec-workflow": "把規劃書整理成 BDD 情境、DDD 用詞約定與 TDD 測試骨架",
             "harness-maintenance": "維護 knowledge／skills、docs 新檔入庫、drift audit 或 router 狀態自檢",

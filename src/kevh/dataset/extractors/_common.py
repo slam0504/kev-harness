@@ -95,7 +95,7 @@ def _compile_keyword_pattern(kw_lower: str) -> re.Pattern[str] | None:
       boundaries ``(?<![a-z0-9_])`` / ``(?![a-z0-9_])``, allowing adjacent CJK characters
       (e.g., ``修改UI按鈕`` matches ``ui``) while blocking intra-word substrings (e.g.,
       ``builds`` never matches ``ui``).
-    - Intentional underscore-terminated prefixes (e.g., ``M09_CWR2_``) enforce only the
+    - Intentional underscore-terminated prefixes (e.g., ``MOD_KEY_``) enforce only the
       left boundary ``(?<![a-z0-9_])``.
     - CLI flags starting with ``-`` (e.g., ``--mode``) enforce ``(?<![a-z0-9_-])`` on the
       left and ``(?![a-z0-9_-])`` on the right when ending with an ASCII word char.

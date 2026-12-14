@@ -27,7 +27,7 @@ MIN_GOLDEN_PER_NODE = 40
 # Retained for backward-compatible imports; runtime validation derives expected L1 nodes from config.
 EXPECTED_L1_NODE_COUNT = 11
 
-# Verified corpus facts from spike-06 / external/ai-harness (read-only baseline)
+# Verified corpus facts from spike-06 / ai-harness (read-only baseline)
 RULING_CORPUS_DISCLOSURE: dict[str, Any] = {
     "approved_rulings": 0,
     "draft_rulings": 43,

@@ -139,8 +139,9 @@ if [ -z "$TARGET_FILE" ]; then
   kevh_die 2 "Missing required path argument for '${SUBCMD}'."
 fi
 
-if [ "$ALLOW_SEEN" = "1" ] && [ "$ALLOW_PATH" != "external/ai-harness/skills/review-pr.md" ]; then
-  kevh_die 2 "Disallowed --allow path '${ALLOW_PATH}'; only exact 'external/ai-harness/skills/review-pr.md' is permitted."
+EFFECTIVE_ALLOW_PATH="${KEVH_READONLY_ALLOW_PATH:-ai-harness/skills/review-pr.md}"
+if [ "$ALLOW_SEEN" = "1" ] && [ "$ALLOW_PATH" != "$EFFECTIVE_ALLOW_PATH" ]; then
+  kevh_die 2 "Disallowed --allow path '${ALLOW_PATH}'; only exact '${EFFECTIVE_ALLOW_PATH}' is permitted."
 fi
 
 if [ "$PUBLIC_MODE" = "1" ] && [ "$ALLOW_SEEN" = "1" ]; then
@@ -163,11 +164,23 @@ import subprocess
 import sys
 from typing import Any, Sequence
 
-_PRIVATE_ONLY_ALIASES = frozenset({"ai-harness", "gas-modules-private", "spike06"})
+_BASE_PRIVATE_ONLY_ALIASES = frozenset({"ai-harness", "spike06"})
+_EXTRA_PRIVATE_ALIASES = frozenset(
+    a.strip() for a in os.environ.get("KEVH_READONLY_PRIVATE_ALIASES", "").split(",") if a.strip()
+)
 SCHEMA_VERSION = 2
-ALLOWED_SINGLE_FILE_ARG = "external/ai-harness/skills/review-pr.md"
-ALLOWED_REPO_ALIAS = "ai-harness"
-ALLOWED_REPO_REL_PATH = "skills/review-pr.md"
+ALLOWED_SINGLE_FILE_ARG = (
+    os.environ.get("KEVH_READONLY_ALLOW_PATH", "").strip()
+    or "ai-harness/skills/review-pr.md"
+)
+_ALLOW_TRIMMED = (
+    ALLOWED_SINGLE_FILE_ARG[len("external/"):]
+    if ALLOWED_SINGLE_FILE_ARG.startswith("external/")
+    else ALLOWED_SINGLE_FILE_ARG
+)
+_ALLOW_PARTS = _ALLOW_TRIMMED.split("/", 1)
+ALLOWED_REPO_ALIAS = _ALLOW_PARTS[0]
+ALLOWED_REPO_REL_PATH = _ALLOW_PARTS[1] if len(_ALLOW_PARTS) > 1 else ""
 ALLOWED_GIT_STATUSES = frozenset({" M", "M ", "MM"})
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 _GIT_ESCAPES: dict[str, int] = {
@@ -759,12 +772,21 @@ def _resolve_effective_repo_root(script_repo_root: Path) -> Path:
     return script_repo_root
 
 
+def _is_private_alias(alias: str) -> bool:
+    return (
+        alias in _BASE_PRIVATE_ONLY_ALIASES
+        or alias in _EXTRA_PRIVATE_ALIASES
+        or alias.startswith("private-")
+        or alias.endswith(("-private", "_private"))
+    )
+
+
 def _is_private_root_entry(alias: str, raw_rel: str) -> bool:
     norm = raw_rel.replace("\\", "/").strip()
     while norm.startswith("./"):
         norm = norm[2:]
     return (
-        alias in _PRIVATE_ONLY_ALIASES
+        _is_private_alias(alias)
         or norm.startswith("../external/")
         or "spikes" in norm
     )
@@ -896,7 +918,7 @@ def run_snapshot(
                 filtered: dict[str, Path] = {}
                 for alias in sorted(repos_map.keys()):
                     target = repos_map[alias]
-                    if alias in _PRIVATE_ONLY_ALIASES:
+                    if _is_private_alias(alias):
                         skipped_notices.append(f"[SKIP] private-only: root alias {alias!r}")
                     elif not target.is_dir():
                         skipped_notices.append(
@@ -1033,7 +1055,7 @@ def run_compare(
                 filtered: dict[str, Path] = {}
                 for alias in sorted(repos_map.keys()):
                     target = repos_map[alias]
-                    if alias in _PRIVATE_ONLY_ALIASES:
+                    if _is_private_alias(alias):
                         skipped_notices.append(f"[SKIP] private-only: root alias {alias!r}")
                     elif not target.is_dir():
                         skipped_notices.append(

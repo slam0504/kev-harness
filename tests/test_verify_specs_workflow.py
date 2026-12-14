@@ -58,21 +58,13 @@ def test_real_workflow_rag_spec_passes_both_pythons(repo_root: Path) -> None:
     payload = json.loads(proc_venv.stdout)
     assert payload["ok"] is True
     assert payload["refs_checked"] > 0
-    assert payload["nodes_checked"] >= 18
-    assert payload["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
-    assert payload["raw_rag_json_lines"] == 5427
-    assert (
-        payload["raw_rag_json_path"]
-        == "tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json"
-    )
-    expected_sha = hashlib.sha256(
-        (repo_root / payload["raw_rag_json_path"]).read_bytes()
-    ).hexdigest()
-    assert payload["raw_rag_json_sha256"] == expected_sha
-    assert (
-        payload["raw_rag_json_index_fingerprint"]
-        == "894a206f798d71066e8bce4935ecc8ddef801725db264923c8a6469b2bd9712c"
-    )
+    assert payload["nodes_checked"] == 15
+    assert payload["private_mode"] is False
+    assert payload["raw_rag_json_evidence"] == "SKIPPED_PUBLIC_MODE"
+    assert payload["raw_rag_json_lines"] is None
+    assert payload["raw_rag_json_path"] is None
+    assert payload["raw_rag_json_sha256"] is None
+    assert payload["raw_rag_json_index_fingerprint"] is None
 
     py3 = shutil.which("python3")
     if py3:
@@ -95,8 +87,9 @@ def test_valid_fixture_passes(repo_root: Path) -> None:
     )
     assert proc_json.returncode == 0, proc_json.stderr
     payload = json.loads(proc_json.stdout)
-    assert payload["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
-    assert payload["raw_rag_json_lines"] == 5427
+    assert payload["private_mode"] is False
+    assert payload["raw_rag_json_evidence"] == "SKIPPED_PUBLIC_MODE"
+    assert payload["raw_rag_json_lines"] is None
 
 
 @pytest.mark.parametrize(
@@ -108,13 +101,6 @@ def test_valid_fixture_passes(repo_root: Path) -> None:
         ("bad_missing_rollback.md", "Shadow Mode"),
         ("bad_out_of_bounds_line.md", "out of bounds"),
         ("bad_out_of_bounds_chinese_line.md", "out of bounds"),
-        ("bad_missing_raw_evidence_disclosure.md", "Missing required AH-05 raw RAG JSON"),
-        ("bad_raw_evidence_unavailable_rejected.md", "RAW_EVIDENCE_UNAVAILABLE"),
-        ("bad_ah05_wrong_lines.md", "expected 5427"),
-        ("bad_ah05_forged_5427_wrong_query.md", "query.text"),
-        ("bad_ah05_forged_zero_fingerprint.md", "non-zero 64-hex"),
-        ("bad_ah05_mismatched_sha256.md", "SHA-256"),
-        ("bad_ah05_mismatched_fingerprint.md", "index.fingerprint"),
     ],
 )
 def test_bad_fixtures_fail_with_exit_1(
@@ -126,6 +112,43 @@ def test_bad_fixtures_fail_with_exit_1(
         repo_root / "tests" / "fixtures" / "specs" / "workflow_rag" / fixture_name
     )
     proc = _run_verify_specs(repo_root, "--spec", "workflow-rag", "--doc", str(fixture))
+    assert proc.returncode == 1
+    assert expected_fragment in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "expected_fragment"),
+    [
+        ("bad_missing_raw_evidence_disclosure.md", "Missing required AH-05 raw RAG JSON"),
+        ("bad_raw_evidence_unavailable_rejected.md", "RAW_EVIDENCE_UNAVAILABLE"),
+        ("bad_ah05_wrong_lines.md", "expected 5427"),
+        ("bad_ah05_forged_5427_wrong_query.md", "query.text"),
+        ("bad_ah05_forged_zero_fingerprint.md", "non-zero 64-hex"),
+        ("bad_ah05_mismatched_sha256.md", "SHA-256"),
+        ("bad_ah05_mismatched_fingerprint.md", "index.fingerprint"),
+    ],
+)
+def test_bad_ah05_fixtures_fail_with_exit_1_under_private_overlay(
+    repo_root: Path,
+    scratch_dir: Path,
+    fixture_name: str,
+    expected_fragment: str,
+) -> None:
+    fake_root = _setup_synthetic_private_workflow_rag_repo(repo_root, scratch_dir)
+    fixture = (
+        repo_root / "tests" / "fixtures" / "specs" / "workflow_rag" / fixture_name
+    )
+    proc = _run_verify_specs(
+        repo_root,
+        "--spec",
+        "workflow-rag",
+        "--doc",
+        str(fixture),
+        env={
+            "KEVH_REPO_ROOT": str(fake_root),
+            "KEV_HARNESS_PRIVATE_DIR": str(fake_root / ".private"),
+        },
+    )
     assert proc.returncode == 1
     assert expected_fragment in proc.stderr
 
@@ -188,7 +211,7 @@ def test_missing_doc_override_returns_exit_2(
 def test_common_extract_and_validate_helpers(repo_root: Path) -> None:
     sample = (
         "引用 `@workflow/lib/wf-dispatch.sh:108-229` 與 "
-        "`@spike06/docs/05-routing.md:62` 及節點 WF-01、AH-05、GAS-09。\n"
+        "`@rag-harness/setup/rag-lib/teamwork/tw_adapter.py:1-20` 及節點 WF-01、WF-02、WF-09。\n"
     )
     refs = _common.extract_alias_refs(sample)
     assert len(refs) == 2
@@ -196,11 +219,13 @@ def test_common_extract_and_validate_helpers(repo_root: Path) -> None:
     assert refs[0].rel_path == "lib/wf-dispatch.sh"
     assert refs[0].start_line == 108
     assert refs[0].end_line == 229
+    assert refs[1].alias == "rag-harness"
     assert _common.validate_alias_refs(refs, repo_root=repo_root) == []
 
     nodes = _common.extract_node_ids(sample)
-    assert nodes == ["AH-05", "GAS-09", "WF-01"]
+    assert nodes == ["WF-01", "WF-02", "WF-09"]
     assert _common.validate_node_ids(nodes, nodes_path=repo_root / "config" / "nodes.json") == []
+    assert _common.extract_node_ids("WF-01、AH-05、GAS-09") == ["AH-05", "GAS-09", "WF-01"]
 
 
 def test_common_unicode_chinese_alias_refs(tmp_path: Path) -> None:
@@ -344,8 +369,85 @@ def test_workflow_rag_direct_check_reports_stats(repo_root: Path) -> None:
     assert result["ok"] is True
     assert result["errors"] == []
     assert result["refs_checked"] > 10
-    assert result["raw_rag_json_evidence"] == "VERIFIED_RAW_FILE"
-    assert result["raw_rag_json_lines"] == 5427
+    assert result["nodes_checked"] == 15
+    assert result["private_mode"] is False
+    assert result["raw_rag_json_evidence"] == "SKIPPED_PUBLIC_MODE"
+    assert result["raw_rag_json_lines"] is None
+
+
+def _setup_synthetic_private_workflow_rag_repo(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> Path:
+    """Create a self-contained synthetic repo with private overlay for AH-05 evidence tests."""
+    fake_root = scratch_dir / "fake-repo"
+    (fake_root / "config").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo_root / "config" / "nodes.json", fake_root / "config" / "nodes.json")
+    shutil.copy2(
+        repo_root / "config" / "thresholds.json", fake_root / "config" / "thresholds.json"
+    )
+    shutil.copy2(
+        repo_root / "config" / "secret_patterns.txt", fake_root / "config" / "secret_patterns.txt"
+    )
+    if not (fake_root / "scripts").exists():
+        (fake_root / "scripts").symlink_to(repo_root / "scripts")
+
+    real_roots = json.loads((repo_root / "config" / "roots.json").read_text(encoding="utf-8"))
+    resolved_roots = {
+        alias: os.path.relpath((repo_root / rel).resolve(), fake_root)
+        for alias, rel in real_roots.items()
+    }
+    ext_dir = scratch_dir / "ext-spoof"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    resolved_roots["ext-spoof"] = os.path.relpath(ext_dir, fake_root)
+    (fake_root / "config" / "roots.json").write_text(
+        json.dumps(resolved_roots, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    spike_dir = scratch_dir / "syn-spike06"
+    (spike_dir / "docs").mkdir(parents=True, exist_ok=True)
+    lines_65 = "\n".join(
+        f"line {i}: 5,427 line AH-05 RAG JSON evidence" for i in range(1, 90)
+    ) + "\n"
+    (spike_dir / "REPORT.md").write_text(lines_65, encoding="utf-8")
+    (spike_dir / "docs" / "05-routing.md").write_text(lines_65, encoding="utf-8")
+
+    priv_cfg = fake_root / ".private" / "config"
+    priv_cfg.mkdir(parents=True, exist_ok=True)
+    (priv_cfg / "roots.local.json").write_text(
+        json.dumps(
+            {"spike06": os.path.relpath(spike_dir, fake_root)},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (priv_cfg / "nodes.local.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "nodes": [
+                    {"id": "AH-01", "project": "ai_harness", "tier": "L0", "primitive": "deterministic_code"},
+                    {"id": "AH-05", "project": "ai_harness", "tier": "L1", "primitive": "score", "threshold": 0.75},
+                    {"id": "AH-10", "project": "ai_harness", "tier": "L2", "primitive": "cot_llm"},
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    src_ev_dir = repo_root / "tests" / "fixtures" / "specs" / "workflow_rag"
+    ev_dir = fake_root / "tests" / "fixtures" / "specs" / "workflow_rag"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    for json_file in src_ev_dir.glob("*.json"):
+        shutil.copy2(json_file, ev_dir / json_file.name)
+    (ev_dir / "ah05_rag_query_live_5427.json").write_text(
+        _make_padded_rag_json(target_lines=5427), encoding="utf-8"
+    )
+    return fake_root
 
 
 def _make_padded_rag_json(
@@ -387,29 +489,11 @@ def _make_padded_rag_json(
 def test_workflow_rag_ah05_evidence_edge_cases(
     repo_root: Path,
     scratch_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_root = scratch_dir / "fake-repo"
-    (fake_root / "config").mkdir(parents=True)
-    shutil.copy2(repo_root / "config" / "nodes.json", fake_root / "config" / "nodes.json")
-    shutil.copy2(
-        repo_root / "config" / "thresholds.json", fake_root / "config" / "thresholds.json"
-    )
-
-    real_roots = json.loads((repo_root / "config" / "roots.json").read_text(encoding="utf-8"))
-    resolved_roots = {
-        alias: os.path.relpath((repo_root / rel).resolve(), fake_root)
-        for alias, rel in real_roots.items()
-    }
+    fake_root = _setup_synthetic_private_workflow_rag_repo(repo_root, scratch_dir)
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(fake_root / ".private"))
     ext_dir = scratch_dir / "ext-spoof"
-    ext_dir.mkdir(parents=True)
-    resolved_roots["ext-spoof"] = os.path.relpath(ext_dir, fake_root)
-    (fake_root / "config" / "roots.json").write_text(
-        json.dumps(resolved_roots, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-    ev_dir = fake_root / "tests" / "fixtures" / "specs" / "workflow_rag"
-    ev_dir.mkdir(parents=True)
     ev_rel = "tests/fixtures/specs/workflow_rag/ah05_rag_query_live_5427.json"
 
     base_no_ev = (

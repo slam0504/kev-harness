@@ -92,7 +92,7 @@ def _make_synthetic_ai_harness(
 
 
 def test_parse_real_43_rulings_and_readonly_hashes() -> None:
-    """Real external/ai-harness parses 29 m08 + 14 m09 = 43 draft rulings without modifying sources."""
+    """Private ai-harness overlay parses 29 m08 + 14 m09 = 43 draft rulings without modifying sources."""
     from kevh import overlay, registry
     from kevh.rulings.audit_pack import build_ruling_audit_pack, render_audit_pack_markdown
     from kevh.rulings.verifier import verify_audit_pack_dict

@@ -1,4 +1,4 @@
-"""Strict read-only YAML/Markdown parser for external/ai-harness m08/m09 rulings."""
+"""Strict read-only YAML/Markdown parser for ai-harness m08/m09 rulings."""
 
 from __future__ import annotations
 

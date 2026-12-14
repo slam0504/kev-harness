@@ -25,18 +25,6 @@ EXPECTED_L0_IDS = {
     "WF-11",
     "WF-13",
     "WF-14",
-    "AH-01",
-    "AH-02",
-    "AH-03",
-    "AH-08",
-    "AH-09",
-    "GAS-01",
-    "GAS-02",
-    "GAS-03",
-    "GAS-04",
-    "GAS-05",
-    "GAS-06",
-    "GAS-07",
 }
 
 EXPECTED_L1_IDS = {
@@ -45,21 +33,15 @@ EXPECTED_L1_IDS = {
     "WF-08",
     "WF-12",
     "WF-15",
-    "AH-04",
-    "AH-05",
-    "AH-06",
-    "AH-07",
-    "GAS-08",
-    "GAS-09",
 }
 
-EXPECTED_L2_IDS = {"WF-09", "AH-10"}
+EXPECTED_L2_IDS = {"WF-09"}
 
 
-def test_assert_l1_rejects_all_21_l0_nodes() -> None:
+def test_assert_l1_rejects_all_9_l0_nodes() -> None:
     l0 = registry.l0_nodes()
     l0_ids = {node["id"] for node in l0}
-    assert len(l0) == 21
+    assert len(l0) == 9
     assert l0_ids == EXPECTED_L0_IDS
 
     for node_id in sorted(l0_ids):
@@ -67,10 +49,10 @@ def test_assert_l1_rejects_all_21_l0_nodes() -> None:
             assert_l1(node_id)
 
 
-def test_assert_l1_rejects_both_l2_nodes() -> None:
+def test_assert_l1_rejects_l2_node() -> None:
     l2 = registry.l2_nodes()
     l2_ids = {node["id"] for node in l2}
-    assert len(l2) == 2
+    assert len(l2) == 1
     assert l2_ids == EXPECTED_L2_IDS
 
     for node_id in sorted(l2_ids):
@@ -98,10 +80,10 @@ def test_assert_l1_rejects_unknown_or_invalid_nodes(bad_node_id: object) -> None
         assert_l1(bad_node_id)  # type: ignore[arg-type]
 
 
-def test_assert_l1_allows_all_11_l1_nodes() -> None:
+def test_assert_l1_allows_all_5_l1_nodes() -> None:
     l1 = registry.l1_nodes()
     l1_ids = {node["id"] for node in l1}
-    assert len(l1) == 11
+    assert len(l1) == 5
     assert l1_ids == EXPECTED_L1_IDS
 
     for node_id in sorted(l1_ids):

@@ -261,6 +261,9 @@ def resolve_root(alias: str, repo_root: Path | str | None = None) -> Path:
 
     base = Path(repo_root).expanduser().resolve() if repo_root is not None else find_repo_root()
     roots = load_roots(repo_root=base)
-    if alias not in roots:
-        raise KeyError(f"Unknown root alias: {alias!r}")
-    return (base / roots[alias]).resolve()
+    if alias in roots:
+        return (base / roots[alias]).resolve()
+    for alt in (alias.replace("_", "-"), alias.replace("-", "_")):
+        if alt in roots:
+            return (base / roots[alt]).resolve()
+    raise KeyError(f"Unknown root alias: {alias!r}")

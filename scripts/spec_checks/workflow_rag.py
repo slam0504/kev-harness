@@ -9,7 +9,7 @@ import json
 import re
 from typing import Any, Sequence
 
-from kevh import registry
+from kevh import overlay, registry
 
 from spec_checks import _common
 
@@ -30,6 +30,19 @@ _REQUIRED_HEADING_KEYWORDS: tuple[str, ...] = (
     "中性",
 )
 
+_PUBLIC_ALIASES: tuple[str, ...] = (
+    "workflow",
+    "rag-harness",
+)
+
+_PRIVATE_ONLY_ALIASES: frozenset[str] = frozenset(
+    {
+        "spike06",
+        "ai-harness",
+        "private-modules",
+    }
+)
+
 _REQUIRED_ALIASES: tuple[str, ...] = (
     "workflow",
     "rag-harness",
@@ -44,7 +57,7 @@ _REQUIRED_WORKFLOW_L0_GATES: tuple[str, ...] = (
     "bdd-acceptance/tools/ac_trace.py",
 )
 
-_REQUIRED_NODE_TIERS: dict[str, str] = {
+_PUBLIC_NODE_TIERS: dict[str, str] = {
     "WF-01": "L1",
     "WF-02": "L0",
     "WF-03": "L1",
@@ -60,10 +73,15 @@ _REQUIRED_NODE_TIERS: dict[str, str] = {
     "WF-13": "L0",
     "WF-14": "L0",
     "WF-15": "L1",
+}
+
+_PRIVATE_NODE_TIERS: dict[str, str] = {
     "AH-01": "L0",
     "AH-05": "L1",
     "AH-10": "L2",
 }
+
+_REQUIRED_NODE_TIERS: dict[str, str] = {**_PUBLIC_NODE_TIERS, **_PRIVATE_NODE_TIERS}
 
 _REQUIRED_TOKENS: tuple[str, ...] = (
     "5 分鐘",
@@ -183,10 +201,14 @@ def _validate_ah05_json_file(
         return (meta, errors)
 
     if not target.is_file():
-        errors.append(
-            f"Referenced AH-05 raw RAG JSON evidence file does not exist: {rel_str!r}"
-        )
-        return (meta, errors)
+        ov_target = overlay.overlay_path(rel_str, repo_root=repo_root)
+        if ov_target is not None and ov_target.is_file():
+            target = ov_target
+        else:
+            errors.append(
+                f"Referenced AH-05 raw RAG JSON evidence file does not exist: {rel_str!r}"
+            )
+            return (meta, errors)
 
     raw_bytes = target.read_bytes()
     meta["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
@@ -789,19 +811,27 @@ def check(
     errors.extend(_common.check_exact_headings(text, _REQUIRED_EXACT_HEADINGS))
     errors.extend(_common.check_heading_keywords(text, _REQUIRED_HEADING_KEYWORDS))
 
+    private_active = overlay.is_private_mode(base_root)
+
     # 3. @alias/path references
     refs = _common.extract_alias_refs(text)
-    if not refs:
+    refs_to_validate = (
+        refs
+        if private_active
+        else [ref for ref in refs if ref.alias not in _PRIVATE_ONLY_ALIASES]
+    )
+    required_aliases = _REQUIRED_ALIASES if private_active else _PUBLIC_ALIASES
+    if not refs_to_validate:
         errors.append("Spec must contain at least one @alias/rel/path reference.")
     else:
-        errors.extend(_common.validate_alias_refs(refs, repo_root=base_root))
-        seen_aliases = {ref.alias for ref in refs}
-        for req_alias in _REQUIRED_ALIASES:
+        errors.extend(_common.validate_alias_refs(refs_to_validate, repo_root=base_root))
+        seen_aliases = {ref.alias for ref in refs_to_validate}
+        for req_alias in required_aliases:
             if req_alias not in seen_aliases:
                 errors.append(
                     f"Missing required root alias reference @{req_alias}/... in spec."
                 )
-        workflow_paths = {ref.rel_path for ref in refs if ref.alias == "workflow"}
+        workflow_paths = {ref.rel_path for ref in refs_to_validate if ref.alias == "workflow"}
         for gate_rel in _REQUIRED_WORKFLOW_L0_GATES:
             if gate_rel not in workflow_paths:
                 errors.append(
@@ -810,31 +840,46 @@ def check(
 
     # 4. Node ID registry and required node coverage
     node_ids = _common.extract_node_ids(text)
-    if not node_ids:
+    check_node_ids = (
+        node_ids
+        if private_active
+        else [nid for nid in node_ids if nid not in _PRIVATE_NODE_TIERS]
+    )
+    required_node_tiers = _REQUIRED_NODE_TIERS if private_active else _PUBLIC_NODE_TIERS
+    if not check_node_ids:
         errors.append("Spec must reference registered node IDs (WF/AH/GAS-NN).")
     else:
         errors.extend(
             _common.validate_node_ids(
-                node_ids, nodes_path=base_root / "config" / "nodes.json"
+                check_node_ids, nodes_path=base_root / "config" / "nodes.json"
             )
         )
         errors.extend(
             _common.validate_node_tiers(
-                _REQUIRED_NODE_TIERS,
+                required_node_tiers,
                 nodes_path=base_root / "config" / "nodes.json",
             )
         )
-        seen_nodes = set(node_ids)
-        for req_node in sorted(_REQUIRED_NODE_TIERS):
+        seen_nodes = set(check_node_ids)
+        for req_node in sorted(required_node_tiers):
             if req_node not in seen_nodes:
                 errors.append(f"Spec missing required node coverage: {req_node}")
 
-    # 5. AH-05 5,427-line RAG JSON: strictly require on-disk raw evidence file,
-    # exact 5,427 line count, and bound query provenance (M09 鎖 fence 裁示, limit=5).
-    raw_rag_json_evidence, raw_evidence_meta, ah05_errors = _verify_ah05_raw_evidence(
-        text, refs, repo_root=base_root
-    )
-    errors.extend(ah05_errors)
+    # 5. AH-05 5,427-line RAG JSON: strictly require on-disk raw evidence file in private mode;
+    # in public mode (not is_private_mode), explicitly skip/degrade private AH-05/spike06 evidence.
+    if private_active:
+        raw_rag_json_evidence, raw_evidence_meta, ah05_errors = _verify_ah05_raw_evidence(
+            text, refs, repo_root=base_root
+        )
+        errors.extend(ah05_errors)
+    else:
+        raw_rag_json_evidence = "SKIPPED_PUBLIC_MODE"
+        raw_evidence_meta = {
+            "path": None,
+            "line_count": None,
+            "sha256": None,
+            "index_fingerprint": None,
+        }
 
     # 6. Required contract tokens and thresholds
     for token in _REQUIRED_TOKENS:
@@ -859,8 +904,9 @@ def check(
         "ok": len(errors) == 0,
         "spec": SPEC_NAME,
         "doc_path": str(target_doc),
-        "refs_checked": len(refs),
-        "nodes_checked": len(node_ids),
+        "private_mode": private_active,
+        "refs_checked": len(refs_to_validate),
+        "nodes_checked": len(check_node_ids),
         "adapter_roles_checked": adapter_roles_checked,
         "raw_rag_json_evidence": raw_rag_json_evidence,
         "raw_rag_json_path": raw_evidence_meta["path"],

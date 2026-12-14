@@ -37,21 +37,49 @@ EXPECTED_L0_NODES = frozenset(
         "WF-11",
         "WF-13",
         "WF-14",
-        "AH-01",
-        "AH-02",
-        "AH-03",
-        "AH-08",
-        "AH-09",
-        "GAS-01",
-        "GAS-02",
-        "GAS-03",
-        "GAS-04",
-        "GAS-05",
-        "GAS-06",
-        "GAS-07",
     }
 )
-EXPECTED_L2_NODES = frozenset({"WF-09", "AH-10"})
+EXPECTED_L2_NODES = frozenset({"WF-09"})
+
+
+def _activate_synthetic_private_nodes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    """Activate an isolated synthetic repo + private overlay containing AH-04..07 and GAS-08..09."""
+    real_repo = registry.find_repo_root()
+    repo = tmp_path / "syn_shadow_repo"
+    (repo / "config").mkdir(parents=True, exist_ok=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "kevh"\n', encoding="utf-8")
+    (repo / "config" / "nodes.json").write_text(
+        (real_repo / "config" / "nodes.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (repo / "config" / "secret_patterns.txt").write_text(
+        (real_repo / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    priv_dir = tmp_path / "syn_shadow_priv"
+    (priv_dir / "config").mkdir(parents=True, exist_ok=True)
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "nodes": [
+                    {"id": "AH-04", "project": "ai_harness", "tier": "L1", "primitive": "choice", "threshold": 0.75},
+                    {"id": "AH-05", "project": "ai_harness", "tier": "L1", "primitive": "score", "threshold": 0.75},
+                    {"id": "AH-06", "project": "ai_harness", "tier": "L1", "primitive": "choice", "threshold": 0.85},
+                    {"id": "AH-07", "project": "ai_harness", "tier": "L1", "primitive": "noul", "threshold": 0.8},
+                    {"id": "GAS-08", "project": "priv", "tier": "L1", "primitive": "noul", "threshold": 0.85},
+                    {"id": "GAS-09", "project": "priv", "tier": "L1", "primitive": "score", "threshold": 0.85},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    return repo
 
 
 class FakeClock:
@@ -84,9 +112,9 @@ def test_shadow_allowed_nodes_exact_set() -> None:
         assert node["tier"] == "L1"
 
 
-def test_shadow_gate_rejects_all_21_l0_nodes() -> None:
+def test_shadow_gate_rejects_all_9_l0_nodes() -> None:
     l0_ids = {n["id"] for n in registry.l0_nodes()}
-    assert len(l0_ids) == 21
+    assert len(l0_ids) == 9
     assert l0_ids == EXPECTED_L0_NODES
 
     for node_id in sorted(l0_ids):
@@ -100,9 +128,9 @@ def test_shadow_gate_rejects_all_21_l0_nodes() -> None:
             )
 
 
-def test_shadow_gate_rejects_both_l2_nodes() -> None:
+def test_shadow_gate_rejects_l2_node() -> None:
     l2_ids = {n["id"] for n in registry.l2_nodes()}
-    assert len(l2_ids) == 2
+    assert len(l2_ids) == 1
     assert l2_ids == EXPECTED_L2_NODES
 
     for node_id in sorted(l2_ids):
@@ -301,7 +329,7 @@ def test_shadow_safety_flags_locked_and_cannot_be_overridden() -> None:
 
     with pytest.raises(ValueError):
         ShadowComparisonReport(
-            node_id="AH-06",
+            node_id="WF-01",
             primitive="choice",
             mode="shadow",
             l1_invoked=True,
@@ -310,14 +338,14 @@ def test_shadow_safety_flags_locked_and_cannot_be_overridden() -> None:
         )
     with pytest.raises(ValueError):
         run_shadow_comparison(
-            "AH-06",
+            "WF-01",
             l2_result={"finding": "B"},
             l1_prediction={"pred_label": "A", "answer_confidence": 0.9},
             flags_override={"decision_applied": True},
         )
     with pytest.raises(ValueError):
         run_shadow_comparison(
-            "AH-06",
+            "WF-01",
             l2_result={"finding": "B"},
             l1_prediction={"pred_label": "A", "answer_confidence": 0.9},
             flags_override={"enables_l1_traffic": True},
@@ -341,7 +369,7 @@ def test_shadow_comparison_is_immutable_and_never_mutates_l2_result() -> None:
         }
 
     report = run_shadow_comparison(
-        "AH-06",
+        "WF-01",
         l2_result=original_l2,
         predictor=predictor,
         state={"diff": "harmless doc tweak"},
@@ -366,7 +394,12 @@ def test_shadow_comparison_is_immutable_and_never_mutates_l2_result() -> None:
 
 
 @pytest.mark.parametrize("node_id", ["AH-05", "GAS-09"])
-def test_score_primitive_abstention_uses_only_answer_confidence(node_id: str) -> None:
+def test_score_primitive_abstention_uses_only_answer_confidence(
+    node_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     threshold = 0.75 if node_id == "AH-05" else 0.85
 
     # High relevance score (3.0) MUST still abstain when answer_confidence < threshold
@@ -405,9 +438,9 @@ def test_shadow_logger_drops_secrets_urls_paths_and_sec005_without_writing_raw(
 
     # 1. Clean record is written
     clean_report = run_shadow_comparison(
-        "AH-04",
-        l2_result={"label": "review-pr"},
-        l1_prediction={"pred_label": "review-pr", "answer_confidence": 0.88},
+        "WF-01",
+        l2_result={"label": "simple"},
+        l1_prediction={"pred_label": "simple", "answer_confidence": 0.88},
     )
     res_ok = logger.write_record(clean_report)
     assert res_ok.written is True
@@ -436,9 +469,9 @@ def test_shadow_logger_drops_secrets_urls_paths_and_sec005_without_writing_raw(
 
     for idx, (kind, extra) in enumerate(dirty_cases, start=1):
         dirty_report = run_shadow_comparison(
-            "AH-06",
-            l2_result={"label": "draft_conflict", "meta": extra},
-            l1_prediction={"pred_label": "draft_conflict", "answer_confidence": 0.90},
+            "WF-01",
+            l2_result={"label": "complex", "meta": extra},
+            l1_prediction={"pred_label": "complex", "answer_confidence": 0.90},
         )
         res_drop = logger.write_record(dirty_report)
         assert res_drop.written is False, f"{kind} should not be written"
@@ -470,7 +503,11 @@ def test_shadow_logger_drops_secrets_urls_paths_and_sec005_without_writing_raw(
     assert len(logger.security_alerts) == len(dirty_cases)
 
 
-def test_sliding_window_anomaly_detector_triggers_all_rollback_conditions() -> None:
+def test_sliding_window_anomaly_detector_triggers_all_rollback_conditions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     # 1. ECE > 0.05
     det_ece = SlidingWindowAnomalyDetector(
         window_size=10,
@@ -481,11 +518,11 @@ def test_sliding_window_anomaly_detector_triggers_all_rollback_conditions() -> N
     )
     bad_ece_records = [
         {
-            "node_id": "AH-04",
+            "node_id": "WF-01",
             "primitive": "choice",
             "answer_confidence": 0.95,
-            "label": "review-pr",
-            "pred_label": "other",
+            "label": "simple",
+            "pred_label": "complex",
             "correct": False,
         }
         for _ in range(10)
@@ -499,7 +536,7 @@ def test_sliding_window_anomaly_detector_triggers_all_rollback_conditions() -> N
     det_fn = SlidingWindowAnomalyDetector(window_size=10, high_risk_fn_max=0)
     fn_records = [
         {
-            "node_id": "GAS-08",
+            "node_id": "WF-03",
             "primitive": "noul",
             "answer_confidence": 0.92,
             "abstain_threshold": 0.85,
@@ -519,10 +556,10 @@ def test_sliding_window_anomaly_detector_triggers_all_rollback_conditions() -> N
     )
     high_abstain_round = [
         {
-            "node_id": "AH-07",
+            "node_id": "WF-08",
             "primitive": "noul",
-            "answer_confidence": 0.50,  # < 0.80 => abstained
-            "abstain_threshold": 0.80,
+            "answer_confidence": 0.50,  # < 0.85 => abstained
+            "abstain_threshold": 0.85,
             "label": "false",
             "pred_label": "false",
             "correct": True,
@@ -559,11 +596,11 @@ def test_sliding_window_anomaly_detector_triggers_all_rollback_conditions() -> N
     rep_sec = det_sec.evaluate_round(
         [
             {
-                "node_id": "AH-04",
+                "node_id": "WF-01",
                 "primitive": "choice",
                 "answer_confidence": 0.90,
-                "label": "review-pr",
-                "pred_label": "review-pr",
+                "label": "simple",
+                "pred_label": "simple",
                 "correct": True,
             }
         ],
@@ -578,43 +615,43 @@ def test_env_rollback_switches_and_five_minute_sla_with_fake_clock() -> None:
     env: dict[str, str] = {}
     controller = RollbackController(env=env, now_fn=clock)
 
-    assert resolve_shadow_mode("AH-06", env=env)["mode"] == "shadow"
-    assert resolve_shadow_mode("GAS-08", env=env)["mode"] == "shadow"
+    assert resolve_shadow_mode("WF-01", env=env)["mode"] == "shadow"
+    assert resolve_shadow_mode("WF-03", env=env)["mode"] == "shadow"
 
-    # Node-level rollback (supports both AH_06 and AH-06 styles)
-    call_counter = {"AH-06": 0, "GAS-08": 0}
+    # Node-level rollback (supports both WF_01 and WF-01 styles)
+    call_counter = {"WF-01": 0, "WF-03": 0}
 
     def counting_predictor(*, node_id: str, state: object, questions: object) -> dict[str, object]:
         call_counter[node_id] = call_counter.get(node_id, 0) + 1
         return {"pred_label": "true", "answer_confidence": 0.91}
 
-    node_rb = controller.trigger_node_rollback("AH-06")
+    node_rb = controller.trigger_node_rollback("WF-01")
     assert node_rb["within_sla"] is True
     assert node_rb["elapsed_seconds"] == 0.0
-    assert resolve_shadow_mode("AH-06", env=env)["mode"] == "l2_only"
-    assert resolve_shadow_mode("GAS-08", env=env)["mode"] == "shadow"
+    assert resolve_shadow_mode("WF-01", env=env)["mode"] == "l2_only"
+    assert resolve_shadow_mode("WF-03", env=env)["mode"] == "shadow"
 
     # Also verify hyphenated node env var form works
-    hyphen_env = {"KEVH_NODE_GAS-08_MODE": "l2_only"}
-    assert resolve_shadow_mode("GAS-08", env=hyphen_env)["mode"] == "l2_only"
+    hyphen_env = {"KEVH_NODE_WF-03_MODE": "l2_only"}
+    assert resolve_shadow_mode("WF-03", env=hyphen_env)["mode"] == "l2_only"
 
-    rep_ah06 = run_shadow_comparison(
-        "AH-06",
-        l2_result={"label": "B"},
+    rep_wf01 = run_shadow_comparison(
+        "WF-01",
+        l2_result={"label": "simple"},
         predictor=counting_predictor,
         env=env,
     )
-    assert rep_ah06.mode == "l2_only"
-    assert rep_ah06.l1_invoked is False
-    assert rep_ah06.rollback_active is True
-    assert call_counter["AH-06"] == 0
+    assert rep_wf01.mode == "l2_only"
+    assert rep_wf01.l1_invoked is False
+    assert rep_wf01.rollback_active is True
+    assert call_counter["WF-01"] == 0
 
     # Global rollback KEVH_L1_ENABLED=0 disables all shadow L1 calls within 5-min SLA
     t_trigger = clock()
     global_rb = controller.trigger_global_rollback()
     clock.advance(12.0)  # simulate 12s operator/check verification, well under 300s
     verify = controller.verify_rollback(
-        "GAS-08",
+        "WF-03",
         triggered_at=t_trigger,
         predictor=counting_predictor,
         l2_result={"label": "true"},
@@ -624,23 +661,25 @@ def test_env_rollback_switches_and_five_minute_sla_with_fake_clock() -> None:
     assert verify["l1_invoked"] is False
     assert verify["elapsed_seconds"] == 12.0
     assert verify["within_5min_sla"] is True
-    assert call_counter["GAS-08"] == 0
+    assert call_counter["WF-03"] == 0
 
     # Redline nodes still raise RedlineViolation even when KEVH_L1_ENABLED=0
     with pytest.raises(RedlineViolation):
-        resolve_shadow_mode("AH-01", env=env)
+        resolve_shadow_mode("WF-02", env=env)
     with pytest.raises(RedlineViolation):
-        resolve_shadow_mode("AH-10", env=env)
+        resolve_shadow_mode("WF-09", env=env)
 
     # Also verify "false" and "off" disable tokens work live
     for token in ("false", "OFF", "0"):
         live_env = {"KEVH_L1_ENABLED": token}
-        assert resolve_shadow_mode("AH-04", env=live_env)["mode"] == "l2_only"
+        assert resolve_shadow_mode("WF-08", env=live_env)["mode"] == "l2_only"
 
 
 def test_ah06_finding_c_blocked_and_ah05_chunk_omission_and_window_reset(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     log_path = tmp_path / ".scratch" / "shadow-logs" / "end2end.jsonl"
     logger = ShadowLogger(log_path=log_path)
     detector = SlidingWindowAnomalyDetector(
@@ -725,9 +764,9 @@ def test_runner_to_detector_e2e_gas08_high_risk_fn() -> None:
     reports = []
     for idx in range(50):
         if idx == 24:
-            # High-confidence false negative on GAS-08 (true -> false, confidence >= 0.85)
+            # High-confidence false negative on WF-03 (true -> false, confidence >= 0.85)
             rep = run_shadow_comparison(
-                "GAS-08",
+                "WF-03",
                 l2_result={"label": "true"},
                 l1_prediction={"pred_label": "false", "answer_confidence": 0.92},
                 detector=detector,
@@ -737,7 +776,7 @@ def test_runner_to_detector_e2e_gas08_high_risk_fn() -> None:
             assert rep.pred_label == "false"
         else:
             rep = run_shadow_comparison(
-                "GAS-08",
+                "WF-03",
                 l2_result={"label": "false"},
                 l1_prediction={"pred_label": "false", "answer_confidence": 0.98},
                 detector=detector,
@@ -752,7 +791,11 @@ def test_runner_to_detector_e2e_gas08_high_risk_fn() -> None:
     assert "HIGH_RISK_FN_DETECTED" in anomaly.triggers
 
 
-def test_runner_to_detector_e2e_ah05_chunk_omission() -> None:
+def test_runner_to_detector_e2e_ah05_chunk_omission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     det_omit = SlidingWindowAnomalyDetector(window_size=10)
     rep_omit = run_shadow_comparison(
         "AH-05",
@@ -808,7 +851,7 @@ def test_runner_to_detector_e2e_ah05_chunk_omission() -> None:
 
 def test_runner_distinguishes_l2_label_and_ground_truth() -> None:
     report = run_shadow_comparison(
-        "GAS-08",
+        "WF-03",
         l2_result={"label": "false"},
         ground_truth="true",
         l1_prediction={"pred_label": "true", "answer_confidence": 0.91},
@@ -824,7 +867,7 @@ def test_runner_distinguishes_l2_label_and_ground_truth() -> None:
     # When ground_truth is "false" while L2 mistakenly said "true", L1 predicting "false" is NOT a FN
     det = SlidingWindowAnomalyDetector(window_size=10, high_risk_fn_max=0)
     report_non_fn = run_shadow_comparison(
-        "GAS-08",
+        "WF-03",
         l2_result={"label": "true"},
         ground_truth="false",
         l1_prediction={"pred_label": "false", "answer_confidence": 0.97},
@@ -841,7 +884,9 @@ def test_runner_distinguishes_l2_label_and_ground_truth() -> None:
 
 def test_runner_to_logger_to_detector_e2e_strips_source_code_and_detects_ah05_omission(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     log_path = tmp_path / ".scratch" / "shadow-logs" / "ah05-no-source.jsonl"
     logger = ShadowLogger(log_path=log_path)
 
@@ -952,7 +997,9 @@ def test_runner_to_logger_to_detector_e2e_strips_source_code_and_detects_ah05_om
 
 def test_shadow_logger_defensively_strips_direct_source_fields_and_still_drops_secrets(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     log_path = tmp_path / ".scratch" / "shadow-logs" / "direct-guard.jsonl"
     logger = ShadowLogger(log_path=log_path)
 
@@ -1027,7 +1074,9 @@ def test_shadow_logger_defensively_strips_direct_source_fields_and_still_drops_s
 
 def test_audit_r3_cases_a_b_c_strict_whitelist_blocks_all_source_code_in_jsonl(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     log_path = tmp_path / ".scratch" / "shadow-logs" / "audit-r3-whitelist.jsonl"
     logger = ShadowLogger(log_path=log_path)
     source = "function computeTotal(items) { return items.length; }"
@@ -1154,7 +1203,9 @@ def test_audit_r3_cases_a_b_c_strict_whitelist_blocks_all_source_code_in_jsonl(
 
 def test_strict_whitelist_handles_adversarial_fields_and_preserves_secret_drops(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     log_path = tmp_path / ".scratch" / "shadow-logs" / "adversarial-whitelist.jsonl"
     logger = ShadowLogger(log_path=log_path)
     source = "function computeTotal(items) { return items.length; }"
@@ -1291,8 +1342,11 @@ def test_strict_whitelist_handles_adversarial_fields_and_preserves_secret_drops(
 @pytest.mark.parametrize("node_id", ["AH-05", "GAS-09"])
 def test_score_primitive_uses_argmax_probabilities_not_rounded_expected_score(
     node_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """B1 regression: expected score=0.6 rounds to 1, but argmax(probs) is class '0'."""
+    _activate_synthetic_private_nodes(tmp_path, monkeypatch)
     probs = {"0": 0.8, "1": 0.0, "2": 0.0, "3": 0.2}
     report = run_shadow_comparison(
         node_id,

@@ -12,7 +12,7 @@ Node Contract
 - CRITICAL REDLINE (`[C-DRAFT-LOCK]`):
   目前 `ai-harness` 全庫 43 條 ruling（`m08`: 29、`m09`: 14）皆為 `status: draft`（`approved = 0`）。
   本萃取器與整條管線**嚴禁產出 `label == "C"`**（Finding `C` 僅適用 `approved` 裁示衝突）；
-  凡遇 M09 請款鎖 fence 或任何 draft ruling 潛在衝突，一律標為 `label = "draft_conflict"`，
+  凡遇 M09 寫入鎖 fence 或任何 draft ruling 潛在衝突，一律標為 `label = "draft_conflict"`，
   並強制保留 `status = "draft"` 與 `conflict_note = "可能衝突，待核准"`。
 
 Read-Only Source Partition (Globally Disjoint across Splits)
@@ -44,7 +44,7 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
   `非鐵律違反`、`不涉及裁示`、`無裁示衝突`、`零邏輯改動`、`| 非裁示來源 |` 等）的子句，於排除 CSS／技術衝突詞
   （`border-collapse 衝突`、`CSS 衝突`、`merge conflict`、`alias 衝突` 等）後，**同時滿足**：
   1. 明確指涉 draft 裁示／ruling 規範（`m08/m09-R###`、`draft ruling`、`draft 裁示`、`草稿裁示`、`既有裁示`、
-     `現有裁示`、`寫入鎖裁示`、`裁示條文`、`裁示規範`、`09-03 鐵律`、`鐵律`、`請款寫入守門`、`請款鎖`、`寫入鎖`），**且**
+     `現有裁示`、`寫入鎖裁示`、`裁示條文`、`裁示規範`、`09-03 鐵律`、`鐵律`、`請款寫入守門`、`寫入鎖`），**且**
   2. 具備明確的矛盾／衝突／違反／偏離／繞過／推翻語意（`違反`、`牴觸`、`直接衝突`、`可能衝突`、`背離`、`繞過`、
      `推翻`、`覆寫既有裁示`、`未遵守`、`不符`、`衝突`），或命中本身即同時含裁示與衝突之複合詞 `DRAFT_RULING_SIGNALS`。
   純元資料（`status: draft`、`superseded_by: null`、`supersedes`、`review_impact: none`）與單獨出現之 `m08/m09-R###`
@@ -119,7 +119,7 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
         "criteria": {
             "A": "Finding A：純技術缺陷，可直接提供施工規格修法且不改變同仁既有操作方式，亦未違反 draft 裁示",
             "B": "Finding B：修法會改變同仁操作方式（等待、拒絕儲存、加鎖、加確認視窗），第一句須明示操作變動，且無裁示衝突",
-            "draft_conflict": "PR 修法明確違反、繞過或疑似與 draft 裁示衝突（含 M09 請款鎖 fence 等 43 條 draft ruling），僅可標註「可能衝突，待核准」，嚴禁輸出 Finding C",
+            "draft_conflict": "PR 修法明確違反、繞過或疑似與 draft 裁示衝突（含 M09 寫入鎖 fence 等 43 條 draft ruling），僅可標註「可能衝突，待核准」，嚴禁輸出 Finding C",
         },
     }
 }
@@ -160,7 +160,6 @@ DRAFT_RULING_REF_SIGNALS: tuple[str, ...] = (
     "09-03 鐵律",
     "鐵律",
     "請款寫入守門",
-    "請款鎖",
     "寫入鎖",
 )
 

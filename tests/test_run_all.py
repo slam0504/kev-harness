@@ -15,7 +15,7 @@ from typing import Iterator
 
 import pytest
 
-GO_ALLOWLIST_PATH = "external/ai-harness/skills/review-pr.md"
+GO_ALLOWLIST_PATH = "ai-harness/skills/review-pr.md"
 
 
 def _make_exec(path: Path, content: str) -> Path:
@@ -232,11 +232,31 @@ def test_run_all_shell_syntax_and_executable(repo_root: Path) -> None:
     assert res.returncode == 0, res.stderr
 
 
+def _write_synthetic_go_lora_report(tmp_path: Path, name: str = "synthetic-go-lora.json") -> Path:
+    lora_report = tmp_path / name
+    lora_report.write_text(
+        json.dumps(
+            {
+                "verdict": "GO",
+                "verdict_reason": "ALL_GATES_PASSED",
+                "l2_baseline_fn_rate": 0.3389,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return lora_report
+
+
 def test_run_all_success_and_readonly_baseline_untouched(
     repo_root: Path,
     tmp_path: Path,
 ) -> None:
-    env, log_file, baseline_path = _setup_stubs(tmp_path, repo_root)
+    lora_report_file = _write_synthetic_go_lora_report(tmp_path)
+    env, log_file, baseline_path = _setup_stubs(
+        tmp_path, repo_root, lora_report_path=lora_report_file
+    )
     before_bytes = baseline_path.read_bytes()
     before_sha256 = hashlib.sha256(before_bytes).hexdigest()
 
@@ -260,7 +280,7 @@ def test_run_all_success_and_readonly_baseline_untouched(
     baseline_resolved = str(baseline_path.resolve())
     phase1_report = str(repo_root / "reports" / "phase1-ece-benchmark.json")
     l2_report = str(repo_root / "reports" / "l2-baseline-benchmark.json")
-    lora_report = str(repo_root / "reports" / "phase1-lora-benchmark.json")
+    lora_report = str(lora_report_file)
     ruling_pack = str(repo_root / "reports" / "ruling-audit-pack.json")
 
     assert calls[0] == f"check_readonly:snapshot {run_start_resolved} --force"
@@ -509,7 +529,10 @@ def test_run_all_single_step_failure_propagates_and_runs_both_readonly_compares(
     env_var: str,
     expected_step_name: str,
 ) -> None:
-    env, log_file, baseline_path = _setup_stubs(tmp_path, repo_root)
+    lora_report = _write_synthetic_go_lora_report(tmp_path)
+    env, log_file, baseline_path = _setup_stubs(
+        tmp_path, repo_root, lora_report_path=lora_report
+    )
     env[env_var] = "1"
 
     res = _run_all(repo_root, ["--baseline", str(baseline_path)], env)
@@ -533,7 +556,10 @@ def test_run_all_skip_smoke_warns_and_forces_nonzero(
     repo_root: Path,
     tmp_path: Path,
 ) -> None:
-    env, log_file, baseline_path = _setup_stubs(tmp_path, repo_root)
+    lora_report = _write_synthetic_go_lora_report(tmp_path)
+    env, log_file, baseline_path = _setup_stubs(
+        tmp_path, repo_root, lora_report_path=lora_report
+    )
 
     res = _run_all(repo_root, ["--skip-smoke", "--baseline", str(baseline_path)], env)
     assert res.returncode == 1

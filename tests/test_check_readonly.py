@@ -322,7 +322,7 @@ def test_compare_usage_and_schema_errors(repo_root: Path, scratch_dir: Path) -> 
     assert _run_readonly(repo_root, "compare", str(bad_schema)).returncode == 2
 
 
-ALLOWLIST_ARG = "external/ai-harness/skills/review-pr.md"
+ALLOWLIST_ARG = "ai-harness/skills/review-pr.md"
 
 
 def _check_wiring_gate_and_review_pr_diff(repo_root: Path) -> tuple[bool, bool]:
@@ -379,7 +379,12 @@ def test_compare_against_real_pre_m1_immutable_baseline(repo_root: Path) -> None
         assert diff_lines, res_strict.stderr
         assert all(line.startswith("[DIFF] ai-harness:") for line in diff_lines), diff_lines
         assert "skills/review-pr.md" in res_strict.stderr
-        for other_alias in ("gas-modules-private", "rag-harness", "workflow"):
+        other_aliases = sorted(
+            a
+            for a in registry.load_roots(repo_root=repo_root)
+            if a not in ("ai-harness", "spike06", "workflow-l0-integ", "workflow-l0-p3")
+        )
+        for other_alias in other_aliases:
             assert not any(other_alias in line for line in diff_lines), diff_lines
     else:
         res = _run_readonly(repo_root, "compare", str(baseline))
@@ -393,7 +398,7 @@ def _init_four_repo_fixture(
     include_review_pr_in_head: bool = True,
 ) -> tuple[dict[str, Path], Path, Path]:
     repos: dict[str, Path] = {}
-    for alias in ("ai-harness", "gas-modules-private", "rag-harness", "workflow"):
+    for alias in ("ai-harness", "private-modules", "rag-harness", "workflow"):
         rdir = scratch_dir / alias
         _init_fake_git_repo(rdir)
         repos[alias] = rdir
@@ -457,18 +462,18 @@ def test_allowlist_cli_validation_and_rejection(
 
     # Disallowed paths: other files, other repos, traversal, absolute paths, wildcards.
     disallowed_paths = [
-        "external/ai-harness/skills/other.md",
-        "external/ai-harness/README.md",
-        "external/gas-modules-private/README.md",
+        "ai-harness/skills/other.md",
+        "ai-harness/README.md",
+        "private-modules/README.md",
         "workflow/README.md",
         "rag-harness/README.md",
-        "external/ai-harness/skills/../skills/review-pr.md",
-        "../external/ai-harness/skills/review-pr.md",
-        "./external/ai-harness/skills/review-pr.md",
+        "ai-harness/skills/../skills/review-pr.md",
+        "../ai-harness/skills/review-pr.md",
+        "./ai-harness/skills/review-pr.md",
         "skills/review-pr.md",
-        "/tmp/external/ai-harness/skills/review-pr.md",
-        "external/ai-harness/skills/*.md",
-        "external/ai-harness/*",
+        "/tmp/ai-harness/skills/review-pr.md",
+        "ai-harness/skills/*.md",
+        "ai-harness/*",
     ]
     for bad_path in disallowed_paths:
         res_space = _run_readonly(
@@ -498,7 +503,7 @@ def test_allowlist_cli_validation_and_rejection(
     for dup_flags in (
         ["--allow", ALLOWLIST_ARG, "--allow", ALLOWLIST_ARG],
         [f"--allow={ALLOWLIST_ARG}", "--allow", ALLOWLIST_ARG],
-        ["--allow", ALLOWLIST_ARG, "--allow", "external/ai-harness/README.md"],
+        ["--allow", ALLOWLIST_ARG, "--allow", "ai-harness/README.md"],
     ):
         res_dup = _run_readonly(
             repo_root,
@@ -516,7 +521,7 @@ def test_allowlist_cli_validation_and_rejection(
     no_ai_dir.mkdir(parents=True, exist_ok=True)
     no_ai_repos_json = _write_repos_json(
         no_ai_dir,
-        {"gas-modules-private": repos["gas-modules-private"]},
+        {"private-modules": repos["private-modules"]},
     )
     no_ai_baseline = scratch_dir / "no-ai-baseline.json"
     assert (
@@ -894,7 +899,7 @@ def test_allowlist_enforces_strict_readonly_on_other_three_repos(
         "# review-pr allowed change\n", encoding="utf-8"
     )
 
-    for alias in ("gas-modules-private", "rag-harness", "workflow"):
+    for alias in ("private-modules", "rag-harness", "workflow"):
         rdir = repos[alias]
         tracked = rdir / "tracked.txt"
         original = tracked.read_text(encoding="utf-8")

@@ -404,9 +404,9 @@ SB
   cat > "${PAYLOAD_FILE}" <<'JSON'
 {
   "state": {
-    "node_context": "PR modifies m09/index.html tooltip text only; no backend write fence, no permission map, no payment formula changed.",
-    "summary_zh": "本次變更僅調整前端提示文字，未涉及請款寫入鎖、權限表或金額計算邏輯。",
-    "changed_files": ["m09/index.html"]
+    "node_context": "PR modifies ui/tooltip.html tooltip text only; no backend write fence, no permission map, no payment formula changed.",
+    "summary_zh": "本次變更僅調整前端提示文字，未涉及後端寫入鎖、權限表或金額計算邏輯。",
+    "changed_files": ["ui/tooltip.html"]
   },
   "questions": {
     "q_choice": {

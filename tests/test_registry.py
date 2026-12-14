@@ -24,28 +24,30 @@ from kevh import (
     tier_of,
 )
 
+EXPECTED_L0_IDS = {
+    "WF-02",
+    "WF-04",
+    "WF-05",
+    "WF-06",
+    "WF-07",
+    "WF-10",
+    "WF-11",
+    "WF-13",
+    "WF-14",
+}
 EXPECTED_L1_IDS = {
     "WF-01",
     "WF-03",
     "WF-08",
     "WF-12",
     "WF-15",
-    "AH-04",
-    "AH-05",
-    "AH-06",
-    "AH-07",
-    "GAS-08",
-    "GAS-09",
 }
-EXPECTED_L2_IDS = {"WF-09", "AH-10"}
+EXPECTED_L2_IDS = {"WF-09"}
 EXPECTED_ROOT_ALIASES = {
-    "spike06",
     "workflow",
     "workflow-l0-integ",
     "workflow-l0-p3",
     "rag-harness",
-    "ai-harness",
-    "gas-modules-private",
 }
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -56,15 +58,16 @@ def test_node_tier_counts_and_exact_sets() -> None:
     l1 = l1_nodes(all_nodes)
     l2 = l2_nodes(all_nodes)
 
-    assert len(all_nodes) == 34
-    assert len(l0) == 21
-    assert len(l1) == 11
-    assert len(l2) == 2
+    assert len(all_nodes) == 15
+    assert len(l0) == 9
+    assert len(l1) == 5
+    assert len(l2) == 1
 
     l1_ids = {n["id"] for n in l1}
     l2_ids = {n["id"] for n in l2}
     l0_ids = {n["id"] for n in l0}
 
+    assert l0_ids == EXPECTED_L0_IDS
     assert l1_ids == EXPECTED_L1_IDS
     assert l2_ids == EXPECTED_L2_IDS
     assert l0_ids.isdisjoint(l1_ids)
@@ -76,29 +79,28 @@ def test_tier_of_and_node_by_id() -> None:
     assert tier_of("WF-01") == "L1"
     assert tier_of("WF-02") == "L0"
     assert tier_of("WF-09") == "L2"
-    assert tier_of("AH-10") == "L2"
+    assert tier_of("AH-10") is None
     assert tier_of("UNKNOWN-99") is None
 
-    ah05 = node_by_id("AH-05")
-    assert ah05 is not None
-    assert ah05["primitive"] == "score"
-    assert ah05["threshold"] == 0.75
+    wf01 = node_by_id("WF-01")
+    assert wf01 is not None
+    assert wf01["primitive"] == "choice"
+    assert wf01["threshold"] == 0.85
+    assert node_by_id("AH-05") is None
     assert node_by_id("UNKNOWN-99") is None
 
 
 def test_nodes_have_valid_source_sha256_matching_routing_matrix(repo_root: Path) -> None:
     raw = json.loads((repo_root / "config" / "nodes.json").read_text(encoding="utf-8"))
     assert raw["schema_version"] == 1
-    assert raw["source_ref"] == "@spike06/data/routing_matrix.json"
+    assert raw["source_ref"] == "config/nodes.json"
     assert HEX64_RE.match(raw["source_sha256"])
 
-    spike06_root = resolve_root("spike06", repo_root=repo_root)
-    matrix_path = spike06_root / "data" / "routing_matrix.json"
-    assert matrix_path.is_file()
-    expected_sha = hashlib.sha256(matrix_path.read_bytes()).hexdigest()
-    assert raw["source_sha256"] == expected_sha
+    expected_sha = raw["source_sha256"]
+    assert len(raw["nodes"]) == 15
 
     for node in raw["nodes"]:
+        assert str(node["id"]).startswith("WF-")
         assert HEX64_RE.match(node["source_sha256"])
         assert node["source_sha256"] == expected_sha
         assert node["tier"] in {"L0", "L1", "L2"}
@@ -127,7 +129,7 @@ def test_roots_have_no_users_prefix_and_resolve(
     assert users_prefix not in raw_text
 
     roots = load_roots(roots_file)
-    assert len(roots) == 7
+    assert len(roots) == 4
     assert set(roots.keys()) == EXPECTED_ROOT_ALIASES
     for alias, rel_path in roots.items():
         assert not os.path.isabs(rel_path)

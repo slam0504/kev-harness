@@ -141,7 +141,7 @@
 - `@workflow/teamwork-workflow/skill/scripts/l0-audit-gates.py:890-1407`（`WF-11`、`WF-13`）
 - `@workflow/teamwork-workflow/skill/scripts/check-artifacts.sh:493-710`（`WF-07`）
 - `@workflow/bdd-acceptance/tools/ac_trace.py:1180-1240`
-- `@gas-modules-private/m09/程式碼.js:23816-23857`（中文檔名有效路徑與行號回歸驗證）
+- `@workflow/locales/zh-TW.sh:1-20`（正體中文語系檔有效路徑與行號回歸驗證）
 - L1 節點：`WF-01`、`WF-03`、`WF-08`、`WF-12`、`WF-15`；L2 節點：`WF-09`、`AH-10`。
 
 ## AH-05 5,427 行 RAG JSON 展平裁剪管線

@@ -5,6 +5,10 @@ These tests do not require downloaded Kev or Laya model weights.
 
 from __future__ import annotations
 
+import copy
+from decimal import Decimal
+from fractions import Fraction
+import hashlib
 import io
 import json
 import os
@@ -16,6 +20,8 @@ from typing import Any
 import urllib.error
 
 import pytest
+
+from kevh import registry
 
 from kevh.clients import (
     HYBRID_ISOLATION_NOTE,
@@ -802,6 +808,280 @@ def test_serve_kev_script_run_override_and_bash32_compat(repo_root: Path, tmp_pa
     assert "not found" in missing_res.stderr.lower() or "directory" in missing_res.stderr.lower()
 
 
+def _build_synthetic_ece_bins(total_count: int, target_ece: float, n_bins: int = 10) -> list[dict[str, Any]]:
+    ece_dec = Decimal(str(target_ece))
+    correct_count = total_count
+    avg_conf_dec = max(Decimal(0), min(Decimal(1), Decimal(1) - ece_dec))
+    conf_sum_dec = avg_conf_dec * Decimal(total_count)
+    conf_sum_frac = Fraction(conf_sum_dec)
+    corr_frac = Fraction(correct_count)
+    cnt_frac = Fraction(total_count)
+    gap_frac = abs(conf_sum_frac - corr_frac) / cnt_frac
+    target_bin = min(n_bins - 1, max(0, int(avg_conf_dec * Decimal(n_bins))))
+
+    bins_out: list[dict[str, Any]] = []
+    for i in range(n_bins):
+        lower = round(i / n_bins, 6)
+        upper = round((i + 1) / n_bins, 6)
+        if i == target_bin:
+            bins_out.append(
+                {
+                    "index": i,
+                    "lower": lower,
+                    "upper": upper,
+                    "count": total_count,
+                    "correct_count": correct_count,
+                    "confidence_sum": format(conf_sum_dec, "f"),
+                    "avg_confidence": float(conf_sum_frac / cnt_frac),
+                    "accuracy": float(corr_frac / cnt_frac),
+                    "gap": float(gap_frac),
+                }
+            )
+        else:
+            bins_out.append(
+                {
+                    "index": i,
+                    "lower": lower,
+                    "upper": upper,
+                    "count": 0,
+                    "correct_count": 0,
+                    "confidence_sum": "0",
+                    "avg_confidence": None,
+                    "accuracy": None,
+                    "gap": 0.0,
+                }
+            )
+    return bins_out
+
+
+def _build_synthetic_serve_reports(
+    *,
+    golden_path: Path,
+    checkpoint_id: str,
+    temperature: float = 1.14605,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    golden_bytes = golden_path.read_bytes()
+    golden_sha = hashlib.sha256(golden_bytes).hexdigest()
+    golden_count = sum(1 for ln in golden_bytes.decode("utf-8").splitlines() if ln.strip())
+    l1_nodes = registry.l1_nodes()
+    thresholds = copy.deepcopy(registry.load_thresholds())
+
+    base_cnt = golden_count // len(l1_nodes)
+    counts = [base_cnt] * len(l1_nodes)
+    counts[0] += golden_count - sum(counts)
+
+    hrp_cnt = min(golden_count, 100)
+    l2_fn_cnt = 6
+    l2_fn_rate = float(Fraction(l2_fn_cnt, hrp_cnt))
+    l2_per_node: dict[str, Any] = {}
+    l2_details: list[dict[str, Any]] = []
+    hrp_rem = hrp_cnt
+    fn_rem = l2_fn_cnt
+    sidx = 0
+    for idx, (node, cnt) in enumerate(zip(l1_nodes, counts)):
+        nid = str(node["id"])
+        prim = str(node["primitive"])
+        is_last = idx == len(l1_nodes) - 1
+        npos = hrp_rem if is_last else min(cnt, hrp_rem // max(1, len(l1_nodes) - idx))
+        hrp_rem -= npos
+        nfn = fn_rem if is_last else min(npos, fn_rem // max(1, len(l1_nodes) - idx))
+        fn_rem -= nfn
+        corr = max(0, cnt - nfn)
+        l2_per_node[nid] = {
+            "count": cnt,
+            "primitive": prim,
+            "correct_count": corr,
+            "accuracy": float(Fraction(corr, cnt)),
+            "high_risk_positive_count": npos,
+            "fn_count": nfn,
+            "fn_rate": float(Fraction(nfn, npos)) if npos > 0 else 0.0,
+            "parse_failures": 0,
+        }
+        for _ in range(nfn):
+            sidx += 1
+            l2_details.append(
+                {
+                    "sample_id": f"G-{nid}-{sidx:03d}",
+                    "node_id": nid,
+                    "primitive": prim,
+                    "label": "true",
+                    "pred_label": "false",
+                    "parse_failed": False,
+                    "reason": "synthetic fn",
+                    "source_ref": "synthetic",
+                }
+            )
+    l2_rep: dict[str, Any] = {
+        "schema_version": 1,
+        "report_type": "l2_baseline",
+        "executor": "claude",
+        "executor_command": ["claude", "-p", "--output-format", "text"],
+        "input_path": "data/golden/all.jsonl",
+        "input_sha256": golden_sha,
+        "secret_scan_passed": True,
+        "secret_scan_findings_count": 0,
+        "n": golden_count,
+        "evaluated_count": golden_count,
+        "parse_failures": 0,
+        "parse_failure_sample_ids": [],
+        "correct_count": sum(v["correct_count"] for v in l2_per_node.values()),
+        "overall_accuracy": float(
+            Fraction(sum(v["correct_count"] for v in l2_per_node.values()), golden_count)
+        ),
+        "high_risk_positive_count": hrp_cnt,
+        "fn_count": l2_fn_cnt,
+        "l2_baseline_fn_rate": l2_fn_rate,
+        "per_node": l2_per_node,
+        "high_risk_fn_details": l2_details,
+    }
+
+    abstain_rate = 0.20
+    fn_rate = 0.03
+    ece_cal = 0.04
+    curve = []
+    for tau, target_rate in (
+        (0.75, 0.16),
+        (0.775, 0.18),
+        (0.80, abstain_rate),
+        (0.825, 0.22),
+        (0.85, 0.24),
+    ):
+        abstained_cnt = max(0, min(golden_count, int(round(golden_count * target_rate))))
+        covered_cnt = golden_count - abstained_cnt
+        fn_cnt = max(0, min(hrp_cnt, covered_cnt, int(round(hrp_cnt * fn_rate))))
+        curve.append(
+            {
+                "threshold": tau,
+                "confidence_field": "answer_confidence",
+                "total_count": golden_count,
+                "covered_count": covered_cnt,
+                "abstained_count": abstained_cnt,
+                "abstain_rate": abstained_cnt / golden_count,
+                "coverage": covered_cnt / golden_count,
+                "covered_accuracy": 0.90 if covered_cnt > 0 else None,
+                "high_risk_positive_count": hrp_cnt,
+                "fn_count": fn_cnt,
+                "false_negative_rate": fn_cnt / hrp_cnt,
+            }
+        )
+    op_abstain = curve[2]["abstain_rate"]
+    op_fn = curve[2]["false_negative_rate"]
+
+    per_node = {
+        str(node["id"]): {
+            "count": cnt,
+            "primitive": str(node["primitive"]),
+            "node_threshold": float(node["threshold"]),
+            "accuracy": 0.85,
+            "ece_raw": 0.08,
+            "ece_calibrated": ece_cal,
+            "abstain_rate_at_node_threshold": op_abstain,
+            "covered_accuracy_at_node_threshold": 0.90,
+            "false_negative_rate_at_node_threshold": op_fn,
+            "latency_p50_ms": 20.0,
+            "latency_p95_ms": 40.0,
+        }
+        for node, cnt in zip(l1_nodes, counts)
+    }
+
+    model_entry: dict[str, Any] = {
+        "model": "kev-4b",
+        "backend": "synthetic",
+        "isolation_mode": "one_question_per_request",
+        "sample_count": golden_count,
+        "val_sample_count": 60,
+        "confidence_field": "answer_confidence",
+        "accuracy_raw": 0.85,
+        "accuracy_calibrated": 0.85,
+        "ece_raw": 0.09,
+        "ece_raw_bins": _build_synthetic_ece_bins(golden_count, 0.09),
+        "ece_calibrated": ece_cal,
+        "ece_calibrated_bins": _build_synthetic_ece_bins(golden_count, ece_cal),
+        "temperature": temperature,
+        "temperature_fit": {"fitted_split": "val", "sample_count": 60},
+        "latency_ms": {"p50": 25.0, "p95": 55.0, "mean": 30.0, "min": 10.0, "max": 80.0},
+        "peak_unified_memory_mb": 512.0,
+        "operating_threshold": 0.80,
+        "abstain_curve": curve,
+        "abstain_rate": op_abstain,
+        "false_negative_rate": op_fn,
+        "l2_baseline_fn_rate": l2_fn_rate,
+        "verdict": "GO",
+        "verdict_reason": "ALL_GATES_PASSED",
+        "per_node": per_node,
+    }
+    go_rep: dict[str, Any] = {
+        "schema_version": 1,
+        "report_mode": "single_model",
+        "model": "kev-4b",
+        "checkpoint_id": checkpoint_id,
+        "generated_at_utc": "2026-12-14T00:00:00Z",
+        "offline_mode": True,
+        "offline_proof": {
+            "mode": "sandbox_exec_and_lsof_audit",
+            "hf_hub_offline": True,
+            "transformers_offline": True,
+            "sandbox_strict_laya": False,
+            "sandbox_loopback_kev": True,
+            "lsof_checks_passed": 2,
+            "outbound_sockets_detected": 0,
+            "per_model_proof": {
+                "kev-4b": {
+                    "enforcement": "sandbox_exec_loopback_and_lsof",
+                    "sandbox_profile": "loopback_only",
+                    "sandbox_enforced": True,
+                    "lsof_checks_passed": 2,
+                    "outbound_sockets_detected": 0,
+                }
+            },
+        },
+        "enables_l1_traffic": False,
+        "dataset": {
+            "val_path": "data/public/val.jsonl",
+            "golden_path": "data/golden/all.jsonl",
+            "val_count": 60,
+            "golden_count": golden_count,
+            "l1_node_count": len(l1_nodes),
+            "l1_nodes": sorted(str(n["id"]) for n in l1_nodes),
+        },
+        "thresholds_used": thresholds,
+        "verdict": "GO",
+        "verdict_reason": "ALL_GATES_PASSED",
+        "ece_calibrated": ece_cal,
+        "abstain_rate": op_abstain,
+        "fn_rate": op_fn,
+        "l2_baseline_fn_rate": l2_fn_rate,
+        "l2_baseline_source": {
+            "path": "reports/l2-baseline-benchmark.json",
+            "input_sha256": golden_sha,
+            "executor": "claude",
+            "n": golden_count,
+        },
+        "env": {
+            "machine_model": "MacBookPro18,2",
+            "cpu_brand": "Apple M1 Max",
+            "total_memory_gb": 64.0,
+            "os_version": "macOS 15",
+            "python_version": "3.13.0",
+        },
+        "disclosures": {
+            "a3_rule_derived_labels": "A3 disclosure: synthetic test labels.",
+            "a4_l2_baseline": {
+                "assumption_id": "A4",
+                "source_ref": "reports/l2-baseline-benchmark.json",
+                "assumptions_status": "VERIFIED_EMPIRICAL_GOLDEN_L2",
+                "empirical_golden_l2_available": True,
+                "l2_baseline_fn_rate": l2_fn_rate,
+                "note": f"Empirical L2 baseline measured on {golden_count} golden samples.",
+            },
+            "memory_measurement_limitation": "RSS polling lower bound limitation.",
+            "score_confidence_contract": "score and answer_confidence strictly separated.",
+        },
+        "models": {"kev-4b": model_entry},
+    }
+    return l2_rep, go_rep
+
+
 def test_serve_kev_resolve_kev_temperature_and_export(
     repo_root: Path,
     tmp_path: Path,
@@ -820,18 +1100,23 @@ def test_serve_kev_resolve_kev_temperature_and_export(
     # Wire real verification dependencies into fake_repo so verify_report_dict() runs end-to-end
     (fake_repo / "src").symlink_to(repo_root / "src")
     (fake_repo / "config").symlink_to(repo_root / "config")
-    (fake_repo / "data").symlink_to(repo_root / "data")
+    golden_dir = fake_repo / "data" / "golden"
+    golden_dir.mkdir(parents=True, exist_ok=True)
+    golden_path = golden_dir / "all.jsonl"
+    shutil.copy2(repo_root / "data" / "public" / "all.jsonl", golden_path)
     fake_scripts = fake_repo / "scripts"
     fake_scripts.mkdir(parents=True, exist_ok=True)
     (fake_scripts / "verify_benchmark.py").symlink_to(repo_root / "scripts" / "verify_benchmark.py")
 
+    l2_rep, real_go_bench = _build_synthetic_serve_reports(
+        golden_path=golden_path,
+        checkpoint_id=".scratch/lora/checkpoints/kev-4b-r16",
+        temperature=1.14605,
+    )
     reports_dir = fake_repo / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
-    (reports_dir / "l2-baseline-benchmark.json").symlink_to(
-        repo_root / "reports" / "l2-baseline-benchmark.json"
-    )
-    real_go_bench = json.loads(
-        (repo_root / "reports" / "phase1-lora-benchmark.json").read_text(encoding="utf-8")
+    (reports_dir / "l2-baseline-benchmark.json").write_text(
+        json.dumps(l2_rep, indent=2), encoding="utf-8"
     )
     (reports_dir / "phase1-lora-benchmark.json").write_text(
         json.dumps(real_go_bench, indent=2), encoding="utf-8"
