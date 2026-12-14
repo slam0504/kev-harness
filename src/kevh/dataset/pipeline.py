@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from kevh import redline, registry, secrets
+from kevh import overlay, redline, registry, secrets
 from kevh.dataset.extractors import EXTRACTORS_BY_NODE_ID, L1_EXTRACTOR_MODULES
 from kevh.dataset.leakage import DEFAULT_NEAR_DUP_THRESHOLD, DEFAULT_SHINGLE_K, check_all_leakage
 from kevh.dataset.schema import (
@@ -429,7 +429,18 @@ def build_dataset(
 ) -> dict[str, Any]:
     """Build golden/train/val JSONL files and validation report atomically & idempotently."""
     base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
-    out_root = base_root if output_root is None else Path(output_root).resolve()
+    if output_root is not None:
+        out_root = Path(output_root).resolve()
+    else:
+        pdir = overlay.private_dir(base_root)
+        if (
+            not (base_root / "data" / "golden" / "all.jsonl").is_file()
+            and pdir is not None
+            and (pdir / "data" / "golden" / "all.jsonl").is_file()
+        ):
+            out_root = pdir
+        else:
+            out_root = base_root
     resolved_cache = (
         cache_path
         if cache_path is not None
@@ -525,7 +536,18 @@ def check_dataset(
 ) -> dict[str, Any]:
     """Verify existing on-disk JSONL datasets and report without modifying any files."""
     base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
-    out_root = base_root if output_root is None else Path(output_root).resolve()
+    if output_root is not None:
+        out_root = Path(output_root).resolve()
+    else:
+        pdir = overlay.private_dir(base_root)
+        if (
+            not (base_root / "data" / "golden" / "all.jsonl").is_file()
+            and pdir is not None
+            and (pdir / "data" / "golden" / "all.jsonl").is_file()
+        ):
+            out_root = pdir
+        else:
+            out_root = base_root
 
     l1_nodes_by_id = load_l1_nodes_by_id(base_root)
     active_modules = _resolve_active_extractor_modules(l1_nodes_by_id)

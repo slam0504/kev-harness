@@ -71,7 +71,20 @@ def _invoke_check(
     accepts_kwargs = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
-    kwargs: dict[str, Any] = {"doc_path": doc_path}
+    effective_doc_path = doc_path
+    if effective_doc_path is None:
+        mod = sys.modules.get(getattr(check_fn, "__module__", ""))
+        default_doc_rel = getattr(mod, "DEFAULT_DOC_REL", None) if mod is not None else None
+        if isinstance(default_doc_rel, (str, Path)):
+            rel_obj = Path(default_doc_rel)
+            if rel_obj.is_absolute():
+                effective_doc_path = rel_obj
+            else:
+                resolved_doc = overlay.resolve_data_path(rel_obj, repo_root=repo_root)
+                if resolved_doc.is_file():
+                    effective_doc_path = resolved_doc
+
+    kwargs: dict[str, Any] = {"doc_path": effective_doc_path}
     if "repo_root" in params or accepts_kwargs:
         kwargs["repo_root"] = repo_root
     result = check_fn(**kwargs)

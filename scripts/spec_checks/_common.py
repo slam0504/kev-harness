@@ -538,6 +538,31 @@ def load_spec_module(
     mod = importlib.util.module_from_spec(spec)
     sys.modules[full_name] = mod
     spec.loader.exec_module(mod)
+
+    if overlay.is_private_mode(base_root):
+        default_doc_rel = getattr(mod, "DEFAULT_DOC_REL", None)
+        if isinstance(default_doc_rel, (str, Path)):
+            rel_obj = Path(default_doc_rel)
+            if not rel_obj.is_absolute():
+                resolved_doc = overlay.resolve_data_path(rel_obj, repo_root=base_root)
+                if resolved_doc.is_file() and not (base_root / rel_obj).is_file():
+                    setattr(mod, "DEFAULT_DOC_REL", resolved_doc)
+
+        orig_verify_wiring_gate = getattr(mod, "verify_wiring_gate", None)
+        if callable(orig_verify_wiring_gate):
+            def _wrapped_verify_wiring_gate(*args: Any, **kwargs: Any) -> Any:
+                if not args and kwargs.get("benchmark_path") is None:
+                    eff_root = kwargs.get("repo_root") or base_root
+                    resolved_bench = overlay.resolve_data_path(
+                        "reports/phase1-lora-benchmark.json",
+                        repo_root=eff_root,
+                    )
+                    if resolved_bench.is_file():
+                        kwargs["benchmark_path"] = resolved_bench
+                return orig_verify_wiring_gate(*args, **kwargs)
+
+            setattr(mod, "verify_wiring_gate", _wrapped_verify_wiring_gate)
+
     return mod
 
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -31,6 +32,7 @@ PRIVATE_FILE_GLOBS: tuple[str, ...] = (
     "reports/phase1-ece-benchmark.md",
     "reports/phase1-lora-benchmark.json",
     "reports/phase1-lora-benchmark.md",
+    "docs/architecture.png",
     "docs/gas-review-pr-kev-spec.md",
     "scripts/spec_checks/gas_review_pr.py",
     "tests/fixtures/specs/gas_review_pr/*.md",
@@ -158,8 +160,87 @@ def _load_forbidden_terms(repo_root: Path) -> tuple[str, ...]:
     return tuple(item for item in terms if isinstance(item, str) and item)
 
 
-def build_private_overlay_configs(repo_root: Path) -> dict[str, bytes]:
-    """Extract private roots and nodes entries into serialized local overlay JSON payloads."""
+def _parse_l0_term_rules_from_source(source: str) -> list[dict[str, Any]]:
+    """Extract _L0TermRule(category, term, pattern) entries from redline.py source via AST."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    rules: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        func_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+        if func_name != "_L0TermRule" or len(node.args) < 3:
+            continue
+        cat_arg, term_arg, pat_arg = node.args[0], node.args[1], node.args[2]
+        if not (isinstance(cat_arg, ast.Constant) and isinstance(cat_arg.value, str)):
+            continue
+        if not (isinstance(term_arg, ast.Constant) and isinstance(term_arg.value, str)):
+            continue
+        cat = cat_arg.value
+        term = term_arg.value
+        key = (cat, term)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        pat_segment = ast.get_source_segment(source, pat_arg) or ""
+        entry: dict[str, Any] = {"category": cat, "term": term}
+        if "[A-Za-z0-9_]*" in pat_segment:
+            entry["prefix"] = True
+        rules.append(entry)
+    return rules
+
+
+def _git_show_file(repo_root: Path, ref: str, rel_path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{ref}:{rel_path}"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def _extract_private_redline_rules(repo_root: Path) -> list[dict[str, Any]]:
+    """Diff baseline redline.py against current public redline.py to extract private L0 rules."""
+    current_path = repo_root / "src" / "kevh" / "redline.py"
+    if not current_path.is_file():
+        return []
+    current_source = current_path.read_text(encoding="utf-8")
+    current_rules = _parse_l0_term_rules_from_source(current_source)
+    current_keys = {(r["category"], r["term"]) for r in current_rules}
+
+    for ref in ("pre-private-removal", "public-private-split-base"):
+        ref_source = _git_show_file(repo_root, ref, "src/kevh/redline.py")
+        if ref_source is None:
+            continue
+        ref_rules = _parse_l0_term_rules_from_source(ref_source)
+        diff = [r for r in ref_rules if (r["category"], r["term"]) not in current_keys]
+        if diff:
+            return diff
+
+    forbidden_terms = _load_forbidden_terms(repo_root)
+    if forbidden_terms:
+        matched = [
+            r for r in current_rules if any(term in r["term"] for term in forbidden_terms)
+        ]
+        if matched:
+            return matched
+    return []
+
+
+def build_private_overlay_configs(
+    repo_root: Path,
+    *,
+    dest: Path | None = None,
+) -> dict[str, bytes]:
+    """Extract private roots, nodes, and redline entries into serialized local overlay JSON payloads."""
     roots_path = repo_root / "config" / "roots.json"
     nodes_path = repo_root / "config" / "nodes.json"
     if not roots_path.is_file():
@@ -196,52 +277,125 @@ def build_private_overlay_configs(repo_root: Path) -> dict[str, bytes]:
         if isinstance(node_id, str) and node_id.startswith(PRIVATE_NODE_PREFIXES):
             private_nodes.append(dict(item))
 
+    if not private_roots and dest is not None:
+        existing_roots = dest / "config" / "roots.local.json"
+        if existing_roots.is_file():
+            loaded_roots = json.loads(existing_roots.read_text(encoding="utf-8"))
+            if isinstance(loaded_roots, dict) and loaded_roots:
+                private_roots = {str(k): str(v) for k, v in loaded_roots.items()}
+
+    if not private_nodes and dest is not None:
+        existing_nodes = dest / "config" / "nodes.local.json"
+        if existing_nodes.is_file():
+            loaded_nodes = json.loads(existing_nodes.read_text(encoding="utf-8"))
+            if isinstance(loaded_nodes, dict) and isinstance(loaded_nodes.get("nodes"), list) and loaded_nodes["nodes"]:
+                private_nodes = [dict(item) for item in loaded_nodes["nodes"] if isinstance(item, dict)]
+
     roots_payload = (json.dumps(private_roots, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     nodes_payload = (
         json.dumps({"schema_version": 1, "nodes": private_nodes}, ensure_ascii=False, indent=2) + "\n"
     ).encode("utf-8")
 
-    return {
+    payloads: dict[str, bytes] = {
         "config/roots.local.json": roots_payload,
         "config/nodes.local.json": nodes_payload,
     }
 
+    private_redline_rules = _extract_private_redline_rules(repo_root)
+    if private_redline_rules:
+        redline_payload = (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "description": "Local private L0 redline rules migrated from baseline src/kevh/redline.py.",
+                    "l0_identifiers": private_redline_rules,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        ).encode("utf-8")
+        payloads["config/redline.local.json"] = redline_payload
+    elif dest is not None:
+        existing_redline = dest / "config" / "redline.local.json"
+        if existing_redline.is_file():
+            payloads["config/redline.local.json"] = existing_redline.read_bytes()
 
-def _build_plan_entries(repo_root: Path) -> tuple[list[dict[str, Any]], dict[str, bytes]]:
-    source_paths = collect_private_source_paths(repo_root)
-    entries: list[dict[str, Any]] = []
-    for rel in source_paths:
-        src = repo_root / rel
-        if not src.is_file():
-            raise FileNotFoundError(f"Tracked migration source missing on disk: {src}")
-        sha256, size_bytes = _sha256_file(src)
-        entries.append(
+    return payloads
+
+
+def _load_existing_copied_entries(dest: Path | None) -> list[dict[str, Any]]:
+    """Return previously backed-up 'copied' entries still present in dest."""
+    if dest is None or not dest.is_dir():
+        return []
+    migration_list_path = dest / "MIGRATION_LIST.json"
+    if not migration_list_path.is_file():
+        return []
+    try:
+        _, existing = _parse_migration_list(migration_list_path)
+    except ValueError:
+        return []
+    kept: list[dict[str, Any]] = []
+    dest_resolved = dest.resolve()
+    for item in existing:
+        if item.get("kind") != "copied":
+            continue
+        rel_path = item["rel_path"]
+        rel_obj = _validate_rel_path(rel_path)
+        backup_file = (dest_resolved / rel_obj).resolve()
+        if not backup_file.is_relative_to(dest_resolved) or not backup_file.is_file():
+            continue
+        sha256, size_bytes = _sha256_file(backup_file)
+        kept.append(
             {
-                "rel_path": rel,
+                "rel_path": rel_path,
                 "size_bytes": size_bytes,
                 "sha256": sha256,
                 "kind": "copied",
             }
         )
+    return kept
 
-    overlay_payloads = build_private_overlay_configs(repo_root)
+
+def _build_plan_entries(
+    repo_root: Path,
+    *,
+    dest: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, bytes]]:
+    source_paths = collect_private_source_paths(repo_root)
+    entries_by_rel: dict[str, dict[str, Any]] = {}
+
+    for existing_entry in _load_existing_copied_entries(dest):
+        entries_by_rel[existing_entry["rel_path"]] = existing_entry
+
+    for rel in source_paths:
+        src = repo_root / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"Tracked migration source missing on disk: {src}")
+        sha256, size_bytes = _sha256_file(src)
+        entries_by_rel[rel] = {
+            "rel_path": rel,
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+            "kind": "copied",
+        }
+
+    overlay_payloads = build_private_overlay_configs(repo_root, dest=dest)
     for rel, raw in sorted(overlay_payloads.items()):
-        entries.append(
-            {
-                "rel_path": rel,
-                "size_bytes": len(raw),
-                "sha256": _sha256_bytes(raw),
-                "kind": "generated_overlay_config",
-            }
-        )
+        entries_by_rel[rel] = {
+            "rel_path": rel,
+            "size_bytes": len(raw),
+            "sha256": _sha256_bytes(raw),
+            "kind": "generated_overlay_config",
+        }
 
-    entries.sort(key=lambda item: item["rel_path"])
+    entries = sorted(entries_by_rel.values(), key=lambda item: item["rel_path"])
     return entries, overlay_payloads
 
 
 def run_plan(repo_root: Path, dest: Path) -> dict[str, Any]:
     """Compute migration plan without modifying the filesystem."""
-    entries, _ = _build_plan_entries(repo_root)
+    entries, _ = _build_plan_entries(repo_root, dest=dest)
     copied = [item for item in entries if item["kind"] == "copied"]
     generated = [item for item in entries if item["kind"] == "generated_overlay_config"]
     return {
@@ -259,7 +413,7 @@ def run_plan(repo_root: Path, dest: Path) -> dict[str, Any]:
 
 def run_copy(repo_root: Path, dest: Path) -> dict[str, Any]:
     """Non-destructively copy private files and generated overlay configs into dest."""
-    entries, overlay_payloads = _build_plan_entries(repo_root)
+    entries, overlay_payloads = _build_plan_entries(repo_root, dest=dest)
     dest.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest.resolve()
 
@@ -273,7 +427,10 @@ def run_copy(repo_root: Path, dest: Path) -> dict[str, Any]:
 
         if entry["kind"] == "copied":
             src = repo_root / rel_obj
-            shutil.copy2(src, target)
+            if src.is_file():
+                shutil.copy2(src, target)
+            elif not target.is_file():
+                raise FileNotFoundError(f"Migration source missing in both repo and dest: {rel_path}")
         else:
             target.write_bytes(overlay_payloads[rel_path])
 

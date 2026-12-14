@@ -20,7 +20,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from kevh import redline, registry, secrets  # noqa: E402
+from kevh import overlay, redline, registry, secrets  # noqa: E402
 from kevh.bench.ece import exact_ece_fraction_from_bins  # noqa: E402
 from kevh.bench.verdict import (  # noqa: E402
     REQUIRED_MODELS,
@@ -1469,7 +1469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     golden_path = (
         Path(args.golden)
         if args.golden is not None
-        else (_REPO_ROOT / "data" / "golden" / "all.jsonl")
+        else overlay.resolve_data_path("data/golden/all.jsonl", repo_root=_REPO_ROOT)
     )
 
     try:

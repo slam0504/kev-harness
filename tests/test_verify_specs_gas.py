@@ -19,16 +19,30 @@ for _extra_dir in (str(_SCRIPTS_DIR), str(_SRC_DIR)):
     if _extra_dir not in sys.path:
         sys.path.insert(0, _extra_dir)
 
+from kevh import overlay  # noqa: E402
 from spec_checks import _common  # noqa: E402
 
 gas_review_pr: Any = None
+
+
+def _gas_fixture(repo_root: Path, name: str) -> Path:
+    return overlay.resolve_data_path(
+        f"tests/fixtures/specs/gas_review_pr/{name}",
+        repo_root=repo_root,
+    )
+
+
+def _gas_spec_doc(repo_root: Path) -> Path:
+    return overlay.resolve_data_path(
+        "docs/gas-review-pr-kev-spec.md",
+        repo_root=repo_root,
+    )
 
 
 @pytest.fixture(autouse=True)
 def _private_overlay_for_gas_specs(
     request: pytest.FixtureRequest,
     repo_root: Path,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Activate private overlay mode for private gas-review-pr tests unless marked public."""
@@ -38,15 +52,18 @@ def _private_overlay_for_gas_specs(
         gas_review_pr = None
         return
 
-    priv_dir = tmp_path / "priv_overlay"
-    priv_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    if not overlay.is_private_mode(repo_root):
+        pytest.skip(
+            "private-only: gas-review-pr regression tests require active private overlay "
+            "(--private-overlay or KEVH_ENABLE_PRIVATE_TESTS=1)."
+        )
+
     try:
         gas_review_pr = _common.load_spec_module("gas-review-pr", repo_root=repo_root)
     except LookupError:
-        pytest.skip("Private gas-review-pr spec checker is not present in overlay or repo.")
-    if not (repo_root / "docs" / "gas-review-pr-kev-spec.md").is_file():
-        pytest.skip("Private gas-review-pr spec document is not present.")
+        pytest.skip("private-only: gas-review-pr spec checker is not present in active overlay.")
+    if not _gas_spec_doc(repo_root).is_file():
+        pytest.skip("private-only: gas-review-pr spec document is not present in active overlay.")
 
 
 @pytest.fixture()
@@ -154,9 +171,7 @@ def test_real_gas_review_pr_spec_passes_both_pythons(repo_root: Path) -> None:
 
 
 def test_valid_fixture_passes(repo_root: Path) -> None:
-    fixture = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    )
+    fixture = _gas_fixture(repo_root, "valid_spec.md")
     proc = _run_verify_specs(
         repo_root, "--spec", "gas-review-pr", "--doc", str(fixture)
     )
@@ -189,9 +204,7 @@ def test_bad_fixtures_fail_with_exit_1(
     fixture_name: str,
     expected_fragment: str,
 ) -> None:
-    fixture = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / fixture_name
-    )
+    fixture = _gas_fixture(repo_root, fixture_name)
     proc = _run_verify_specs(
         repo_root, "--spec", "gas-review-pr", "--doc", str(fixture)
     )
@@ -203,9 +216,7 @@ def test_fake_feature_id_fails_with_exit_1(
     repo_root: Path,
     scratch_dir: Path,
 ) -> None:
-    valid_text = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    ).read_text(encoding="utf-8")
+    valid_text = _gas_fixture(repo_root, "valid_spec.md").read_text(encoding="utf-8")
     bad_doc = scratch_dir / "bad_fake_feature.md"
     bad_doc.write_text(valid_text + "\n- 不存在的規則 `F999`\n", encoding="utf-8")
 
@@ -220,9 +231,7 @@ def test_abs_user_path_in_spec_fails_with_exit_1(
     repo_root: Path,
     scratch_dir: Path,
 ) -> None:
-    valid_text = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    ).read_text(encoding="utf-8")
+    valid_text = _gas_fixture(repo_root, "valid_spec.md").read_text(encoding="utf-8")
     synthetic_abs_path = "/" + "Users/alice/playground/ai-harness"
     bad_doc = scratch_dir / "bad_abs_path.md"
     bad_doc.write_text(
@@ -241,9 +250,7 @@ def test_external_url_in_spec_fails_with_exit_1(
     repo_root: Path,
     scratch_dir: Path,
 ) -> None:
-    valid_text = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    ).read_text(encoding="utf-8")
+    valid_text = _gas_fixture(repo_root, "valid_spec.md").read_text(encoding="utf-8")
     synthetic_url = "https" + "://example.invalid/ruling"
     bad_doc = scratch_dir / "bad_url.md"
     bad_doc.write_text(valid_text + f"\n- 違規網址：{synthetic_url}\n", encoding="utf-8")
@@ -259,9 +266,7 @@ def test_missing_required_headings_fail_with_exit_1(
     repo_root: Path,
     scratch_dir: Path,
 ) -> None:
-    valid_text = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    ).read_text(encoding="utf-8")
+    valid_text = _gas_fixture(repo_root, "valid_spec.md").read_text(encoding="utf-8")
 
     for heading in ("待驗證假設", "風險與限制"):
         bad_doc = scratch_dir / f"bad_missing_{heading}.md"
@@ -280,9 +285,7 @@ def test_missing_finding_c_prohibition_fails_with_exit_1(
     repo_root: Path,
     scratch_dir: Path,
 ) -> None:
-    valid_text = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    ).read_text(encoding="utf-8")
+    valid_text = _gas_fixture(repo_root, "valid_spec.md").read_text(encoding="utf-8")
     stripped = valid_text.replace("嚴禁輸出 Finding `C`，", "")
     bad_doc = scratch_dir / "bad_no_finding_c_ban.md"
     bad_doc.write_text(stripped, encoding="utf-8")
@@ -298,9 +301,7 @@ def test_missing_draft_keyword_fails_with_exit_1(
     repo_root: Path,
     scratch_dir: Path,
 ) -> None:
-    valid_text = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    ).read_text(encoding="utf-8")
+    valid_text = _gas_fixture(repo_root, "valid_spec.md").read_text(encoding="utf-8")
     stripped = valid_text.replace("draft", "pending_review")
     bad_doc = scratch_dir / "bad_no_draft.md"
     bad_doc.write_text(stripped, encoding="utf-8")
@@ -316,9 +317,7 @@ def test_build_feature_id_paired_pass_and_fail(
     repo_root: Path,
     scratch_dir: Path,
 ) -> None:
-    real_spec_text = (repo_root / "docs" / "gas-review-pr-kev-spec.md").read_text(
-        encoding="utf-8"
-    )
+    real_spec_text = _gas_spec_doc(repo_root).read_text(encoding="utf-8")
     assert "B457_F5" in real_spec_text
 
     ok_doc = scratch_dir / "ok_build_feature.md"
@@ -358,9 +357,7 @@ def test_contradictory_permissive_finding_c_fails_with_exit_1(
     scratch_dir: Path,
     contradictory_sentence: str,
 ) -> None:
-    valid_text = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    ).read_text(encoding="utf-8")
+    valid_text = _gas_fixture(repo_root, "valid_spec.md").read_text(encoding="utf-8")
     bad_doc = scratch_dir / "bad_contradictory_finding_c.md"
     bad_doc.write_text(valid_text + f"\n- {contradictory_sentence}\n", encoding="utf-8")
 
@@ -384,9 +381,7 @@ def test_explicit_finding_c_prohibition_variations_pass(
     scratch_dir: Path,
     prohibition_sentence: str,
 ) -> None:
-    valid_text = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    ).read_text(encoding="utf-8")
+    valid_text = _gas_fixture(repo_root, "valid_spec.md").read_text(encoding="utf-8")
     ok_doc = scratch_dir / "ok_prohibition_finding_c.md"
     ok_doc.write_text(valid_text + f"\n- {prohibition_sentence}\n", encoding="utf-8")
 
@@ -414,9 +409,7 @@ def test_official_spec_verifies_shadow_mode_anchor_and_review_pr_section(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 1. Valid fixture does not trigger official-only shadow anchor check
-    fixture = (
-        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
-    )
+    fixture = _gas_fixture(repo_root, "valid_spec.md")
     fixture_result = gas_review_pr.check(doc_path=fixture, repo_root=repo_root)
     assert fixture_result["ok"] is True, fixture_result["errors"]
     assert fixture_result["shadow_section_checked"] is False
@@ -428,9 +421,7 @@ def test_official_spec_verifies_shadow_mode_anchor_and_review_pr_section(
         f"@ai-harness/skills/review-pr.md:"
         f"{shadow_res['section_start_line']}-{shadow_res['section_end_line']}"
     )
-    official_text = (repo_root / "docs" / "gas-review-pr-kev-spec.md").read_text(
-        encoding="utf-8"
-    )
+    official_text = _gas_spec_doc(repo_root).read_text(encoding="utf-8")
     assert expected_anchor in official_text
     assert "@ai-harness/skills/review-pr.md:29-194" in official_text
 

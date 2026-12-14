@@ -107,7 +107,8 @@ if [ "${PUBLIC_ONLY}" -eq 0 ]; then
   fi
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kevh-verify-split.XXXXXX")"
+mkdir -p "${REPO_ROOT}/.scratch"
+TMP_DIR="$(mktemp -d "${REPO_ROOT}/.scratch/verify-split-XXXXXX")"
 SNAPSHOT_FILE="${TMP_DIR}/ext_snapshot_before.json"
 
 cleanup() {
@@ -253,7 +254,7 @@ for extra in (str(repo_root / "src"), str(repo_root / "scripts")):
     if extra not in sys.path:
         sys.path.insert(0, extra)
 
-from kevh import overlay, registry  # noqa: E402
+from kevh import overlay, redline, registry  # noqa: E402
 from spec_checks import _common  # noqa: E402
 
 actual_priv = overlay.private_dir(repo_root)
@@ -292,6 +293,16 @@ if not private_available:
         f"No private spec checker discovered in overlay mode: {descriptors}"
     )
 
+redline_overlay_files = overlay.local_config_path("redline.json", repo_root=repo_root)
+if not redline_overlay_files:
+    raise AssertionError("Expected non-empty overlay.local_config_path('redline.json') in private mode.")
+active_redline_rules = redline.load_l0_term_rules(repo_root=repo_root)
+if len(active_redline_rules) <= len(redline._PUBLIC_L0_TERM_RULES):
+    raise AssertionError(
+        f"Expected private redline rules ({len(active_redline_rules)}) > "
+        f"public rules ({len(redline._PUBLIC_L0_TERM_RULES)})."
+    )
+
 verify_specs_py = str(repo_root / "scripts" / "verify_specs.py")
 env = dict(os.environ)
 env["KEV_HARNESS_PRIVATE_DIR"] = str(expected_priv)
@@ -304,75 +315,47 @@ proc_all = subprocess.run(
     text=True,
     check=False,
 )
+if proc_all.returncode != 0:
+    raise AssertionError(
+        f"verify_specs.py --spec all --json failed (rc={proc_all.returncode}): {proc_all.stderr}"
+    )
+payload = json.loads(proc_all.stdout)
+if not payload.get("ok") or not payload.get("private_mode"):
+    raise AssertionError(f"verify_specs.py --spec all --json unexpected payload: {payload}")
+spec_names = {item.get("spec") for item in payload.get("results", [])}
+if not any(d.name in spec_names for d in private_available):
+    raise AssertionError(
+        f"verify_specs.py --spec all --json did not execute private spec module: {spec_names}"
+    )
 
-if proc_all.returncode == 0:
-    payload = json.loads(proc_all.stdout)
-    if not payload.get("ok") or not payload.get("private_mode"):
-        raise AssertionError(f"verify_specs.py --spec all --json unexpected payload: {payload}")
-    spec_names = {item.get("spec") for item in payload.get("results", [])}
-    if not any(d.name in spec_names for d in private_available):
-        raise AssertionError(
-            f"verify_specs.py --spec all --json did not execute private spec module: {spec_names}"
-        )
-else:
-    # M7 backup of gas_review_pr.py defaults to repo-relative docs/gas-review-pr-kev-spec.md
-    # before M8 moved that doc into .private/docs/. Verify via explicit --doc overlay path.
-    overlay_doc = overlay.overlay_path("docs/gas-review-pr-kev-spec.md", repo_root=repo_root)
-    if (
-        overlay_doc is not None
-        and overlay_doc.is_file()
-        and "Spec file not found" in proc_all.stderr
-        and "gas-review-pr" in proc_all.stderr
-    ):
-        proc_wf = subprocess.run(
-            [sys.executable, verify_specs_py, "--spec", "workflow-rag", "--json"],
-            cwd=str(repo_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc_wf.returncode != 0:
-            raise AssertionError(
-                f"verify_specs.py --spec workflow-rag --json failed: {proc_wf.stderr}"
-            )
-        wf_payload = json.loads(proc_wf.stdout)
-        if not wf_payload.get("ok") or not wf_payload.get("private_mode"):
-            raise AssertionError(f"Unexpected workflow-rag payload in private mode: {wf_payload}")
-
-        proc_gas = subprocess.run(
-            [
-                sys.executable,
-                verify_specs_py,
-                "--spec",
-                "gas-review-pr",
-                "--doc",
-                str(overlay_doc),
-                "--json",
-            ],
-            cwd=str(repo_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc_gas.returncode != 0:
-            raise AssertionError(
-                f"verify_specs.py --spec gas-review-pr --doc {overlay_doc} failed: {proc_gas.stderr}"
-            )
-        gas_payload = json.loads(proc_gas.stdout)
-        if not gas_payload.get("ok") or gas_payload.get("spec") != "gas-review-pr":
-            raise AssertionError(f"Unexpected gas-review-pr payload: {gas_payload}")
-    else:
-        raise AssertionError(
-            f"verify_specs.py --spec all --json failed (rc={proc_all.returncode}): {proc_all.stderr}"
-        )
+verify_bench_py = str(repo_root / "scripts" / "verify_benchmark.py")
+phase1_report = expected_priv / "reports" / "phase1-ece-benchmark.json"
+proc_bench = subprocess.run(
+    [sys.executable, verify_bench_py, str(phase1_report)],
+    cwd=str(repo_root),
+    env=env,
+    capture_output=True,
+    text=True,
+    check=False,
+)
+if proc_bench.returncode != 0:
+    raise AssertionError(
+        f"verify_benchmark.py {phase1_report} failed (rc={proc_bench.returncode}): {proc_bench.stderr}"
+    )
 
 print(
     f"[OK] Private overlay verified: roots={len(roots)}, nodes={len(nodes)}, "
+    f"redline_rules={len(active_redline_rules)}, "
     f"private_specs={[d.name for d in private_available]}."
 )
 PY
+
+  PYTEST_BIN="${REPO_ROOT}/.venv/bin/pytest"
+  if [ ! -x "${PYTEST_BIN}" ]; then
+    PYTEST_BIN="pytest"
+  fi
+  KEVH_ENABLE_PRIVATE_TESTS=1 KEV_HARNESS_PRIVATE_DIR="${PRIVATE_DIR}" \
+    "${PYTEST_BIN}" -q "${REPO_ROOT}/tests/test_verify_specs_gas.py"
 fi
 
 # ---------------------------------------------------------------------------

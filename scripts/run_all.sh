@@ -148,20 +148,6 @@ VERIFY_SPECS_SCRIPT="${KEVH_RUN_ALL_VERIFY_SPECS_SCRIPT:-${REPO_ROOT}/scripts/ve
 SECRET_SCAN_SCRIPT="${KEVH_RUN_ALL_SECRET_SCAN_SCRIPT:-${REPO_ROOT}/scripts/secret_scan.py}"
 CHECK_READONLY_SCRIPT="${KEVH_RUN_ALL_CHECK_READONLY_SCRIPT:-${REPO_ROOT}/scripts/check_readonly.sh}"
 
-resolve_repo_path() {
-  local raw="$1"
-  case "${raw}" in
-    /*) printf '%s\n' "${raw}" ;;
-    *)  printf '%s\n' "${REPO_ROOT}/${raw}" ;;
-  esac
-}
-
-PHASE1_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_PHASE1_REPORT_PATH:-reports/phase1-ece-benchmark.json}")"
-L2_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_L2_REPORT_PATH:-reports/l2-baseline-benchmark.json}")"
-LORA_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_LORA_REPORT_PATH:-reports/phase1-lora-benchmark.json}")"
-RULING_PACK_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_RULING_PACK_PATH:-reports/ruling-audit-pack.json}")"
-READONLY_GO_ALLOW_PATH="${KEVH_RUN_ALL_READONLY_ALLOW_PATH:-ai-harness/skills/review-pr.md}"
-
 if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
   PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
 elif command -v python3 >/dev/null 2>&1; then
@@ -170,6 +156,55 @@ else
   kevh_die 1 "python3 interpreter not found."
 fi
 VERIFY_PYTHON_BIN="${KEVH_RUN_ALL_PYTHON_BIN:-${PYTHON_BIN}}"
+
+resolve_repo_path() {
+  local raw="$1"
+  case "${raw}" in
+    /*) printf '%s\n' "${raw}" ;;
+    *)  printf '%s\n' "${REPO_ROOT}/${raw}" ;;
+  esac
+}
+
+resolve_overlay_data_path() {
+  local rel="$1"
+  if [ "${PUBLIC_MODE}" -eq 1 ]; then
+    resolve_repo_path "${rel}"
+    return 0
+  fi
+  "${PYTHON_BIN}" - "${REPO_ROOT}" "${rel}" <<'PY'
+from pathlib import Path
+import sys
+repo_root = Path(sys.argv[1]).resolve()
+rel = sys.argv[2]
+src_dir = str(repo_root / "src")
+if src_dir not in sys.path:
+    sys.path.insert(0, src_dir)
+from kevh import overlay
+print(overlay.resolve_data_path(rel, repo_root=repo_root))
+PY
+}
+
+if [ -n "${KEVH_RUN_ALL_PHASE1_REPORT_PATH:-}" ]; then
+  PHASE1_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_PHASE1_REPORT_PATH}")"
+else
+  PHASE1_REPORT_PATH="$(resolve_overlay_data_path "reports/phase1-ece-benchmark.json")"
+fi
+if [ -n "${KEVH_RUN_ALL_L2_REPORT_PATH:-}" ]; then
+  L2_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_L2_REPORT_PATH}")"
+else
+  L2_REPORT_PATH="$(resolve_overlay_data_path "reports/l2-baseline-benchmark.json")"
+fi
+if [ -n "${KEVH_RUN_ALL_LORA_REPORT_PATH:-}" ]; then
+  LORA_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_LORA_REPORT_PATH}")"
+else
+  LORA_REPORT_PATH="$(resolve_overlay_data_path "reports/phase1-lora-benchmark.json")"
+fi
+if [ -n "${KEVH_RUN_ALL_RULING_PACK_PATH:-}" ]; then
+  RULING_PACK_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_RULING_PACK_PATH}")"
+else
+  RULING_PACK_PATH="$(resolve_overlay_data_path "reports/ruling-audit-pack.json")"
+fi
+READONLY_GO_ALLOW_PATH="${KEVH_RUN_ALL_READONLY_ALLOW_PATH:-ai-harness/skills/review-pr.md}"
 
 BASELINE_PATH=""
 if [ "${PUBLIC_MODE}" -eq 0 ]; then

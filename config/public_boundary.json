@@ -5,6 +5,7 @@
     "data/golden/AH-*.jsonl",
     "data/golden/all.jsonl",
     "data/lora/*",
+    "docs/architecture.png",
     "docs/gas-review-pr-kev-spec.md",
     "scripts/spec_checks/gas_review_pr.py",
     "reports/ruling-audit-pack.*",

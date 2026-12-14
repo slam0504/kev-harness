@@ -125,6 +125,31 @@ def overlay_path(
     return candidate
 
 
+def resolve_data_path(
+    rel: str | Path,
+    repo_root: Path | str | None = None,
+) -> Path:
+    """Resolve a relative data/doc/report path against repo_root, falling back to private overlay.
+
+    Resolution order:
+    1. If ``<repo_root>/<rel>`` exists, return its resolved path.
+    2. Otherwise, if private mode is active and ``overlay_path(rel, repo_root)`` exists,
+       return that overlay path.
+    3. Otherwise, return ``<repo_root>/<rel>`` (preserving existing missing-file semantics).
+    """
+    rel_path = _validate_relative_path(rel)
+    base = _resolve_repo_root(repo_root)
+    repo_candidate = (base / rel_path).resolve()
+    if not repo_candidate.is_relative_to(base):
+        raise ValueError(f"Data path resolves outside repository root ({base}): {rel!r}")
+    if repo_candidate.exists():
+        return repo_candidate
+    ov = overlay_path(rel_path, repo_root=base)
+    if ov is not None:
+        return ov
+    return repo_candidate
+
+
 def _local_config_filename(filename: str) -> str:
     if not isinstance(filename, str) or not filename.strip():
         raise ValueError("Config filename must be a non-empty string.")

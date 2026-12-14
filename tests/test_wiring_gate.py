@@ -22,7 +22,7 @@ for _p in (str(_SCRIPTS_DIR), str(_SRC_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from kevh import registry, secrets as kevh_secrets  # noqa: E402
+from kevh import overlay, registry, secrets as kevh_secrets  # noqa: E402
 from kevh.clients import kev_client as kev_client_module  # noqa: E402
 from kevh.clients.kev_client import KevClient  # noqa: E402
 from kevh.shadow import ShadowLogger, SlidingWindowAnomalyDetector  # noqa: E402
@@ -35,7 +35,6 @@ gas_review_pr: Any = None
 def _private_overlay_for_wiring_gate(
     request: pytest.FixtureRequest,
     repo_root: Path,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Load private gas_review_pr module dynamically under active private overlay mode."""
@@ -45,19 +44,22 @@ def _private_overlay_for_wiring_gate(
         gas_review_pr = None
         return
 
-    priv_dir = tmp_path / "priv_overlay"
-    priv_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    if not overlay.is_private_mode(repo_root):
+        pytest.skip(
+            "private-only: wiring gate regression tests require active private overlay "
+            "(--private-overlay or KEVH_ENABLE_PRIVATE_TESTS=1)."
+        )
+
     try:
         gas_review_pr = _common.load_spec_module("gas-review-pr", repo_root=repo_root)
     except LookupError:
-        pytest.skip("Private gas-review-pr checker is not present in overlay or repo.")
+        pytest.skip("private-only: gas-review-pr checker is not present in active overlay.")
     try:
         review_pr_path = _resolve_real_review_pr(repo_root)
     except KeyError:
-        pytest.skip("Private ai-harness root alias is not configured.")
+        pytest.skip("private-only: ai-harness root alias is not configured.")
     if not review_pr_path.is_file():
-        pytest.skip("Private review-pr.md is not present.")
+        pytest.skip("private-only: review-pr.md is not present.")
 
 
 def test_wiring_gate_module_blocked_in_public_mode(repo_root: Path) -> None:
@@ -106,7 +108,7 @@ def _resolve_real_review_pr(repo_root: Path) -> Path:
 
 
 def test_real_benchmark_and_review_pr_pass_wiring_gate(repo_root: Path) -> None:
-    benchmark_path = repo_root / "reports" / "phase1-lora-benchmark.json"
+    benchmark_path = overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root)
     review_pr_path = _resolve_real_review_pr(repo_root)
 
     res = gas_review_pr.verify_wiring_gate(
@@ -430,7 +432,7 @@ def test_tampered_review_pr_shadow_section_is_rejected(
     assert any(expected_fragment in err for err in sec_res["errors"]), sec_res["errors"]
 
     gate_res = gas_review_pr.verify_wiring_gate(
-        benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+        benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
         review_pr_path=tampered_path,
         repo_root=repo_root,
     )
@@ -594,7 +596,7 @@ def test_dispatch_review_pr_shadow_e2e_go_writes_sanitized_log_and_preserves_l2(
         logger=logger,
         detector=detector,
         env={},
-        benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+        benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
         review_pr_path=_resolve_real_review_pr(repo_root),
         repo_root=repo_root,
         background=False,
@@ -687,7 +689,7 @@ def test_dispatch_review_pr_shadow_honors_kill_switches_with_zero_predictor_call
         env=env_map,
         logger=logger,
         detector=detector,
-        benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+        benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
         review_pr_path=_resolve_real_review_pr(repo_root),
         repo_root=repo_root,
         background=True,
@@ -751,7 +753,7 @@ def test_dispatch_review_pr_shadow_isolates_predictor_failures_from_l2(
         env={},
         logger=logger,
         detector=detector,
-        benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+        benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
         review_pr_path=_resolve_real_review_pr(repo_root),
         repo_root=repo_root,
         background=False,
@@ -896,7 +898,7 @@ def test_real_kev_client_integration_choice_score_noul_and_score_confidence_sepa
         patterns_path=repo_root / "config" / "secret_patterns.txt",
     )
     detector = SlidingWindowAnomalyDetector(window_size=10)
-    bench_path = repo_root / "reports" / "phase1-lora-benchmark.json"
+    bench_path = overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root)
     review_pr_path = _resolve_real_review_pr(repo_root)
 
     # 1. choice primitive (AH-06)
@@ -1130,7 +1132,7 @@ def test_kev_shadow_predictor_multi_question_selection_and_invalid_type_isolatio
     }
     l2_result = {"label": "true", "status": "draft"}
     l2_before = copy.deepcopy(l2_result)
-    bench_path = repo_root / "reports" / "phase1-lora-benchmark.json"
+    bench_path = overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root)
     review_pr_path = _resolve_real_review_pr(repo_root)
 
     # 1. Ambiguous multi-question without question_id is cleanly isolated into shadow_error
@@ -1270,7 +1272,7 @@ def test_dispatch_background_async_returns_immediately_and_writes_sanitized_log(
             logger=logger,
             detector=detector,
             env={},
-            benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+            benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
             review_pr_path=_resolve_real_review_pr(repo_root),
             repo_root=repo_root,
             background=True,
@@ -1321,7 +1323,7 @@ def test_dispatch_background_timeout_and_sync_timeout_isolate_stalled_predictor(
     scratch_dir: Path,
 ) -> None:
     """Verify both background=True and background=False enforce real wall-clock timeout."""
-    bench_path = repo_root / "reports" / "phase1-lora-benchmark.json"
+    bench_path = overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root)
     review_pr_path = _resolve_real_review_pr(repo_root)
 
     # Case A: background=True with timeout_seconds=0.05 against stalled predictor
@@ -1444,7 +1446,7 @@ def test_dispatch_background_exception_is_swallowed_into_handle_without_raising(
         predictor=exploding_predictor,
         state={"step": 5},
         env={},
-        benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+        benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
         review_pr_path=_resolve_real_review_pr(repo_root),
         repo_root=repo_root,
         background=True,
@@ -1516,7 +1518,7 @@ def test_dispatch_review_pr_shadow_kill_switches_isolate_stalled_logger_with_tim
             env=env_map,
             logger=bg_logger,
             detector=SlidingWindowAnomalyDetector(),
-            benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+            benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
             review_pr_path=_resolve_real_review_pr(repo_root),
             repo_root=repo_root,
             background=True,
@@ -1559,7 +1561,7 @@ def test_dispatch_review_pr_shadow_kill_switches_isolate_stalled_logger_with_tim
             env=env_map,
             logger=sync_logger,
             detector=SlidingWindowAnomalyDetector(),
-            benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+            benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
             review_pr_path=_resolve_real_review_pr(repo_root),
             repo_root=repo_root,
             background=False,
@@ -1614,7 +1616,7 @@ def test_b1_score_primitive_argmax_counterexample_via_kev_client(
         }
 
     client = KevClient(transport=fake_transport, one_question_per_request=True)
-    bench_path = repo_root / "reports" / "phase1-lora-benchmark.json"
+    bench_path = overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root)
     review_pr_path = _resolve_real_review_pr(repo_root)
 
     for node_id in ("GAS-09", "AH-05"):
@@ -1654,7 +1656,7 @@ def test_b2_gas08_val004_calibration_alignment_and_anti_double_calibration(
     scratch_dir: Path,
 ) -> None:
     """B2 regression (GAS-08-val-004): single-pass calibration on T=1.0, no double-scaling on GO T, fail-closed on mismatch."""
-    bench_path = repo_root / "reports" / "phase1-lora-benchmark.json"
+    bench_path = overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root)
     review_pr_path = _resolve_real_review_pr(repo_root)
     gas08_question = {
         "gas08_val_004": {
@@ -1988,7 +1990,7 @@ def test_b2_expected_temperature_1_0_still_checks_server_health_and_rejects_mism
         state={"step": 3},
         questions={"q_noul": {"type": "noul", "instructions": "check busy retry"}},
         env={},
-        benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+        benchmark_path=overlay.resolve_data_path("reports/phase1-lora-benchmark.json", repo_root=repo_root),
         review_pr_path=_resolve_real_review_pr(repo_root),
         repo_root=repo_root,
         background=False,

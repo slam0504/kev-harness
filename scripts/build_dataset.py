@@ -941,7 +941,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    out_root = Path(args.output_root).expanduser().resolve() if args.output_root else _REPO_ROOT
+    explicit_out_root = Path(args.output_root).expanduser().resolve() if args.output_root else None
+    out_root = explicit_out_root if explicit_out_root is not None else _REPO_ROOT
     cache_path = Path(args.cache_path).expanduser().resolve() if args.cache_path else None
 
     try:
@@ -949,7 +950,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_public_mode(args, out_root)
 
         if args.check:
-            result = check_dataset(repo_root=_REPO_ROOT, output_root=out_root)
+            result = check_dataset(repo_root=_REPO_ROOT, output_root=explicit_out_root)
             if args.as_json:
                 print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             elif result["ok"]:

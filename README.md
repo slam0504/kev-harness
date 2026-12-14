@@ -4,9 +4,39 @@
 
 狀態：維護中
 
-## 畫面
+## 系統架構
 
-![kev-harness 系統架構圖：由左至右為資料隔離、L0/L2 紅線守門與純離線三模型沙盒、Phase 1/2 評測與 LoRA 複測裁決、Shadow Mode 旁路與 5 分鐘回滾，底部為一鍵驗收與唯讀邊界](docs/architecture.png)
+```mermaid
+flowchart LR
+  subgraph S1["資料隔離與公開／私密掛載"]
+    PUB["公開資料集 data/public/ (WF-*)"]
+    OV["本機私密掛載 .private/ (可選)"]
+  end
+
+  subgraph S2["紅線守門與純離線沙盒"]
+    RL["L0 / L2 紅線守門 (assert_l1)"]
+    SB["sandbox-exec + lsof 零外聯沙盒"]
+    M["離線推論引擎 (kev-0.8b / kev-4b / laya)"]
+    RL --> SB --> M
+  end
+
+  subgraph S3["評測、校準與裁決"]
+    CAL["ECE 校準 / 棄權門檻 (config/thresholds.json)"]
+    GATE["GO / NO-GO 閘門 (不通過即阻斷)"]
+    CAL --> GATE
+  end
+
+  subgraph S4["Shadow Mode 旁路與回滾"]
+    SH["Shadow 旁路 (shadow_only: true / enables_l1_traffic: false)"]
+    RB["5 分鐘環境變數回滾 (KEVH_L1_ENABLED=0)"]
+    SH --> RB
+  end
+
+  PUB --> RL
+  OV -. "KEV_HARNESS_PRIVATE_DIR" .-> RL
+  M --> CAL
+  GATE --> SH
+```
 
 整個流程在嚴格資料隔離與 `sandbox-exec`／`lsof` 零外聯沙盒下完成離線評測與 LoRA 複測，通過 `GO` 門檻後僅開放 `shadow_only: true` 旁路觀測並支援環境變數即時回滾。
 
@@ -77,7 +107,7 @@
 
 ### 3. 公開模式驗收指令
 
-在無任何私密資料或外部倉庫的乾淨環境下，可直接執行公開模式驗收：
+在無任何私密資料或私密倉庫的環境下，可直接執行公開模式驗收（公開規格檢查 `workflow-rag` 依賴上游公開倉庫 `workflow` 與 `rag-harness`，不含任何私密倉庫）：
 
 ```bash
 KEV_HARNESS_PRIVATE_DIR="" bash scripts/run_all.sh --public
@@ -202,7 +232,7 @@ export KEVH_NODE_WF_01_MODE=l2_only
 ```text
 config/     公開節點登錄表（nodes.json）、專案別名（roots.json）、local overlay 範本（*.example.local.json）、門檻契約（thresholds.json）、公開邊界與機密掃描規則
 data/       公開資料集目錄 data/public/（5 個 WF-* L1 節點：golden 220 筆、train 120 筆、val 60 筆）
-docs/       系統架構圖、公開整合技術規格書（Workflow × RAG-Harness）與本地掛載指南（overlay.md）
+docs/       公開整合技術規格書（Workflow × RAG-Harness）與本地掛載指南（overlay.md）
 reports/    環境安裝清單（install-manifest.json）；私密評測報告僅存於 .private/reports/
 scripts/    安裝、資料集建置、overlay 備份驗證、離線冒煙測試、評測、LoRA 訓練、規格與公開邊界檢查、機密掃描及 run_all.sh 主入口
 src/        kevh Python 套件（audit、bench、clients、dataset、l2、lora、overlay、redline、registry、rulings、secrets、shadow）
