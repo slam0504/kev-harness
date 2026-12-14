@@ -446,14 +446,17 @@ def install_vendor_serialization_guards(
     allowed_scratch_root: Path | str | None = None,
     base_cwd: Path | str | None = None,
     kev_suite_mod: Any | None = None,
+    peft_mod: Any | None = None,
 ) -> Callable[[], None]:
-    """Patch vendor serialization entry points in-memory so first disk write is always 0 SEC004.
+    """Patch vendor serialization entry points in-memory so first disk write is always 0 SEC004/SEC003.
 
     Wraps:
     - `kev_train_mod.write_json` (and `kev_suite_mod.write_json` if provided)
     - `kev_checkpoint_mod.Checkpoint.warm_start` (and `kev_train_mod.Checkpoint.warm_start` if distinct)
     - `kev_checkpoint_mod.write_meta` and `kev_train_mod.write_meta`
     - `Checkpoint.save` if defined on the checkpoint class
+    - `PeftModel.create_or_update_model_card` (via `peft_mod` or importable `peft`) as a no-op so
+      PEFT `save_pretrained()` does not write a template `README.md` with external URLs
 
     Returns a zero-argument `restore()` callback that undoes all patches cleanly.
     """
@@ -578,6 +581,35 @@ def install_vendor_serialization_guards(
 
             _patch_attr(mod, "write_meta", _make_guarded_write_meta(orig_wm))
 
+    # 4. Disable PEFT create_or_update_model_card so save_pretrained() does not emit template README.md
+    peft_mods: list[Any] = []
+    if peft_mod is not None:
+        peft_mods.append(peft_mod)
+        nested_peft_model = getattr(peft_mod, "peft_model", None)
+        if nested_peft_model is not None and nested_peft_model is not peft_mod:
+            peft_mods.append(nested_peft_model)
+    else:
+        for mod_name in ("peft", "peft.peft_model"):
+            try:
+                mod = importlib.import_module(mod_name)
+            except ImportError:
+                continue
+            if mod not in peft_mods:
+                peft_mods.append(mod)
+
+    peft_model_classes: list[Any] = []
+    for mod in peft_mods:
+        peft_cls = getattr(mod, "PeftModel", None)
+        if peft_cls is not None and peft_cls not in peft_model_classes:
+            peft_model_classes.append(peft_cls)
+
+    def _noop_create_or_update_model_card(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    for peft_cls in peft_model_classes:
+        if callable(getattr(peft_cls, "create_or_update_model_card", None)):
+            _patch_attr(peft_cls, "create_or_update_model_card", _noop_create_or_update_model_card)
+
     def _restore() -> None:
         while restorers:
             restorers.pop()()
@@ -656,6 +688,10 @@ def main(
         kev_suite: Any | None = importlib.import_module("kev.suite")
     except ImportError:
         kev_suite = None
+    try:
+        peft_mod: Any | None = importlib.import_module("peft")
+    except ImportError:
+        peft_mod = None
 
     restore = install_vendor_serialization_guards(
         kev_train,
@@ -664,6 +700,7 @@ def main(
         allowed_scratch_root=allowed_scratch_root,
         base_cwd=base_cwd,
         kev_suite_mod=kev_suite,
+        peft_mod=peft_mod,
     )
     prev_argv = sys.argv
     try:

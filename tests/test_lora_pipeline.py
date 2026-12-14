@@ -2279,3 +2279,87 @@ def test_trainer_nonzero_exit_cleans_epoch_dir_leaving_no_sec004_files(
     scan_report = kevh_secrets.scan_directory_report(out_dir)
     assert scan_report["ok"] is True
     assert scan_report["findings"] == []
+
+
+def test_peft_model_card_guard_blocks_template_readme_while_scanner_still_rejects_sec003(
+    repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch_root = tmp_path / ".scratch"
+    epoch_dir = scratch_root / "lora" / "ckpt" / "epochs" / "epoch_1"
+    _write_fake_checkpoint_artifacts(epoch_dir)
+
+    external_url = "https" + "://huggingface.co/peft-template/model-card"
+    card_calls: list[Path] = []
+
+    class _FakePeftModel:
+        def create_or_update_model_card(self, output_dir: str | Path) -> None:
+            target = Path(output_dir)
+            card_calls.append(target)
+            (target / "README.md").write_text(
+                f"---\nlibrary_name: peft\n---\nSee {external_url}\n",
+                encoding="utf-8",
+            )
+
+        def save_pretrained(self, save_directory: str | Path) -> None:
+            out = Path(save_directory)
+            out.mkdir(parents=True, exist_ok=True)
+            self.create_or_update_model_card(out)
+
+    orig_create_card = _FakePeftModel.create_or_update_model_card
+    fake_peft = SimpleNamespace(
+        PeftModel=_FakePeftModel,
+        peft_model=SimpleNamespace(PeftModel=_FakePeftModel),
+    )
+    fake_train_mod = SimpleNamespace()
+    fake_ckpt_mod = SimpleNamespace()
+
+    restore = install_vendor_serialization_guards(
+        fake_train_mod,
+        fake_ckpt_mod,
+        repo_root=repo_root,
+        allowed_scratch_root=scratch_root,
+        peft_mod=fake_peft,
+    )
+    try:
+        model = _FakePeftModel()
+        assert model.create_or_update_model_card(epoch_dir) is None
+        model.save_pretrained(epoch_dir)
+        assert card_calls == []
+        assert not (epoch_dir / "README.md").exists()
+        scanned = _scan_all_checkpoint_artifacts(
+            epoch_dir,
+            allowed_scratch_root=scratch_root,
+            repo_root=repo_root,
+        )
+        assert scanned
+    finally:
+        restore()
+
+    assert _FakePeftModel.create_or_update_model_card is orig_create_card
+
+    # Also verify fallback import discovery when peft_mod=None and peft is importable via sys.modules
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setitem(sys.modules, "peft.peft_model", fake_peft.peft_model)
+    restore_auto = install_vendor_serialization_guards(
+        fake_train_mod,
+        fake_ckpt_mod,
+        repo_root=repo_root,
+        allowed_scratch_root=scratch_root,
+    )
+    try:
+        _FakePeftModel().save_pretrained(epoch_dir)
+        assert card_calls == []
+        assert not (epoch_dir / "README.md").exists()
+    finally:
+        restore_auto()
+
+    # If a real README.md with an external URL is written (e.g., unguarded), scanner MUST still reject SEC003
+    _FakePeftModel().save_pretrained(epoch_dir)
+    assert len(card_calls) == 1
+    assert (epoch_dir / "README.md").is_file()
+    with pytest.raises(ValueError, match="SEC003"):
+        _scan_all_checkpoint_artifacts(
+            epoch_dir,
+            allowed_scratch_root=scratch_root,
+            repo_root=repo_root,
+        )
