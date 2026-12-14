@@ -24,6 +24,7 @@ from kevh.dataset.schema import (
 from kevh.dataset.sources import load_source_docs
 
 MIN_GOLDEN_PER_NODE = 40
+# Retained for backward-compatible imports; runtime validation derives expected L1 nodes from config.
 EXPECTED_L1_NODE_COUNT = 11
 
 # Verified corpus facts from spike-06 / external/ai-harness (read-only baseline)
@@ -154,6 +155,30 @@ def _render_jsonl(samples: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _resolve_active_extractor_modules(
+    l1_nodes_by_id: Mapping[str, Mapping[str, Any]],
+) -> list[Any]:
+    """Resolve active L1 extractor modules for registered L1 nodes in canonical order."""
+    if not l1_nodes_by_id:
+        raise ValueError("No L1 nodes registered in config/nodes.json (active L1 node set is empty).")
+
+    missing_extractors = sorted(
+        node_id for node_id in l1_nodes_by_id if node_id not in EXTRACTORS_BY_NODE_ID
+    )
+    if missing_extractors:
+        raise RuntimeError(
+            "Registered L1 nodes in config/nodes.json missing extractor module(s): "
+            + ", ".join(missing_extractors)
+        )
+
+    active_modules = [m for m in L1_EXTRACTOR_MODULES if m.NODE_ID in l1_nodes_by_id]
+    seen_ids = {m.NODE_ID for m in active_modules}
+    for node_id in sorted(l1_nodes_by_id):
+        if node_id not in seen_ids:
+            active_modules.append(EXTRACTORS_BY_NODE_ID[node_id])
+    return active_modules
+
+
 def _parse_jsonl(path: Path) -> list[dict[str, Any]]:
     raw = path.read_text(encoding="utf-8")
     items: list[dict[str, Any]] = []
@@ -234,13 +259,21 @@ def build_validation_report(
         shingle_k=shingle_k,
     )
 
+    if not l1_nodes_by_id:
+        raise ValueError("Registered L1 node set (l1_nodes_by_id) must not be empty.")
+
     present_nodes = sorted(per_node_samples.keys())
     expected_nodes = sorted(l1_nodes_by_id.keys())
-    l1_exact_match = present_nodes == expected_nodes and len(present_nodes) == EXPECTED_L1_NODE_COUNT
+    l1_exact_match = present_nodes == expected_nodes
 
     per_node_report: dict[str, Any] = {}
     golden_threshold_ok = True
-    for node_id in [m.NODE_ID for m in L1_EXTRACTOR_MODULES]:
+    canonical_order = [m.NODE_ID for m in L1_EXTRACTOR_MODULES if m.NODE_ID in l1_nodes_by_id]
+    canonical_set = set(canonical_order)
+    ordered_node_ids = canonical_order + sorted(
+        nid for nid in l1_nodes_by_id if nid not in canonical_set
+    )
+    for node_id in ordered_node_ids:
         node_samples = per_node_samples.get(node_id, [])
         node_splits = Counter(str(s["split"]) for s in node_samples)
         node_labels = Counter(str(s["label"]) for s in node_samples)
@@ -336,13 +369,10 @@ def extract_all_samples(
     cache_path: Path | None = None,
     use_cache: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, Any]]:
-    """Run all 11 L1 extractors with optional source_sha256 incremental caching."""
+    """Run active L1 extractors with optional source_sha256 incremental caching."""
     base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
     l1_nodes_by_id = load_l1_nodes_by_id(base_root)
-    if sorted(l1_nodes_by_id.keys()) != sorted(EXTRACTORS_BY_NODE_ID.keys()):
-        raise RuntimeError(
-            "Registered L1 nodes in config/nodes.json do not match extractor modules."
-        )
+    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id)
 
     patterns = secrets.load_patterns(base_root / "config" / "secret_patterns.txt")
     shared_fp = _shared_code_fingerprint()
@@ -353,7 +383,7 @@ def extract_all_samples(
     all_samples: list[dict[str, Any]] = []
     cache_status: dict[str, str] = {}
 
-    for module in L1_EXTRACTOR_MODULES:
+    for module in active_modules:
         node_id = module.NODE_ID
         redline.assert_l1(node_id, path=base_root / "config" / "nodes.json")
         docs = load_source_docs(
@@ -407,6 +437,7 @@ def build_dataset(
     )
 
     l1_nodes_by_id = load_l1_nodes_by_id(base_root)
+    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id)
     patterns = secrets.load_patterns(base_root / "config" / "secret_patterns.txt")
 
     all_samples, cache_status, new_cache = extract_all_samples(
@@ -456,7 +487,7 @@ def build_dataset(
         elif split == "val":
             val_all.append(sample)
 
-    for module in L1_EXTRACTOR_MODULES:
+    for module in active_modules:
         node_id = module.NODE_ID
         node_golden = golden_by_node[node_id]
         (golden_dir / f"{node_id}.jsonl").write_text(
@@ -496,13 +527,16 @@ def check_dataset(
     base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
     out_root = base_root if output_root is None else Path(output_root).resolve()
 
+    l1_nodes_by_id = load_l1_nodes_by_id(base_root)
+    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id)
+
     errors: list[str] = []
     golden_dir = out_root / "data" / "golden"
     lora_dir = out_root / "data" / "lora"
     report_path = out_root / "reports" / "dataset-validation.json"
 
     expected_files: list[Path] = [
-        golden_dir / f"{m.NODE_ID}.jsonl" for m in L1_EXTRACTOR_MODULES
+        golden_dir / f"{m.NODE_ID}.jsonl" for m in active_modules
     ] + [
         golden_dir / "all.jsonl",
         lora_dir / "train.jsonl",
@@ -516,7 +550,6 @@ def check_dataset(
     if errors:
         return {"ok": False, "errors": errors}
 
-    l1_nodes_by_id = load_l1_nodes_by_id(base_root)
     patterns = secrets.load_patterns(base_root / "config" / "secret_patterns.txt")
 
     # 1. Validate on-disk files directly
@@ -525,7 +558,7 @@ def check_dataset(
     disk_val_all = _parse_jsonl(lora_dir / "val.jsonl")
 
     disk_per_node_golden: list[dict[str, Any]] = []
-    for module in L1_EXTRACTOR_MODULES:
+    for module in active_modules:
         node_path = golden_dir / f"{module.NODE_ID}.jsonl"
         node_rows = _parse_jsonl(node_path)
         for row in node_rows:

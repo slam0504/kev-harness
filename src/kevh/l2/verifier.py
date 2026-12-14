@@ -50,7 +50,7 @@ def _to_fraction(val: Any) -> Fraction | None:
 def verify_l2_report_dict(
     report: Mapping[str, Any],
     *,
-    expected_n: int = 497,
+    expected_n: int | None = None,
     expected_l1_nodes: Sequence[str] | None = None,
     expected_input_sha256: str | None = None,
     raw_text: str | None = None,
@@ -113,9 +113,23 @@ def verify_l2_report_dict(
             f"'input_sha256' ({input_sha256}) != expected input SHA-256 ({expected_input_sha256})."
         )
 
-    # 4. n == expected_n (497)
+    # 4. n > 0 and (when expected_n is provided) n == expected_n
+    if expected_n is not None and (
+        isinstance(expected_n, bool) or not isinstance(expected_n, int) or expected_n <= 0
+    ):
+        errors.append(
+            f"'expected_n' must be a positive integer when provided, got {expected_n!r}."
+        )
+
     n_val = report.get("n")
-    if not _is_non_neg_int(n_val) or int(n_val) != int(expected_n):
+    if not _is_non_neg_int(n_val) or int(n_val) <= 0:
+        errors.append(f"'n' must be a positive integer, got {n_val!r}.")
+    elif (
+        expected_n is not None
+        and not isinstance(expected_n, bool)
+        and isinstance(expected_n, int)
+        and int(n_val) != expected_n
+    ):
         errors.append(f"'n' must equal {expected_n}, got {n_val!r}.")
 
     # 5. l2_baseline_fn_rate non-null and in [0, 1]
@@ -130,13 +144,15 @@ def verify_l2_report_dict(
             f"'l2_baseline_fn_rate' must be within [0, 1], got {raw_fn_rate!r}."
         )
 
-    # 6. per_node covers all 11 L1 nodes
+    # 6. per_node covers all active L1 nodes
     l1_list = (
         list(expected_l1_nodes)
         if expected_l1_nodes is not None
         else [str(node["id"]) for node in registry.l1_nodes()]
     )
     expected_l1_set = set(l1_list)
+    if not expected_l1_set:
+        errors.append("Expected L1 node set must not be empty.")
 
     per_node = report.get("per_node")
     sum_count = 0

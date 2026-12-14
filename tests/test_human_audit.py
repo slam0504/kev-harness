@@ -491,3 +491,60 @@ def test_committed_human_audit_sheet_exists_and_passes_secret_scan(repo_root: Pa
         allowed_url_prefixes=(),
     )
     assert findings == [], f"Secret scan findings in human-audit-sheet.csv: {findings}"
+
+
+def test_sampler_and_audit_sheet_public_5_wf_nodes_20_samples(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Human audit sampler works dynamically on 5 WF-* public nodes with 20 golden samples."""
+    all_nodes_cfg = json.loads((repo_root / "config" / "nodes.json").read_text(encoding="utf-8"))
+    wf_nodes = [n for n in all_nodes_cfg["nodes"] if str(n["id"]).startswith("WF-")]
+    wf_l1_ids = [str(n["id"]) for n in wf_nodes if n.get("tier") == "L1"]
+    assert wf_l1_ids == ["WF-01", "WF-03", "WF-08", "WF-12", "WF-15"]
+
+    records = [
+        rec
+        for rec in load_golden_records(repo_root / "data" / "golden" / "all.jsonl")
+        if rec["node_id"] in wf_l1_ids
+    ]
+
+    pub_repo = tmp_path / "pub_repo"
+    (pub_repo / "config").mkdir(parents=True)
+    (pub_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": wf_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "secret_patterns.txt").write_text(
+        (repo_root / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    assert [str(n["id"]) for n in registry.l1_nodes()] == wf_l1_ids
+    subset_20: list[dict] = []
+    for nid in wf_l1_ids:
+        subset_20.extend([r for r in records if r["node_id"] == nid][:4])
+    assert len(subset_20) == 20
+    (pub_repo / "data" / "golden").mkdir(parents=True)
+    (pub_repo / "data" / "golden" / "all.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in subset_20) + "\n",
+        encoding="utf-8",
+    )
+
+    sampled = stratified_sample(subset_20, per_node=2, seed=DEFAULT_AUDIT_SEED)
+    assert len(sampled) == 10
+    assert {r["node_id"] for r in sampled} == set(wf_l1_ids)
+
+    csv_path = tmp_path / "public_audit.csv"
+    write_audit_sheet_csv(sampled, csv_path)
+    rows = list(csv.DictReader(csv_path.open(encoding="utf-8")))
+    assert len(rows) == 10
+    for row in rows:
+        row["reviewer_label"] = row["auto_label"]
+    _write_csv(csv_path, AUDIT_SHEET_COLUMNS, rows)
+    report = import_audit_csv(csv_path)
+    assert report["total_rows"] == 10
+    assert report["reviewed_count"] == 10
+    assert report["overall"]["raw_agreement"] == pytest.approx(1.0)

@@ -86,9 +86,15 @@ def _make_sample_records(samples: list[dict[str, Any]], *, confidence: float, ac
     return records
 
 
-def _write_valid_l2_file(path: Path, *, fn_count: int = 20, hrp: int = 200) -> dict[str, Any]:
-    l1_nodes = registry.l1_nodes()
-    n = 497
+def _write_valid_l2_file(
+    path: Path,
+    *,
+    fn_count: int = 20,
+    hrp: int = 200,
+    n: int = 497,
+    l1_nodes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    l1_nodes = registry.l1_nodes() if l1_nodes is None else l1_nodes
     base_cnt = n // len(l1_nodes)
     counts = [base_cnt] * len(l1_nodes)
     counts[0] += n - sum(counts)
@@ -844,3 +850,153 @@ def test_m3_b4_rejects_pii_and_secrets_before_any_report_write(
     assert not out_json3.exists()
     assert not out_md3.exists()
     assert not rb_file3.exists()
+
+
+def test_run_offline_benchmark_public_5_wf_nodes_20_samples(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Single-model runner and verifier succeed in public mode (5 WF-* nodes, n=20, no spike06)."""
+    import shutil
+
+    pub_repo = tmp_path / "pub_repo"
+    (pub_repo / "config").mkdir(parents=True)
+    (pub_repo / "data" / "lora").mkdir(parents=True)
+    (pub_repo / "data" / "golden").mkdir(parents=True)
+
+    all_nodes_cfg = json.loads((REPO_ROOT / "config" / "nodes.json").read_text(encoding="utf-8"))
+    wf_nodes = [n for n in all_nodes_cfg["nodes"] if str(n["id"]).startswith("WF-")]
+    (pub_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": wf_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "roots.json").write_text(
+        json.dumps({"workflow": "../workflow"}, indent=2),
+        encoding="utf-8",
+    )
+    for cfg_name in ("thresholds.json", "secret_patterns.txt"):
+        shutil.copy2(REPO_ROOT / "config" / cfg_name, pub_repo / "config" / cfg_name)
+
+    wf_l1 = [n for n in wf_nodes if n.get("tier") == "L1"]
+    assert len(wf_l1) == 5
+
+    def _make_wf_samples(split: str, count: int) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for idx in range(count):
+            node = wf_l1[idx % len(wf_l1)]
+            nid = str(node["id"])
+            prim = str(node["primitive"])
+            if prim == "choice":
+                crit = {"complex": "hard", "medium": "mid", "simple": "easy"}
+                lbl = "complex" if idx % 2 == 0 else "simple"
+            else:
+                crit = {"true": "yes", "false": "no"}
+                lbl = "true" if idx % 2 == 0 else "false"
+            rows.append(
+                {
+                    "sample_id": f"{nid}-{split}-{idx:03d}",
+                    "node_id": nid,
+                    "primitive": prim,
+                    "split": split,
+                    "label": lbl,
+                    "status": "draft",
+                    "conflict_note": "可能衝突，待核准",
+                    "source_ref": "@workflow/README.md",
+                    "source_sha256": "c" * 64,
+                    "state": {"section_heading": "test", "source_excerpt": f"sample {idx}"},
+                    "questions": {
+                        "q": {
+                            "type": prim,
+                            "instructions": f"Evaluate {nid}",
+                            "criteria": crit,
+                        }
+                    },
+                }
+            )
+        return rows
+
+    val_rows = _make_wf_samples("val", 10)
+    golden_rows = _make_wf_samples("golden", 20)
+    (pub_repo / "data" / "lora" / "val.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in val_rows) + "\n",
+        encoding="utf-8",
+    )
+    (pub_repo / "data" / "golden" / "all.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in golden_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+
+    l2_file = tmp_path / "l2-pub-20.json"
+    _write_valid_l2_file(l2_file, fn_count=2, hrp=10, n=20, l1_nodes=wf_l1)
+
+    def _stub_run_kev(
+        model_size: str,
+        samples_val: Any,
+        samples_golden: Any,
+        *,
+        repo_root: Path,
+        vendor_dir: Path,
+        port: int,
+        health_timeout_s: int = 180,
+        sandbox_profile_path: Path | None = None,
+        checkpoint_run: Path | str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "model": f"kev-{model_size}",
+            "backend": "kev-mlx-http",
+            "isolation_mode": "one_question_per_request",
+            "server_meta": {"run": checkpoint_id or ".scratch/pub-lora", "backend": "mlx", "device": "mps"},
+            "offline_proof": {
+                "enforcement": "sandbox_exec_loopback_and_lsof",
+                "sandbox_profile": "loopback_only",
+                "sandbox_enforced": True,
+                "lsof_checks_passed": 2,
+                "lsof_checks": [],
+                "outbound_sockets_detected": 0,
+            },
+            "val_records": _make_sample_records(list(samples_val), confidence=0.95, accuracy_ratio=0.95),
+            "golden_records": _make_sample_records(list(samples_golden), confidence=0.95, accuracy_ratio=0.95),
+            "memory": {"peak_rss_mb": 300.0},
+        }
+
+    monkeypatch.setattr(runner_mod, "_resolve_asset_dir", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(
+        runner_mod,
+        "probe_offline_enforcement",
+        lambda *args, **kwargs: {
+            "mode": "sandbox_exec_and_lsof_audit",
+            "sandbox_exec_bin": "/usr/bin/sandbox-exec",
+            "lsof_bin": "/usr/sbin/lsof",
+            "strict_sb_path": tmp_path / "strict.sb",
+            "loopback_sb_path": tmp_path / "loopback.sb",
+            "sandbox_strict_laya": True,
+            "sandbox_loopback_kev": True,
+        },
+    )
+    monkeypatch.setattr(runner_mod, "run_kev_model", _stub_run_kev)
+
+    report = run_offline_benchmark(
+        repo_root=pub_repo,
+        report_mode="single_model",
+        model="kev-4b",
+        checkpoint_id="lora/pub-wf-r16",
+        checkpoint_run=".scratch/pub-wf-r16",
+        l2_baseline_path=l2_file,
+    )
+    assert report["dataset"]["golden_count"] == 20
+    assert report["dataset"]["l1_node_count"] == 5
+    assert report["verdict"] == "GO"
+    raw_json = json.dumps(report, ensure_ascii=False)
+    errs = _VERIFY_MOD.verify_report_dict(
+        json.loads(raw_json),
+        expected_thresholds=registry.load_thresholds(pub_repo / "config" / "thresholds.json"),
+        expected_golden_count=20,
+        expected_l1_nodes=[str(n["id"]) for n in wf_l1],
+        raw_text=raw_json,
+        l2_baseline_path=l2_file,
+    )
+    assert errs == [], errs

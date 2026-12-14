@@ -152,3 +152,20 @@ def test_b7_exact_confidence_sum_and_fraction_roundtrip_on_497_boundary() -> Non
     b6 = compute_ece([0.955433] * 497, [True] * 450 + [False] * 47, n_bins=10)
     assert exact_ece_fraction_from_bins(b6["bins"], 497) == Fraction(24850201, 497000000)
     assert exact_ece_fraction_from_bins(b6["bins"], 497) > Fraction(1, 20)
+
+
+def test_dynamic_sample_sizes_20_and_220_exact_ece_threshold_boundary() -> None:
+    """ECE calculation and exact Fraction roundtrip work cleanly on smaller public-mode sample counts."""
+    # n = 20: 19/20 = 0.95 accuracy at 0.90 confidence -> exact ECE = 0.05 == Fraction(1, 20)
+    res_20 = compute_ece([0.90] * 20, [True] * 19 + [False], n_bins=10)
+    assert res_20["total_count"] == 20
+    assert exact_ece_fraction_from_bins(res_20["bins"], 20) == Fraction(1, 20)
+
+    # n = 220: 209/220 = 0.95 accuracy at 0.90 confidence -> exact ECE = 0.05 == Fraction(1, 20)
+    res_220 = compute_ece([0.90] * 220, [True] * 209 + [False] * 11, n_bins=10)
+    assert res_220["total_count"] == 220
+    assert exact_ece_fraction_from_bins(res_220["bins"], 220) == Fraction(1, 20)
+
+    # n = 220 slightly over 0.05 (|0.8999 - 0.95| = 0.0501 > 0.05) -> > Fraction(1, 20)
+    over_220 = compute_ece([0.8999] * 220, [True] * 209 + [False] * 11, n_bins=10)
+    assert exact_ece_fraction_from_bins(over_220["bins"], 220) > Fraction(1, 20)

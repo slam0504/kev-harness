@@ -1604,6 +1604,7 @@ def test_m3_probe_l2_baseline_empirical_and_fail_loud(tmp_path: Path) -> None:
     assert legacy["empirical_golden_l2_available"] is False
 
     # 2. Valid empirical L2 baseline report -> exact bit-for-bit l2_baseline_fn_rate
+    _write_dummy_jsonl(tmp_path / "data" / "golden" / "all.jsonl", 497)
     l2_rep = _build_valid_l2_report(fn_count=17, high_risk_positive_count=239)
     l2_file = tmp_path / "l2-baseline-benchmark.json"
     l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1643,12 +1644,176 @@ def test_m3_probe_l2_baseline_empirical_and_fail_loud(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         probe_l2_baseline(repo_root=tmp_path, l2_report_path=unsafe_file)
 
-    # 8. n != 497 -> ValueError
+    # 8. Dynamic expected_n=None matches real dataset row count; explicit expected_n works without dataset files; n<=0 fails
     short_rep = _build_valid_l2_report(n=100, high_risk_positive_count=50, fn_count=2)
     short_file = tmp_path / "short-l2.json"
     short_file.write_text(json.dumps(short_rep), encoding="utf-8")
+
+    repo_100 = tmp_path / "repo_100"
+    _write_dummy_jsonl(repo_100 / "data" / "public" / "all.jsonl", 100)
+    short_probe = probe_l2_baseline(repo_root=repo_100, l2_report_path=short_file)
+    assert short_probe["n"] == 100
+    assert short_probe["empirical_golden_l2_available"] is True
+
+    no_data_repo = tmp_path / "no_data_repo"
+    no_data_repo.mkdir()
+    explicit_probe = probe_l2_baseline(
+        repo_root=no_data_repo,
+        l2_report_path=short_file,
+        expected_n=100,
+    )
+    assert explicit_probe["n"] == 100
+    assert explicit_probe["empirical_golden_l2_available"] is True
+
+    with pytest.raises(ValueError, match="497"):
+        probe_l2_baseline(repo_root=tmp_path, l2_report_path=short_file, expected_n=497)
+
+    empty_rep = _build_valid_l2_report(n=11, high_risk_positive_count=5, fn_count=1)
+    empty_rep["n"] = 0
+    empty_file = tmp_path / "empty-l2.json"
+    empty_file.write_text(json.dumps(empty_rep), encoding="utf-8")
     with pytest.raises(ValueError):
-        probe_l2_baseline(repo_root=tmp_path, l2_report_path=short_file)
+        probe_l2_baseline(repo_root=tmp_path, l2_report_path=empty_file)
+
+
+def _write_dummy_jsonl(path: Path, count: int, *, include_blank_lines: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps({"sample_id": f"S-{idx:03d}"}) for idx in range(count)]
+    if include_blank_lines:
+        lines.insert(0, "")
+        lines.append("   ")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_m3_b1_probe_l2_baseline_dynamic_golden_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kevh.bench.verdict import probe_l2_baseline
+
+    # 1. Negative test: repo has 497 golden rows; self-consistent n=11 report MUST be rejected even with expected_n=None
+    repo_497 = tmp_path / "repo_497"
+    _write_dummy_jsonl(repo_497 / "data" / "golden" / "all.jsonl", 497)
+    partial_11 = _build_valid_l2_report(n=11, high_risk_positive_count=5, fn_count=1)
+    partial_11_file = tmp_path / "partial-11.json"
+    partial_11_file.write_text(json.dumps(partial_11), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="497"):
+        probe_l2_baseline(repo_root=repo_497, l2_report_path=partial_11_file, expected_n=None)
+
+    # Matching 497-sample report passes with expected_n=None
+    full_497 = _build_valid_l2_report(n=497, high_risk_positive_count=200, fn_count=12)
+    full_497_file = tmp_path / "full-497.json"
+    full_497_file.write_text(json.dumps(full_497), encoding="utf-8")
+    res_497 = probe_l2_baseline(repo_root=repo_497, l2_report_path=full_497_file, expected_n=None)
+    assert res_497["empirical_golden_l2_available"] is True
+    assert res_497["n"] == 497
+
+    # Priority: data/golden/all.jsonl (497) takes precedence over data/public/all.jsonl (20)
+    _write_dummy_jsonl(repo_497 / "data" / "public" / "all.jsonl", 20)
+    rep_20_11nodes = _build_valid_l2_report(n=20, high_risk_positive_count=10, fn_count=1)
+    rep_20_11nodes_file = tmp_path / "rep-20-11nodes.json"
+    rep_20_11nodes_file.write_text(json.dumps(rep_20_11nodes), encoding="utf-8")
+    with pytest.raises(ValueError, match="497"):
+        probe_l2_baseline(repo_root=repo_497, l2_report_path=rep_20_11nodes_file, expected_n=None)
+
+    # Explicit golden_path override (20 rows) rejects n=11 and accepts n=20
+    explicit_golden = tmp_path / "custom-golden-20.jsonl"
+    _write_dummy_jsonl(explicit_golden, 20, include_blank_lines=True)
+    with pytest.raises(ValueError, match="20"):
+        probe_l2_baseline(
+            repo_root=repo_497,
+            l2_report_path=partial_11_file,
+            expected_n=None,
+            golden_path=explicit_golden,
+        )
+    res_explicit = probe_l2_baseline(
+        repo_root=repo_497,
+        l2_report_path=rep_20_11nodes_file,
+        expected_n=None,
+        golden_path=explicit_golden,
+    )
+    assert res_explicit["empirical_golden_l2_available"] is True
+    assert res_explicit["n"] == 20
+
+    # Missing or empty explicit golden_path fails loud
+    with pytest.raises(FileNotFoundError):
+        probe_l2_baseline(
+            repo_root=repo_497,
+            l2_report_path=rep_20_11nodes_file,
+            golden_path=tmp_path / "missing-golden.jsonl",
+        )
+    empty_golden = tmp_path / "empty-golden.jsonl"
+    empty_golden.write_text("\n  \n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no non-empty"):
+        probe_l2_baseline(
+            repo_root=repo_497,
+            l2_report_path=rep_20_11nodes_file,
+            golden_path=empty_golden,
+        )
+
+    # 2. Public mode (5 WF-* nodes + data/public/all.jsonl with 20 rows):
+    #    negative n=11 rejected, positive n=20 dynamically resolved and accepted
+    pub_repo = tmp_path / "pub_repo_20"
+    (pub_repo / "config").mkdir(parents=True)
+    all_nodes = json.loads((REPO_ROOT / "config" / "nodes.json").read_text(encoding="utf-8"))
+    wf_nodes = [n for n in all_nodes["nodes"] if str(n["id"]).startswith("WF-")]
+    (pub_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": wf_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "secret_patterns.txt").write_text(
+        (REPO_ROOT / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    _write_dummy_jsonl(pub_repo / "data" / "public" / "all.jsonl", 20, include_blank_lines=True)
+
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+
+    pub_partial_11 = _build_valid_l2_report(n=11, high_risk_positive_count=5, fn_count=1)
+    pub_partial_file = tmp_path / "pub-partial-11.json"
+    pub_partial_file.write_text(json.dumps(pub_partial_11), encoding="utf-8")
+    with pytest.raises(ValueError, match="20"):
+        probe_l2_baseline(repo_root=pub_repo, l2_report_path=pub_partial_file, expected_n=None)
+
+    pub_full_20 = _build_valid_l2_report(n=20, high_risk_positive_count=10, fn_count=1)
+    pub_full_file = tmp_path / "pub-full-20.json"
+    pub_full_file.write_text(json.dumps(pub_full_20), encoding="utf-8")
+    pub_res = probe_l2_baseline(repo_root=pub_repo, l2_report_path=pub_full_file, expected_n=None)
+    assert pub_res["empirical_golden_l2_available"] is True
+    assert pub_res["n"] == 20
+
+    # 3. Fail-closed negative test: missing default dataset files (neither data/golden/all.jsonl
+    #    nor data/public/all.jsonl) with expected_n=None MUST raise FileNotFoundError
+    empty_repo = tmp_path / "repo_missing_datasets"
+    empty_repo.mkdir()
+    with pytest.raises(FileNotFoundError, match="data/golden/all.jsonl"):
+        probe_l2_baseline(repo_root=empty_repo, l2_report_path=pub_partial_file, expected_n=None)
+    # Explicit positive expected_n still succeeds without dataset files on disk
+    explicit_only = probe_l2_baseline(
+        repo_root=empty_repo, l2_report_path=pub_full_file, expected_n=20
+    )
+    assert explicit_only["empirical_golden_l2_available"] is True
+    assert explicit_only["n"] == 20
+
+    # 4. Fail-closed negative test: empty default dataset files (0 non-empty JSONL lines)
+    #    with expected_n=None MUST raise ValueError
+    empty_golden_repo = tmp_path / "repo_empty_golden"
+    (empty_golden_repo / "data" / "golden").mkdir(parents=True)
+    (empty_golden_repo / "data" / "golden" / "all.jsonl").write_text("\n   \n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no non-empty"):
+        probe_l2_baseline(
+            repo_root=empty_golden_repo, l2_report_path=pub_partial_file, expected_n=None
+        )
+
+    empty_public_repo = tmp_path / "repo_empty_public"
+    (empty_public_repo / "data" / "public").mkdir(parents=True)
+    (empty_public_repo / "data" / "public" / "all.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="no non-empty"):
+        probe_l2_baseline(
+            repo_root=empty_public_repo, l2_report_path=pub_partial_file, expected_n=None
+        )
 
 
 def test_m3_single_model_verdict_contract5_and_threshold_lock() -> None:
@@ -2245,3 +2410,114 @@ def test_m3_b4_single_model_verifier_blocks_checkpoint_id_email_and_secrets(tmp_
     )
     assert proc.returncode == 1
     assert "SEC003" in proc.stderr
+
+
+def test_public_and_overlay_probe_l2_baseline_and_threshold_locks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kevh.bench.verdict import assert_thresholds_locked, probe_l2_baseline
+    from kevh.lora.config import ThresholdViolation, verify_thresholds_unchanged
+
+    # 1. Public mode without spike06 alias: returns SOURCE_UNAVAILABLE smoothly (no KeyError)
+    pub_repo = tmp_path / "public_repo"
+    (pub_repo / "config").mkdir(parents=True)
+    all_nodes = json.loads((REPO_ROOT / "config" / "nodes.json").read_text(encoding="utf-8"))
+    wf_nodes = [n for n in all_nodes["nodes"] if str(n["id"]).startswith("WF-")]
+    (pub_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": wf_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "roots.json").write_text(
+        json.dumps({"workflow": "../workflow"}, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "thresholds.json").write_text(
+        (REPO_ROOT / "config" / "thresholds.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "secret_patterns.txt").write_text(
+        (REPO_ROOT / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    monkeypatch.delenv("KEVH_ROOT_SPIKE06", raising=False)
+
+    pub_probe = probe_l2_baseline(repo_root=pub_repo)
+    assert pub_probe["assumptions_status"] == "SOURCE_UNAVAILABLE"
+    assert pub_probe["empirical_golden_l2_available"] is False
+    assert pub_probe["l2_baseline_fn_rate"] is None
+    assert "497" not in pub_probe["note"]
+
+    # Public empirical L2 report with 5 WF-* nodes and n=220 (and n=20)
+    for sample_n in (20, 220):
+        _write_dummy_jsonl(pub_repo / "data" / "public" / "all.jsonl", sample_n)
+        l2_pub = _build_valid_l2_report(
+            n=sample_n,
+            high_risk_positive_count=sample_n // 2,
+            fn_count=1,
+        )
+        l2_pub_file = tmp_path / f"l2-pub-{sample_n}.json"
+        l2_pub_file.write_text(json.dumps(l2_pub, ensure_ascii=False, indent=2), encoding="utf-8")
+        res_dyn = probe_l2_baseline(repo_root=pub_repo, l2_report_path=l2_pub_file)
+        assert res_dyn["n"] == sample_n
+        assert res_dyn["empirical_golden_l2_available"] is True
+        res_exact = probe_l2_baseline(
+            repo_root=pub_repo, l2_report_path=l2_pub_file, expected_n=sample_n
+        )
+        assert res_exact["n"] == sample_n
+        with pytest.raises(ValueError, match="497"):
+            probe_l2_baseline(repo_root=pub_repo, l2_report_path=l2_pub_file, expected_n=497)
+
+    # 2. Overlay mode: 11 L1 nodes + spike06 alias + 497 samples
+    priv_dir = tmp_path / "private_overlay"
+    (priv_dir / "config").mkdir(parents=True)
+    private_nodes = [n for n in all_nodes["nodes"] if not str(n["id"]).startswith("WF-")]
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps({"nodes": private_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    spike_dir = tmp_path / "spike06_mock"
+    (spike_dir / "data").mkdir(parents=True)
+    (spike_dir / "data" / "baseline.json").write_text(
+        json.dumps({"assumptions_status": "UNVERIFIED_PARAMETRIC_MODEL"}),
+        encoding="utf-8",
+    )
+    (priv_dir / "config" / "roots.local.json").write_text(
+        json.dumps({"spike06": "../spike06_mock"}, indent=2),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+
+    overlay_probe = probe_l2_baseline(repo_root=pub_repo)
+    assert overlay_probe["assumptions_status"] == "UNVERIFIED_PARAMETRIC_MODEL"
+    assert overlay_probe["empirical_golden_l2_available"] is False
+    assert overlay_probe["l2_baseline_fn_rate"] is None
+
+    _write_dummy_jsonl(pub_repo / "data" / "golden" / "all.jsonl", 497)
+    l2_497 = _build_valid_l2_report(n=497, high_risk_positive_count=200, fn_count=12)
+    l2_497_file = tmp_path / "l2-overlay-497.json"
+    l2_497_file.write_text(json.dumps(l2_497, ensure_ascii=False, indent=2), encoding="utf-8")
+    assert probe_l2_baseline(repo_root=pub_repo, l2_report_path=l2_497_file)["n"] == 497
+    assert (
+        probe_l2_baseline(repo_root=pub_repo, l2_report_path=l2_497_file, expected_n=497)["n"]
+        == 497
+    )
+
+    # 3. Threshold locks (Contract 1) remain strictly immutable
+    canonical = registry.load_thresholds(REPO_ROOT / "config" / "thresholds.json")
+    assert_thresholds_locked(canonical)
+    assert verify_thresholds_unchanged(REPO_ROOT / "config" / "thresholds.json") == canonical
+
+    for relaxed in (
+        {"ece_max": 0.06, "abstain_rate_max": 0.35, "abstain_threshold_range": [0.75, 0.85]},
+        {"ece_max": 0.05, "abstain_rate_max": 0.40, "abstain_threshold_range": [0.75, 0.85]},
+        {"ece_max": 0.05, "abstain_rate_max": 0.35, "abstain_threshold_range": [0.70, 0.85]},
+    ):
+        with pytest.raises(ValueError, match="Threshold lock violation"):
+            assert_thresholds_locked(relaxed)
+        bad_th_file = tmp_path / "bad_thresholds.json"
+        bad_th_file.write_text(json.dumps(relaxed), encoding="utf-8")
+        with pytest.raises(ThresholdViolation):
+            verify_thresholds_unchanged(bad_th_file)

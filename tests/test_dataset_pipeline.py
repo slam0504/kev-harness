@@ -1839,3 +1839,159 @@ def test_incremental_idempotency_selective_recompute_and_check_cli(
         assert pre_m10_proc.returncode == 0, pre_m10_proc.stderr or pre_m10_proc.stdout
     else:
         assert proc.returncode == 0, proc.stderr
+
+
+def test_public_5_wf_nodes_and_overlay_11_nodes_dynamic_pipeline(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pipeline adapts dynamically to 5 WF-* public nodes, 11 overlay nodes, empty L1 error, and missing extractor error."""
+    from kevh.dataset import EXPECTED_L1_NODE_COUNT as PKG_EXPECTED_L1_NODE_COUNT
+    from kevh.dataset.pipeline import (
+        EXPECTED_L1_NODE_COUNT as MOD_EXPECTED_L1_NODE_COUNT,
+        build_validation_report,
+    )
+
+    assert PKG_EXPECTED_L1_NODE_COUNT == 11
+    assert MOD_EXPECTED_L1_NODE_COUNT == 11
+
+    wf_root = registry.resolve_root("workflow", repo_root=repo_root)
+    ah_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+    gas_root = registry.resolve_root("gas-modules-private", repo_root=repo_root)
+
+    all_nodes_cfg = json.loads((repo_root / "config" / "nodes.json").read_text(encoding="utf-8"))
+    wf_only_nodes = [n for n in all_nodes_cfg["nodes"] if str(n["id"]).startswith("WF-")]
+    non_wf_nodes = [n for n in all_nodes_cfg["nodes"] if not str(n["id"]).startswith("WF-")]
+
+    # 1. Public mode: 5 WF-* L1 nodes only (no AH-*/GAS-*, no spike06)
+    pub_repo = tmp_path / "pub_repo"
+    (pub_repo / "config").mkdir(parents=True)
+    (pub_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": wf_only_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "roots.json").write_text(
+        json.dumps({"workflow": "../workflow"}, indent=2),
+        encoding="utf-8",
+    )
+    shutil.copy2(
+        repo_root / "config" / "secret_patterns.txt",
+        pub_repo / "config" / "secret_patterns.txt",
+    )
+
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+
+    pub_out = tmp_path / "pub_out"
+    pub_res = build_dataset(
+        repo_root=pub_repo,
+        output_root=pub_out,
+        root_overrides={"workflow": wf_root},
+        use_cache=False,
+    )
+    assert pub_res["ok"] is True
+    pub_report = pub_res["report"]
+    expected_wf_ids = ["WF-01", "WF-03", "WF-08", "WF-12", "WF-15"]
+    assert pub_report["node_guard"]["expected_l1_nodes"] == expected_wf_ids
+    assert pub_report["node_guard"]["present_nodes"] == expected_wf_ids
+    assert pub_report["node_guard"]["l1_node_count"] == 5
+    assert pub_report["node_guard"]["l1_exact_match"] is True
+    assert sorted(pub_report["per_node"].keys()) == expected_wf_ids
+    assert pub_report["totals"]["golden"] > 0
+
+    golden_files = sorted(p.name for p in (pub_out / "data" / "golden").glob("*.jsonl"))
+    assert golden_files == [
+        "WF-01.jsonl",
+        "WF-03.jsonl",
+        "WF-08.jsonl",
+        "WF-12.jsonl",
+        "WF-15.jsonl",
+        "all.jsonl",
+    ]
+    pub_check = check_dataset(
+        repo_root=pub_repo,
+        output_root=pub_out,
+        root_overrides={"workflow": wf_root},
+    )
+    assert pub_check["ok"] is True, pub_check["errors"]
+
+    # 2. Overlay mode: merge 6 private AH-*/GAS-* L1 nodes via KEV_HARNESS_PRIVATE_DIR -> 11 nodes
+    priv_dir = tmp_path / "priv_overlay"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps({"nodes": non_wf_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+
+    overlay_out = tmp_path / "overlay_out"
+    overlay_res = build_dataset(
+        repo_root=pub_repo,
+        output_root=overlay_out,
+        root_overrides={
+            "workflow": wf_root,
+            "ai-harness": ah_root,
+            "gas-modules-private": gas_root,
+        },
+        use_cache=False,
+    )
+    assert overlay_res["ok"] is True
+    assert overlay_res["report"]["node_guard"]["l1_node_count"] == 11
+    assert overlay_res["report"]["node_guard"]["l1_exact_match"] is True
+    assert overlay_res["report"]["totals"]["golden"] == 497
+    overlay_check = check_dataset(
+        repo_root=pub_repo,
+        output_root=overlay_out,
+        root_overrides={
+            "workflow": wf_root,
+            "ai-harness": ah_root,
+            "gas-modules-private": gas_root,
+        },
+    )
+    assert overlay_check["ok"] is True, overlay_check["errors"]
+
+    # 3. Empty L1 node set -> ValueError
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    empty_repo = tmp_path / "empty_l1_repo"
+    (empty_repo / "config").mkdir(parents=True)
+    l0_only = [n for n in wf_only_nodes if n.get("tier") == "L0"]
+    (empty_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": l0_only}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    shutil.copy2(
+        repo_root / "config" / "secret_patterns.txt",
+        empty_repo / "config" / "secret_patterns.txt",
+    )
+    with pytest.raises(ValueError, match="empty"):
+        extract_all_samples(repo_root=empty_repo, use_cache=False)
+    with pytest.raises(ValueError, match="empty"):
+        build_dataset(repo_root=empty_repo, output_root=tmp_path / "empty_out", use_cache=False)
+    with pytest.raises(ValueError, match="empty"):
+        check_dataset(repo_root=empty_repo, output_root=tmp_path / "empty_out")
+    with pytest.raises(ValueError, match="empty"):
+        build_validation_report([], l1_nodes_by_id={})
+
+    # 4. Registered L1 node missing extractor -> clear RuntimeError
+    missing_ext_repo = tmp_path / "missing_ext_repo"
+    (missing_ext_repo / "config").mkdir(parents=True)
+    bad_nodes = wf_only_nodes + [
+        {
+            "id": "WF-99",
+            "project": "workflow",
+            "tier": "L1",
+            "primitive": "noul",
+            "threshold": 0.85,
+        }
+    ]
+    (missing_ext_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": bad_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    shutil.copy2(
+        repo_root / "config" / "secret_patterns.txt",
+        missing_ext_repo / "config" / "secret_patterns.txt",
+    )
+    with pytest.raises(RuntimeError, match="WF-99"):
+        extract_all_samples(repo_root=missing_ext_repo, use_cache=False)

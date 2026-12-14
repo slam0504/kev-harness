@@ -240,43 +240,107 @@ def _resolve_model_ece_fraction(entry: Mapping[str, Any]) -> Fraction:
     return _to_fraction(_coerce_metric(raw_ece))
 
 
+def _count_nonempty_jsonl_lines(path: Path) -> int:
+    return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
+def _resolve_candidate_path(path: Path | str, root_path: Path) -> Path:
+    cand = Path(path)
+    if cand.is_absolute():
+        return cand
+    if (root_path / cand).is_file():
+        return root_path / cand
+    if cand.is_file():
+        return cand
+    return root_path / cand
+
+
+def _resolve_golden_expected_n(
+    root_path: Path,
+    golden_path: Path | str | None,
+) -> int:
+    """Resolve expected sample count from an explicit golden file or repo dataset defaults.
+
+    Fails closed: raises `FileNotFoundError` if no dataset file exists, or `ValueError` if
+    the resolved dataset contains no non-empty JSONL lines.
+    """
+    if golden_path is not None:
+        golden_file = _resolve_candidate_path(golden_path, root_path)
+        if not golden_file.is_file():
+            raise FileNotFoundError(f"Golden dataset not found: {golden_file.name}")
+        line_count = _count_nonempty_jsonl_lines(golden_file)
+        if line_count <= 0:
+            raise ValueError(
+                f"Golden dataset contains no non-empty JSONL lines: {golden_file.name}"
+            )
+        return line_count
+
+    for rel_parts in (("data", "golden", "all.jsonl"), ("data", "public", "all.jsonl")):
+        candidate_golden = root_path.joinpath(*rel_parts)
+        if candidate_golden.is_file():
+            line_count = _count_nonempty_jsonl_lines(candidate_golden)
+            if line_count <= 0:
+                rel_display = "/".join(rel_parts)
+                raise ValueError(
+                    f"Golden dataset contains no non-empty JSONL lines: {rel_display}"
+                )
+            return line_count
+
+    raise FileNotFoundError(
+        "Cannot resolve expected_n for empirical L2 baseline verification: "
+        "neither data/golden/all.jsonl nor data/public/all.jsonl exists "
+        "(provide expected_n or golden_path explicitly)."
+    )
+
+
 def probe_l2_baseline(
     repo_root: Path | str | None = None,
     *,
     l2_report_path: Path | str | None = None,
     require_empirical: bool = False,
-    expected_n: int = 497,
+    expected_n: int | None = None,
+    golden_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Load empirical L2 baseline report (fail-loud) or audit `@spike06/data/baseline.json` (legacy A4).
 
     - When `l2_report_path` is provided or `require_empirical=True`: loads and validates the
       empirical L2 baseline report against Contract 3 (`kevh.l2.verifier.verify_l2_report_dict`).
+      When `expected_n` is `None`, dynamically resolves the expected sample count from `golden_path`
+      (if provided) or the first existing default dataset at `repo_root / "data/golden/all.jsonl"`
+      or `repo_root / "data/public/all.jsonl"`, failing closed if missing (`FileNotFoundError`)
+      or empty (`ValueError`).
       Raises `FileNotFoundError` if missing, or `ValueError` on corrupted JSON, null/out-of-range
-      `l2_baseline_fn_rate`, failed `secret_scan_passed`, `n != expected_n`, or any Contract 3 error.
+      `l2_baseline_fn_rate`, failed `secret_scan_passed`, empty/invalid `n`, `n != expected_n`,
+      or any Contract 3 error.
     - When neither is specified (legacy Phase 1 3-model default): audits `@spike06/data/baseline.json`
-      and honestly returns `l2_baseline_fn_rate = None` when parametric/unverified.
+      (returning `SOURCE_UNAVAILABLE` when `spike06` is absent in public mode) and honestly
+      returns `l2_baseline_fn_rate = None` when parametric/unverified.
     """
     if l2_report_path is not None or require_empirical:
+        if expected_n is not None and (
+            isinstance(expected_n, bool) or not isinstance(expected_n, int) or expected_n <= 0
+        ):
+            raise ValueError(
+                f"expected_n must be a positive integer when provided, got {expected_n!r}."
+            )
         root_path = (
             Path(repo_root).resolve() if repo_root is not None else registry.find_repo_root()
         )
         if l2_report_path is None:
             report_file = root_path / "reports" / "l2-baseline-benchmark.json"
         else:
-            cand = Path(l2_report_path)
-            if cand.is_absolute():
-                report_file = cand
-            elif (root_path / cand).is_file():
-                report_file = root_path / cand
-            elif cand.is_file():
-                report_file = cand
-            else:
-                report_file = root_path / cand
+            report_file = _resolve_candidate_path(l2_report_path, root_path)
 
         if not report_file.is_file():
             raise FileNotFoundError(
                 f"Empirical L2 baseline report not found: {report_file.name}"
             )
+
+        resolved_expected_n = (
+            expected_n
+            if expected_n is not None
+            else _resolve_golden_expected_n(root_path, golden_path)
+        )
 
         raw_text = report_file.read_text(encoding="utf-8")
         try:
@@ -292,7 +356,7 @@ def probe_l2_baseline(
 
         errors = verify_l2_report_dict(
             payload,
-            expected_n=expected_n,
+            expected_n=resolved_expected_n,
             raw_text=raw_text,
         )
         if errors:
@@ -349,11 +413,32 @@ def probe_l2_baseline(
             assumptions_status = str(payload.get("assumptions_status", "UNKNOWN"))
             if assumptions_status == "VERIFIED_EMPIRICAL_GOLDEN_L2":
                 raw_fn = payload.get("l2_empirical_golden_fn_rate")
-                if isinstance(raw_fn, (int, float)):
+                if isinstance(raw_fn, (int, float)) and not isinstance(raw_fn, bool):
                     l2_baseline_fn_rate = float(raw_fn)
                     verified_empirical = True
     except (KeyError, OSError, ValueError, json.JSONDecodeError):
         assumptions_status = "SOURCE_UNAVAILABLE"
+
+    if assumptions_status == "SOURCE_UNAVAILABLE":
+        note = (
+            "假設 A4 揭露：@spike06/data/baseline.json 目前為 SOURCE_UNAVAILABLE"
+            "（未設定 spike06 別名或基準檔無法取得），故 l2_baseline_fn_rate 誠實記錄為 null；"
+            "依硬門檻誠實原則，缺乏實測 L2 FN 基準時不得裁決 GO，"
+            "最高僅能裁決 NO-GO（INCOMPLETE_L2_BASELINE）或 TRIGGER_LORA。"
+        )
+    elif verified_empirical and l2_baseline_fn_rate is not None:
+        note = (
+            f"假設 A4 實測基準：已載入 @spike06/data/baseline.json"
+            f"（assumptions_status={assumptions_status}），"
+            f"l2_baseline_fn_rate={l2_baseline_fn_rate}。"
+        )
+    else:
+        note = (
+            "假設 A4 揭露：經查證 @spike06/data/baseline.json 之 assumptions_status 為 "
+            f"{assumptions_status}（參數化假設模型，非黃金集實測 L2 偽陰性基準），"
+            "故 l2_baseline_fn_rate 誠實記錄為 null；依硬門檻誠實原則，缺乏實測 L2 FN 基準時"
+            "不得裁決 GO，最高僅能裁決 NO-GO（INCOMPLETE_L2_BASELINE）或 TRIGGER_LORA。"
+        )
 
     return {
         "assumption_id": "A4",
@@ -361,12 +446,7 @@ def probe_l2_baseline(
         "assumptions_status": assumptions_status,
         "empirical_golden_l2_available": verified_empirical,
         "l2_baseline_fn_rate": l2_baseline_fn_rate,
-        "note": (
-            "假設 A4 揭露：經查證 @spike06/data/baseline.json 之 assumptions_status 為 "
-            f"{assumptions_status}（參數化假設模型，非本 497 筆黃金集實測 L2 偽陰性基準），"
-            "故 l2_baseline_fn_rate 誠實記錄為 null；依硬門檻誠實原則，缺乏實測 L2 FN 基準時"
-            "不得裁決 GO，最高僅能裁決 NO-GO（INCOMPLETE_L2_BASELINE）或 TRIGGER_LORA。"
-        ),
+        "note": note,
     }
 
 

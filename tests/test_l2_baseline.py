@@ -682,3 +682,83 @@ def test_mocked_cli_subprocess_executor_and_markdown_render(
     md_text = render_l2_markdown_report(report)
     assert "# L2 Baseline Benchmark Report" in md_text
     assert secrets.scan_text(md_text, file_path="l2-baseline-benchmark.md") == []
+
+
+def test_verifier_dynamic_expected_n_public_5_wf_and_overlay_11_nodes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify verify_l2_report_dict supports dynamic expected_n in 5-WF public mode and 11-node overlay mode."""
+    all_nodes_cfg = json.loads((_REPO_ROOT / "config" / "nodes.json").read_text(encoding="utf-8"))
+    wf_nodes = [n for n in all_nodes_cfg["nodes"] if str(n["id"]).startswith("WF-")]
+    private_nodes = [n for n in all_nodes_cfg["nodes"] if not str(n["id"]).startswith("WF-")]
+
+    # 1. Public mode: 5 WF-* L1 nodes, smaller counts (n=20 and n=220)
+    pub_repo = tmp_path / "pub_repo"
+    (pub_repo / "config").mkdir(parents=True)
+    (pub_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": wf_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "secret_patterns.txt").write_text(
+        (_REPO_ROOT / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+
+    wf_defs = [
+        ("WF-01", "choice", "complex", {"complex": "hard", "medium": "mid", "simple": "easy"}),
+        ("WF-03", "noul", "true", None),
+        ("WF-08", "noul", "false", None),
+        ("WF-12", "noul", "true", None),
+        ("WF-15", "choice", "high_risk_split", {"high_risk_split": "split", "full_branch_workflow": "full"}),
+    ]
+    for sample_n in (20, 220):
+        records: list[dict[str, Any]] = []
+        for idx in range(sample_n):
+            nid, prim, lbl, crit = wf_defs[idx % len(wf_defs)]
+            records.append(_sample_record(f"{nid}-pub-{idx:03d}", nid, prim, lbl, criteria=crit))
+        in_file = tmp_path / f"pub_{sample_n}.jsonl"
+        _write_jsonl(in_file, records)
+
+        rep = run_l2_evaluation(
+            input_path=in_file,
+            executor="claude",
+            checkpoint_dir=tmp_path / f"ckpt_{sample_n}",
+            stub_fn=lambda p, s: json.dumps({"answer": s["label"], "reason": "ok"}),
+        )
+        assert rep["n"] == sample_n
+        assert sorted(rep["per_node"].keys()) == ["WF-01", "WF-03", "WF-08", "WF-12", "WF-15"]
+        assert verify_l2_report_dict(rep) == []
+        assert verify_l2_report_dict(rep, expected_n=sample_n) == []
+        errs_mismatch = verify_l2_report_dict(rep, expected_n=497)
+        assert any("497" in err for err in errs_mismatch)
+
+    # Empty n=0 must always fail even when expected_n=None
+    zero_rep = json.loads(json.dumps(rep))
+    zero_rep["n"] = 0
+    assert any("positive integer" in err for err in verify_l2_report_dict(zero_rep))
+
+    # 2. Overlay mode: 11 L1 nodes, n=497
+    priv_dir = tmp_path / "priv_overlay"
+    (priv_dir / "config").mkdir(parents=True)
+    (priv_dir / "config" / "nodes.local.json").write_text(
+        json.dumps({"nodes": private_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+
+    overlay_records = _all_11_l1_samples(497)
+    overlay_file = tmp_path / "overlay_497.jsonl"
+    _write_jsonl(overlay_file, overlay_records)
+    overlay_rep = run_l2_evaluation(
+        input_path=overlay_file,
+        executor="codex",
+        checkpoint_dir=tmp_path / "ckpt_overlay_497",
+        stub_fn=lambda p, s: json.dumps({"answer": s["label"], "reason": "ok"}),
+    )
+    assert overlay_rep["n"] == 497
+    assert len(overlay_rep["per_node"]) == 11
+    assert verify_l2_report_dict(overlay_rep) == []
+    assert verify_l2_report_dict(overlay_rep, expected_n=497) == []
