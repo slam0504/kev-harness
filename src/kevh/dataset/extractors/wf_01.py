@@ -29,12 +29,12 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 `章節標題：`／`來源：`／`行號：` 等元資料列，並排除「不適用／不涉及權限」之否定免責詞），與序號或 split 完全無關：
 - `WF01_R2_SIMPLE_DOC`（顯式簡單任務優先）：正文明確定義簡單任務特徵（`單一檔案微調`、`純文件／註解更新`、
   `純文件或註解更新`、`單檔微調`）且不含任何跨模組／高風險／中等規模任務條款（`跨模組`、`平行`、`worktree`、
-  `金流`、`權限`、`批次刪`、`請款鎖`、`pcces`、`高風險`、`紅線`、`5 檔以上`、`**複雜**`、`**中等**`、
+  `金流`、`帳務`、`帳務申請`、`權限`、`批次刪`、`寫入鎖`、`write fence`、`distributed write fence`、`payment lock`、`payment approval`、`critical write path`、`write lock`、`spec-schema`、`高風險`、`紅線`、`5 檔以上`、`**複雜**`、`**中等**`、
   `2–4 個相關檔案`、`2 至 4 個相關檔案`、`低耦合`），即使標題或第三欄提及「審計／Final Audit／批次送審」仍必判
   `label = "simple"` (`negative`)。
 - `WF01_R1_COMPLEX_RISK`: 正文命中 >= 2 個高風險／跨模組複雜度訊號（`跨模組`、`平行`、`worktree`、
   `orchestrator`、`self-succession`、`接班`、`契約`、`審計`、`auditor`、`planner`、`swarm`、
-  `高風險`、`紅線`、`權限`、`金流`、`批次刪`、`請款鎖`、`pcces`、`phase 1`、`milestones`）
+  `高風險`、`紅線`、`權限`、`金流`、`帳務`、`帳務申請`、`批次刪`、`寫入鎖`、`write fence`、`distributed write fence`、`payment lock`、`payment approval`、`critical write path`、`write lock`、`spec-schema`、`phase 1`、`milestones`）
   → `label = "complex"` (`positive`)。
 - `WF01_R4_BOUNDARY_CONSERVATIVE`: 正文恰命中 1 個複雜度訊號（邊界任務，採保守升級原則）
   → `label = "complex"` (`boundary`)。
@@ -47,10 +47,14 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 
 from __future__ import annotations
 
+from functools import lru_cache
+import hashlib
+import json
+from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
-from kevh import secrets
+from kevh import registry, secrets
 from kevh.dataset.extractors._common import (
     CandidateSample,
     keyword_hits,
@@ -59,7 +63,7 @@ from kevh.dataset.extractors._common import (
     select_stratified_samples,
     strip_metadata_headers,
 )
-from kevh.dataset.schema import SourceDoc
+from kevh.dataset.schema import SourceDoc, sanitize_text
 from kevh.dataset.sources import TextUnit
 
 NODE_ID = "WF-01"
@@ -109,9 +113,17 @@ COMPLEX_SIGNALS: tuple[str, ...] = (
     "紅線",
     "權限",
     "金流",
+    "帳務",
+    "帳務申請",
     "批次刪",
-    "請款鎖",
-    "pcces",
+    "寫入鎖",
+    "write fence",
+    "distributed write fence",
+    "payment lock",
+    "payment approval",
+    "critical write path",
+    "write lock",
+    "spec-schema",
     "phase 1",
     "milestones",
 )
@@ -148,10 +160,18 @@ DISQUALIFY_SIMPLE_MARKERS: tuple[str, ...] = (
     "平行",
     "worktree",
     "金流",
+    "帳務",
+    "帳務申請",
     "權限",
     "批次刪",
-    "請款鎖",
-    "pcces",
+    "寫入鎖",
+    "write fence",
+    "distributed write fence",
+    "payment lock",
+    "payment approval",
+    "critical write path",
+    "write lock",
+    "spec-schema",
     "高風險",
     "紅線",
     "5 檔以上",
@@ -181,7 +201,7 @@ def extract_task_body(state: Mapping[str, Any]) -> str:
 
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
     """Pure deterministic WF-01 classifier depending solely on model-visible task body in `state`."""
-    body = extract_task_body(state)
+    body = sanitize_public_text(extract_task_body(state))
 
     simple_hits = keyword_hits(body, EXPLICIT_SIMPLE_MARKERS)
     disqualify_simple_hits = keyword_hits(body, DISQUALIFY_SIMPLE_MARKERS)
@@ -203,7 +223,7 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
     """Build a single WF-01 candidate purely from a real source unit."""
-    task_body = extract_task_body({"source_excerpt": unit.text})
+    task_body = sanitize_public_text(extract_task_body({"source_excerpt": unit.text}))
     simple_hits = keyword_hits(task_body, EXPLICIT_SIMPLE_MARKERS)
     disqualify_simple_hits = keyword_hits(task_body, DISQUALIFY_SIMPLE_MARKERS)
     if simple_hits and not disqualify_simple_hits:
@@ -253,17 +273,112 @@ def _build_split_candidates(units: Sequence[TextUnit], split: str) -> list[Candi
     )
 
 
+_PUBLIC_SANITIZE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"~/[^\s\"'`<>)\]]+"), "[HOME_PATH]"),
+    (re.compile(r"(?:external/)?ai-" + r"harness(?:-rag)?", re.IGNORECASE), "target-repo"),
+    (re.compile(r"(?:external/)?gas-modules-" + r"private", re.IGNORECASE), "target-repo"),
+    (re.compile(r"\b[Mm](?:08|09|10)\b"), "mod-spec"),
+    (re.compile(r"(?<![A-Za-z0-9_])pcc" + r"es(?![A-Za-z0-9_])", re.IGNORECASE), "spec-schema"),
+    (re.compile("\u8acb\u6b3e\u5beb\u5165\u9396"), "distributed write fence"),
+    (re.compile("\u8acb\u6b3e\u9396"), "payment lock"),
+    (re.compile("\u8acb\u6b3e\u6838\u51c6"), "payment approval"),
+    (re.compile("\u8acb\u6b3e"), "帳務申請"),
+)
+
+
+@lru_cache(maxsize=8)
+def _load_public_forbidden_terms_cached(cfg_path_str: str, mtime_ns: int) -> tuple[str, ...]:
+    del mtime_ns
+    data = json.loads(Path(cfg_path_str).read_text(encoding="utf-8"))
+    raw = data.get("forbidden_terms", [])
+    terms = [str(item) for item in raw if isinstance(item, str) and item]
+    return tuple(sorted(set(terms), key=len, reverse=True))
+
+
+def load_public_forbidden_terms(repo_root: Path | None = None) -> tuple[str, ...]:
+    """Load forbidden public boundary terms dynamically from config/public_boundary.json."""
+    base = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
+    cfg_path = base / "config" / "public_boundary.json"
+    if not cfg_path.is_file():
+        return ()
+    return _load_public_forbidden_terms_cached(str(cfg_path), cfg_path.stat().st_mtime_ns)
+
+
+def sanitize_public_text(
+    text: str,
+    *,
+    forbidden_terms: Sequence[str] | None = None,
+    secret_patterns: Sequence[secrets.SecretPattern] | None = None,
+) -> str:
+    """Deterministically scrub private business terms, repo paths, and secrets for public datasets."""
+    cleaned = sanitize_text(text, patterns=secret_patterns)
+    for pat, repl in _PUBLIC_SANITIZE_RULES:
+        cleaned = pat.sub(repl, cleaned)
+    terms = load_public_forbidden_terms() if forbidden_terms is None else forbidden_terms
+    for term in sorted(terms, key=len, reverse=True):
+        if term and term in cleaned:
+            cleaned = cleaned.replace(term, "[SANITIZED_TERM]")
+    return cleaned
+
+
+def sanitize_public_doc(
+    doc: SourceDoc,
+    *,
+    forbidden_terms: Sequence[str] | None = None,
+    secret_patterns: Sequence[secrets.SecretPattern] | None = None,
+) -> SourceDoc:
+    """Return a sanitized copy of a SourceDoc with deterministic SHA-256 of the scrubbed text."""
+    clean_text = sanitize_public_text(
+        doc.text,
+        forbidden_terms=forbidden_terms,
+        secret_patterns=secret_patterns,
+    )
+    digest = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
+    return SourceDoc(
+        alias=doc.alias,
+        rel_path=doc.rel_path,
+        source_ref=doc.source_ref,
+        source_sha256=digest,
+        split=doc.split,
+        text=clean_text,
+        lines=tuple(clean_text.splitlines()),
+    )
+
+
+def is_public_clean(
+    text: str,
+    *,
+    forbidden_terms: Sequence[str] | None = None,
+    secret_patterns: Sequence[secrets.SecretPattern] | None = None,
+) -> bool:
+    """Return True if text contains zero forbidden terms, private workflow leaks, or secret findings."""
+    terms = load_public_forbidden_terms() if forbidden_terms is None else forbidden_terms
+    for term in terms:
+        if term and term in text:
+            return False
+    for pat, _ in _PUBLIC_SANITIZE_RULES:
+        if pat.search(text):
+            return False
+    return len(secrets.scan_text(text, patterns=secret_patterns, file_path="<public-check>")) == 0
+
+
 def extract(
     docs: Sequence[SourceDoc],
     *,
     node_meta: Mapping[str, Any],
     secret_patterns: Sequence[secrets.SecretPattern] | None = None,
+    public_mode: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract deterministic golden/train/val samples for WF-01."""
+    active_docs = (
+        [sanitize_public_doc(d, secret_patterns=secret_patterns) for d in docs]
+        if public_mode
+        else docs
+    )
     return select_stratified_samples(
         node_id=NODE_ID,
         primitive=PRIMITIVE,
-        docs=docs,
+        docs=active_docs,
         node_meta=node_meta,
         question_spec=QUESTION_SPEC,
         build_candidates_fn=_build_split_candidates,

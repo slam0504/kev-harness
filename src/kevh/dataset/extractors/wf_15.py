@@ -5,7 +5,7 @@ Node Contract
 - Node ID: `WF-15` (`workflow`, tier=`L1`, primitive=`choice`, threshold=`0.85`, fallback=`L2_llm`)
 - Source Role: `direct_decision_excerpt`（真實來源摘錄本身即為待預篩之工作／變更片段，不含跨 split 共用假設情境）。
 - Purpose: 依據工作／變更片段內容，將請求預分類為 4 類：
-  - `high_risk_split`: 涉金流／帳務、權限、批次刪資料、高風險硬阻塞、請款鎖 fence 或受保護主分支操作
+  - `high_risk_split`: 涉金流／帳務、權限、批次刪資料、高風險硬阻塞、關鍵寫入鎖（critical write fence）或受保護主分支操作
   - `full_branch_workflow`: 一般追蹤程式碼／腳本／測試／分支整合變更（即使同時提及說明／唯讀，仍不可跳審）
   - `skip_review_candidate`: 純文件／註解／範本／排版白名單微改動（不含程式碼／腳本／分支寫入訊號）
   - `readonly_exempt`: 純唯讀問答、調查、盤點或未涉及檔案修改
@@ -31,8 +31,8 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
 僅依據待預篩工作正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
 並移除單獨 `main` 避免一般合併回 `main` 的角色說明被誤判為高風險切片），與序號或 split 完全無關：
-- `WF15_R3_HIGH_RISK_SPLIT`: 命中 >= 1 個高風險訊號（`金流`、`帳務`、`權限`、`批次刪`、`高風險`、
-  `硬阻塞`、`損毀`、`請款`、`鎖`、`安全`、`越界`、`force`）→ `label = "high_risk_split"` (`positive`)。
+- `WF15_R3_HIGH_RISK_SPLIT`: 命中 >= 1 個高風險訊號（`金流`、`帳務`、`帳務申請`、`權限`、`批次刪`、`高風險`、
+  `硬阻塞`、`損毀`、`寫入鎖`、`write fence`、`distributed write fence`、`payment lock`、`payment approval`、`critical write path`、`write lock`、`鎖`、`安全`、`越界`、`force`）→ `label = "high_risk_split"` (`positive`)。
 - `WF15_R1_READONLY_EXEMPT`: 未命中高風險或程式碼／分支寫入訊號，且命中唯讀查詢訊號（`唯讀`、`查詢`、
   `檢視`、`read-only`、`readonly`、`不修改`、`盤點`、`審查報告`、`git status`、`git log`、`git diff`、
   `查閱`、`調查`）或無任何寫入／文件改動訊號 → `label = "readonly_exempt"` (`negative`)。
@@ -58,6 +58,7 @@ from kevh.dataset.extractors._common import (
     select_stratified_samples,
     strip_metadata_headers,
 )
+from kevh.dataset.extractors.wf_01 import sanitize_public_doc, sanitize_public_text
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
 
@@ -89,7 +90,7 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
             "readonly_exempt": "純唯讀問答、調查或審查，不修改追蹤中檔案，不需開整合分支",
             "skip_review_candidate": "僅改動白名單純文件或註解且無操作語意引用，可走 Skip-Review 留痕",
             "full_branch_workflow": "一般追蹤程式碼／腳本／測試變更（含少量行數程式碼修改），須完整走分支與審查",
-            "high_risk_split": "涉金流／帳務、權限／驗證、批次刪資料或請款鎖 fence，須切為獨立高風險階段",
+            "high_risk_split": "涉金流／帳務、權限／驗證、批次刪資料或關鍵寫入鎖（critical write fence），須切為獨立高風險階段",
         },
     }
 }
@@ -97,12 +98,19 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
 HIGH_RISK_SIGNALS: tuple[str, ...] = (
     "金流",
     "帳務",
+    "帳務申請",
     "權限",
     "批次刪",
     "高風險",
     "硬阻塞",
     "損毀",
-    "請款",
+    "寫入鎖",
+    "write fence",
+    "distributed write fence",
+    "payment lock",
+    "payment approval",
+    "critical write path",
+    "write lock",
     "鎖",
     "安全",
     "越界",
@@ -170,7 +178,7 @@ def _is_doc_version_header(body: str) -> bool:
 
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
     """Pure deterministic WF-15 classifier depending solely on excerpt body in `state`."""
-    body = strip_metadata_headers(str(state.get("source_excerpt", "")))
+    body = sanitize_public_text(strip_metadata_headers(str(state.get("source_excerpt", ""))))
 
     risk_hits = keyword_hits(body, HIGH_RISK_SIGNALS)
     readonly_hits = keyword_hits(body, READONLY_SIGNALS)
@@ -189,9 +197,10 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample | None:
     """Build a single WF-15 candidate purely from a real source unit, skipping version-header metadata."""
-    body = strip_metadata_headers(unit.text)
-    if _is_doc_version_header(body):
+    raw_body = strip_metadata_headers(unit.text)
+    if _is_doc_version_header(raw_body):
         return None
+    body = sanitize_public_text(raw_body)
     risk_hits = keyword_hits(body, HIGH_RISK_SIGNALS)
     workflow_hits = keyword_hits(body, FULL_WORKFLOW_SIGNALS)
     state: dict[str, Any] = {
@@ -231,12 +240,18 @@ def extract(
     *,
     node_meta: Mapping[str, Any],
     secret_patterns: Sequence[secrets.SecretPattern] | None = None,
+    public_mode: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract deterministic golden/train/val samples for WF-15."""
+    active_docs = (
+        [sanitize_public_doc(d, secret_patterns=secret_patterns) for d in docs]
+        if public_mode
+        else docs
+    )
     return select_stratified_samples(
         node_id=NODE_ID,
         primitive=PRIMITIVE,
-        docs=docs,
+        docs=active_docs,
         node_meta=node_meta,
         question_spec=QUESTION_SPEC,
         build_candidates_fn=_build_split_candidates,

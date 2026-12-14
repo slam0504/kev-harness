@@ -1,0 +1,74 @@
+{
+  "files": {
+    "WF-01.jsonl": {
+      "count": 44,
+      "provenance": "sanitized",
+      "sha256": "1253436c12d99cf0e36e4a37e28a772654b0c5055e55d17d4ee4027a5bf35ead"
+    },
+    "WF-03.jsonl": {
+      "count": 44,
+      "provenance": "sanitized",
+      "sha256": "65fdc05cffdbc582dcd28acf0ee2f07c2f8e620fe8211c774fa038b34be29777"
+    },
+    "WF-08.jsonl": {
+      "count": 44,
+      "provenance": "sanitized",
+      "sha256": "b825991fbbd470504b3ff195e9e4c70be132e414b37670e222b74805ae5c985b"
+    },
+    "WF-12.jsonl": {
+      "count": 44,
+      "provenance": "sanitized",
+      "sha256": "78d0996074f4bf5787a105dc1c0a5f7b2ccda2a47e1626a47d170ce8029ab840"
+    },
+    "WF-15.jsonl": {
+      "count": 44,
+      "provenance": "sanitized",
+      "sha256": "1bc18150d7598b99849559ff6a51f3f5a2a69ee585f271f5b731be03b69208ba"
+    },
+    "all.jsonl": {
+      "count": 220,
+      "provenance": "sanitized",
+      "sha256": "415190859848ffedcb3bcab994c3093c58e489a9a43f7410091f6296e79373b2"
+    },
+    "train.jsonl": {
+      "count": 120,
+      "provenance": "sanitized",
+      "sha256": "f0e1aca66097f029332a15fa3a5573f0928132b5f3cfb00756563f2662c050b2"
+    },
+    "val.jsonl": {
+      "count": 60,
+      "provenance": "sanitized",
+      "sha256": "0222b3a27b2d5f263e8e836cc1cceea288e97e09ce42bc66838dbc14aa9b6d55"
+    }
+  },
+  "leakage_ok": true,
+  "mode": "public",
+  "node_provenance": {
+    "WF-01": "sanitized",
+    "WF-03": "sanitized",
+    "WF-08": "sanitized",
+    "WF-12": "sanitized",
+    "WF-15": "sanitized"
+  },
+  "nodes": [
+    "WF-01",
+    "WF-03",
+    "WF-08",
+    "WF-12",
+    "WF-15"
+  ],
+  "provenance_mode": "sanitized",
+  "readme": {
+    "path": "README.md",
+    "sha256": "5ccf60b73990deea5efbe2fffdc53866fcc5e5d1bc6d43cbac5419846fc1961e"
+  },
+  "schema_version": 1,
+  "synthetic_or_sanitized": true,
+  "totals": {
+    "all": 220,
+    "combined": 400,
+    "golden": 220,
+    "train": 120,
+    "val": 60
+  }
+}

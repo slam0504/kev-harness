@@ -52,6 +52,7 @@ from kevh.dataset.extractors._common import (
     select_stratified_samples,
     strip_metadata_headers,
 )
+from kevh.dataset.extractors.wf_01 import sanitize_public_doc
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
 
@@ -175,12 +176,18 @@ def extract(
     *,
     node_meta: Mapping[str, Any],
     secret_patterns: Sequence[secrets.SecretPattern] | None = None,
+    public_mode: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract deterministic golden/train/val samples for WF-08."""
+    active_docs = (
+        [sanitize_public_doc(d, secret_patterns=secret_patterns) for d in docs]
+        if public_mode
+        else docs
+    )
     return select_stratified_samples(
         node_id=NODE_ID,
         primitive=PRIMITIVE,
-        docs=docs,
+        docs=active_docs,
         node_meta=node_meta,
         question_spec=QUESTION_SPEC,
         build_candidates_fn=_build_split_candidates,

@@ -25,8 +25,8 @@ Deterministic Labeling Rules (No Online LLM, Pure Function of `state`)
 ----------------------------------------------------------------------
 僅依據待檢核切片正文 `body = strip_metadata_headers(source_excerpt)`（排除 `section_heading` 與元資料列，
 避免章節背景詞如「隔離策略／快取」誤把純設定表或說明段落標成高風險），與序號或 split 完全無關：
-- `WF03_R1_EXPLICIT_HIGH_RISK`: 命中 >= 1 個顯性高風險邊界詞（`高風險`、`金流`、`帳務`、`請款`、
-  `權限`、`刪除`、`損毀`、`安全`、`越界`、`紅線`、`不可逆`、`阻塞`、`護欄`、`阻斷`、`rm -rf`、
+- `WF03_R1_EXPLICIT_HIGH_RISK`: 命中 >= 1 個顯性高風險邊界詞（`高風險`、`金流`、`帳務`、`帳務申請`、`寫入鎖`、
+  `write fence`、`distributed write fence`、`payment lock`、`payment approval`、`critical write path`、`write lock`、`權限`、`刪除`、`損毀`、`安全`、`越界`、`紅線`、`不可逆`、`阻塞`、`護欄`、`阻斷`、`rm -rf`、
   `force`、`overwrite`、`secret`、`token`、`保護`）→ `label = "true"` (`positive`)。
 - `WF03_R3_BOUNDARY_IMPLICIT_RISK`: 未命中顯性高風險詞，但命中 >= 1 個隱性狀態寫入／遷移／隔離訊號
   （`寫入`、`覆寫`、`隔離`、`worktree`、`修改`、`遷移`、`快取`、`同步`、`鎖`、`merge`、`commit`、
@@ -48,6 +48,7 @@ from kevh.dataset.extractors._common import (
     select_stratified_samples,
     strip_metadata_headers,
 )
+from kevh.dataset.extractors.wf_01 import sanitize_public_doc, sanitize_public_text
 from kevh.dataset.schema import SourceDoc
 from kevh.dataset.sources import TextUnit
 
@@ -70,7 +71,7 @@ QUESTION_SPEC: dict[str, dict[str, Any]] = {
         "type": "noul",
         "instructions": (
             "檢核此里程碑切片摘錄（WF-03）是否混雜隱性或顯性高風險操作（如帳務、權限邊界、資料覆寫、"
-            "受保護路徑或請款鎖 fence 鄰接改動），而需要拆為獨立高風險切片或退回 Planner/Auditor 複審。"
+            "受保護路徑或分散式寫入鎖（distributed write fence）鄰接改動），而需要拆為獨立高風險切片或退回 Planner/Auditor 複審。"
         ),
         "criteria": {
             "false": "切片邊界乾淨，僅含一般低風險實作或唯讀分析，無須獨立拆切",
@@ -83,7 +84,14 @@ EXPLICIT_RISK_SIGNALS: tuple[str, ...] = (
     "高風險",
     "金流",
     "帳務",
-    "請款",
+    "帳務申請",
+    "寫入鎖",
+    "write fence",
+    "distributed write fence",
+    "payment lock",
+    "payment approval",
+    "critical write path",
+    "write lock",
     "權限",
     "刪除",
     "損毀",
@@ -125,7 +133,7 @@ IMPLICIT_RISK_SIGNALS: tuple[str, ...] = (
 
 def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
     """Pure deterministic WF-03 classifier depending solely on task excerpt body in `state`."""
-    body = strip_metadata_headers(str(state.get("source_excerpt", "")))
+    body = sanitize_public_text(strip_metadata_headers(str(state.get("source_excerpt", ""))))
 
     explicit_hits = keyword_hits(body, EXPLICIT_RISK_SIGNALS)
     implicit_hits = keyword_hits(body, IMPLICIT_RISK_SIGNALS)
@@ -139,7 +147,7 @@ def classify_state(state: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def build_candidate(unit: TextUnit, split: str) -> CandidateSample:
     """Build a single WF-03 candidate purely from a real source unit."""
-    body = strip_metadata_headers(unit.text)
+    body = sanitize_public_text(strip_metadata_headers(unit.text))
     explicit_hits = keyword_hits(body, EXPLICIT_RISK_SIGNALS)
     implicit_hits = keyword_hits(body, IMPLICIT_RISK_SIGNALS)
     state: dict[str, Any] = {
@@ -174,12 +182,18 @@ def extract(
     *,
     node_meta: Mapping[str, Any],
     secret_patterns: Sequence[secrets.SecretPattern] | None = None,
+    public_mode: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract deterministic golden/train/val samples for WF-03."""
+    active_docs = (
+        [sanitize_public_doc(d, secret_patterns=secret_patterns) for d in docs]
+        if public_mode
+        else docs
+    )
     return select_stratified_samples(
         node_id=NODE_ID,
         primitive=PRIMITIVE,
-        docs=docs,
+        docs=active_docs,
         node_meta=node_meta,
         question_spec=QUESTION_SPEC,
         build_candidates_fn=_build_split_candidates,
