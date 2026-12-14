@@ -161,9 +161,9 @@
 
 ### 6.2 Phase 2 Shadow Mode 與 5 分鐘回滾機制
 
-1. **Phase 2 Shadow Mode 運作契約**（對齊 `@spike06/docs/07-roadmap.md:56-59,77` 與 `@spike06/data/roadmap.json:109-148`）：
-   - 嚴格設定 **`shadow_only: true`**、**`enables_l1_traffic: false`**、**`decision_applied: false`**。
-   - 審查主流程 100% 由既有 **L0 + L2** 執行；L1 僅非同步計算預測並將比對結果寫入 `.scratch/shadow-logs/*.jsonl`（嚴禁寫入源程式碼、密鑰、PII、URL 或本機使用者絕對路徑，須通過 `secret_scan.py`）。
+1. **Phase 2 Shadow Mode 運作契約**（對齊 `@spike06/docs/07-roadmap.md:56-59,77`、`@spike06/data/roadmap.json:109-148` 與 `@ai-harness/skills/review-pr.md:224-235`）：
+   - 嚴格設定 **`shadow_only: true`**、**`enables_l1_traffic: false`**、**`decision_applied: false`**、**`finding_c_permitted: false`**（條件式接線閘門 `verify_wiring_gate()` 僅於 `reports/phase1-lora-benchmark.json` 達成 `verdict == "GO"` 時始放行；`@ai-harness/skills/review-pr.md:224-235` 純附加旁路小節，不改動既有第 1–222 行主流程與 6 項硬閘門）。
+   - 審查主流程 100% 由既有 **L0 + L2** 執行；本機離線服務由 `scripts/serve_kev.sh` 啟動（`127.0.0.1`、`HF_HUB_OFFLINE=1`），經 `dispatch_review_pr_shadow(..., kev_client=KevClient(...), background=True, timeout_seconds=2.0)` 串接 `verify_wiring_gate()`、`resolve_shadow_mode()`、`build_kev_shadow_predictor(KevClient(...), one_question_per_request=True)`（將型別化 `questions` 與 `answers[qid]` 展開為頂層 `answer_confidence` 並嚴格維持 `[C-SCORE-CONFIDENCE]` `score`／`answer_confidence` 分離）與 `kevh.shadow.run_shadow_comparison()`（搭配 `ShadowLogger` 與 `SlidingWindowAnomalyDetector`），於步驟 2／3／5 取得 L2 結果後以只讀深拷貝、daemon 背景非同步與雙層逾時保護（fail-open to L2）寫入 `.scratch/shadow-logs/*.jsonl`（嚴禁寫入源程式碼、密鑰、PII、URL 或本機使用者絕對路徑，須通過 `secret_scan.py`）。
 2. **觸發回滾條件**：滑動視窗（`>= 50` 筆）實測 `ECE > 0.05`、高風險偽陰性漏攔 `>= 1` 次、`abstain_rate > 0.35` 持續兩輪、`AH-05` 裁剪遺漏 `supersedes`/`draft` 標註，或旁路日誌觸發 `secret_scan.py` 告警。
 3. **5 分鐘內停用 L1 預篩開關（一鍵回滾步驟）**：
    - **第 0–1 分鐘**：切換全域環境開關 `KEVH_L1_ENABLED=0` 或節點級開關 `KEVH_NODE_<ID>_MODE=l2_only`（停用目標 `AH-04`..`AH-07`、`GAS-08`、`GAS-09` 之 L1 預篩），下一次審查調度立即無損退回全量 `L2_llm`。

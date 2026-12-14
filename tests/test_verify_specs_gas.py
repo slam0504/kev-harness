@@ -312,3 +312,117 @@ def test_gas_review_pr_direct_check_reports_stats(repo_root: Path) -> None:
     assert result["refs_checked"] >= 40
     assert result["nodes_checked"] >= 25
     assert result["rules_checked"] >= 8
+    assert result["shadow_section_checked"] is True
+    assert result["wiring_gate_checked"] is True
+    assert result["wiring_gate_ok"] is True
+
+
+def test_official_spec_verifies_shadow_mode_anchor_and_review_pr_section(
+    repo_root: Path,
+    scratch_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Valid fixture does not trigger official-only shadow anchor check
+    fixture = (
+        repo_root / "tests" / "fixtures" / "specs" / "gas_review_pr" / "valid_spec.md"
+    )
+    fixture_result = gas_review_pr.check(doc_path=fixture, repo_root=repo_root)
+    assert fixture_result["ok"] is True, fixture_result["errors"]
+    assert fixture_result["shadow_section_checked"] is False
+
+    # 2. Official spec contains exact review-pr Shadow Mode anchor and passes check
+    shadow_res = gas_review_pr.verify_review_pr_shadow_section(repo_root=repo_root)
+    assert shadow_res["ok"] is True, shadow_res["errors"]
+    expected_anchor = (
+        f"@ai-harness/skills/review-pr.md:"
+        f"{shadow_res['section_start_line']}-{shadow_res['section_end_line']}"
+    )
+    official_text = (repo_root / "docs" / "gas-review-pr-kev-spec.md").read_text(
+        encoding="utf-8"
+    )
+    assert expected_anchor in official_text
+    assert "@ai-harness/skills/review-pr.md:29-194" in official_text
+
+    # 3. Official-doc check rejects spec missing the exact Shadow Mode line-range anchor
+    bad_official = scratch_dir / "official_missing_shadow_anchor.md"
+    bad_official.write_text(
+        official_text.replace(expected_anchor, "@ai-harness/skills/review-pr.md:29-194"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        gas_review_pr,
+        "DEFAULT_DOC_REL",
+        bad_official.relative_to(repo_root),
+    )
+    bad_result = gas_review_pr.check(doc_path=bad_official, repo_root=repo_root)
+    assert bad_result["ok"] is False
+    assert bad_result["shadow_section_checked"] is True
+    assert any(expected_anchor in err for err in bad_result["errors"]), bad_result["errors"]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "raw_json", "expected_fragment"),
+    [
+        (
+            "no_go_verdict",
+            json.dumps(
+                {
+                    "report_mode": "single_model",
+                    "model": "kev-4b",
+                    "verdict": "NO-GO",
+                    "verdict_reason": "ECE_EXCEEDED",
+                    "ece_calibrated": 0.08,
+                    "abstain_rate": 0.30,
+                    "fn_rate": 0.03,
+                    "l2_baseline_fn_rate": 0.3389,
+                }
+            ),
+            "NO-GO",
+        ),
+        ("null_json", "null", "object"),
+        ("array_json", "[]", "object"),
+        ("scalar_json", '"GO"', "object"),
+    ],
+)
+def test_official_check_fails_when_wiring_gate_benchmark_is_no_go_or_null(
+    repo_root: Path,
+    scratch_dir: Path,
+    case_name: str,
+    raw_json: str,
+    expected_fragment: str,
+) -> None:
+    bad_benchmark = scratch_dir / f"bench_{case_name}.json"
+    bad_benchmark.write_text(raw_json, encoding="utf-8")
+
+    result = gas_review_pr.check(
+        repo_root=repo_root,
+        benchmark_path=bad_benchmark,
+    )
+    assert result["ok"] is False
+    assert result["shadow_section_checked"] is True
+    assert result["wiring_gate_checked"] is True
+    assert result["wiring_gate_ok"] is False
+    assert any(expected_fragment in err for err in result["errors"]), result["errors"]
+
+
+def test_official_check_enforces_kev_adapter_and_async_timeout_contract_tokens(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    shadow_info = gas_review_pr.verify_review_pr_shadow_section(repo_root=repo_root)
+    assert shadow_info["ok"] is True, shadow_info["errors"]
+    real_review_pr = Path(shadow_info["review_pr_path"])
+    real_text = real_review_pr.read_text(encoding="utf-8")
+    for token in (
+        "build_kev_shadow_predictor",
+        "dispatch_review_pr_shadow",
+        "one_question_per_request=True",
+        "background=True",
+        "timeout_seconds",
+    ):
+        tampered = scratch_dir / f"review-pr-missing-{token.replace('=', '_')}.md"
+        tampered.write_text(real_text.replace(token, "REDACTED_TOKEN"), encoding="utf-8")
+        res = gas_review_pr.check(repo_root=repo_root, review_pr_path=tampered)
+        assert res["ok"] is False
+        assert res["wiring_gate_ok"] is False
+        assert any(token in err for err in res["errors"]), res["errors"]

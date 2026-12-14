@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import copy
+import json
+import math
 from pathlib import Path
 import re
-from typing import Any
+import threading
+import time
+from typing import Any, Callable, Mapping
 
 from kevh import registry
 
@@ -88,6 +93,88 @@ _REQUIRED_RULE_IDS: tuple[str, ...] = (
     "m09-R001",
     "m09-R002",
     "m09-R014",
+)
+
+_SHADOW_ALLOWED_L1_NODES: tuple[str, ...] = (
+    "AH-04",
+    "AH-05",
+    "AH-06",
+    "AH-07",
+    "GAS-08",
+    "GAS-09",
+)
+
+_SHADOW_EXCLUDED_L2_NODES: tuple[str, ...] = (
+    "WF-09",
+    "AH-10",
+)
+
+_SHADOW_REQUIRED_FLAG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("shadow_only: true", re.compile(r"shadow_only\s*:\s*true\b")),
+    ("enables_l1_traffic: false", re.compile(r"enables_l1_traffic\s*:\s*false\b")),
+    ("decision_applied: false", re.compile(r"decision_applied\s*:\s*false\b")),
+    ("finding_c_permitted: false", re.compile(r"finding_c_permitted\s*:\s*false\b")),
+)
+
+_SHADOW_FORBIDDEN_FLAG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("shadow_only: false", re.compile(r"shadow_only\s*[:=]\s*false\b", re.IGNORECASE)),
+    (
+        "enables_l1_traffic: true",
+        re.compile(r"enables_l1_traffic\s*[:=]\s*true\b", re.IGNORECASE),
+    ),
+    (
+        "decision_applied: true",
+        re.compile(r"decision_applied\s*[:=]\s*true\b", re.IGNORECASE),
+    ),
+    (
+        "finding_c_permitted: true",
+        re.compile(r"finding_c_permitted\s*[:=]\s*true\b", re.IGNORECASE),
+    ),
+)
+
+_SHADOW_REDLINE_BAN_RE = re.compile(r"(?:嚴禁|禁止|不得)[^\n。；]{0,30}(?:進入|下放)")
+_SHADOW_FAILURE_ISOLATION_RE = re.compile(
+    r"(?:失敗隔離|fail-open)[^\n。]*?(?:嚴禁|不得|不影響|不中斷)"
+)
+_SHADOW_REQUIRED_TOKENS: tuple[str, ...] = (
+    "redline.assert_l1()",
+    "KEVH_L1_ENABLED=0",
+    "KEVH_NODE_<ID>_MODE=l2_only",
+    ".scratch/shadow-logs/*.jsonl",
+    "secret_scan",
+    "可能衝突，待核准",
+    "draft",
+)
+_SHADOW_REQUIRED_CALL_CONTRACT_TOKENS: tuple[str, ...] = (
+    "run_shadow_comparison",
+    "ShadowLogger",
+    "SlidingWindowAnomalyDetector",
+    "verify_wiring_gate",
+    "serve_kev.sh",
+    "kevh.clients.kev_client",
+    "build_kev_shadow_predictor",
+    "dispatch_review_pr_shadow",
+    "one_question_per_request=True",
+    "background=True",
+    "timeout_seconds",
+)
+
+_AH05_SAFE_META_KEYS: frozenset[str] = frozenset(
+    {
+        "supersedes_annotated",
+        "draft_annotated",
+        "missing_supersedes",
+        "missing_draft",
+        "missing_annotations",
+        "requires_supersedes",
+        "has_supersedes",
+        "has_draft",
+        "supersedes",
+        "superseded_by",
+        "annotations",
+        "retained_chunks",
+        "selected_chunks",
+    }
 )
 
 _REQUIRED_TOKENS: tuple[str, ...] = (
@@ -265,10 +352,934 @@ def _validate_rule_ids(
     return (len(ruling_ids) + len(feature_ids) + len(build_feature_ids), errors)
 
 
+def _is_valid_rate(value: Any) -> bool:
+    """Return True if value is a finite real number (excluding bool) within [0, 1]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    fval = float(value)
+    return math.isfinite(fval) and 0.0 <= fval <= 1.0
+
+
+def verify_review_pr_shadow_section(
+    review_pr_path: Path | str | None = None,
+    *,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify the Phase 2 Shadow Mode bypass section appended to review-pr.md."""
+    base_root = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else registry.find_repo_root()
+    )
+    if review_pr_path is not None:
+        target_path: Path | None = Path(review_pr_path).expanduser().resolve()
+    else:
+        target_path = _common.resolve_alias_file(
+            "ai-harness", "skills/review-pr.md", repo_root=base_root
+        )
+
+    if target_path is None or not target_path.is_file():
+        return {
+            "ok": False,
+            "review_pr_path": str(target_path) if target_path is not None else None,
+            "section_start_line": None,
+            "section_end_line": None,
+            "errors": [
+                f"review-pr.md not found: {target_path or '@ai-harness/skills/review-pr.md'}"
+            ],
+        }
+
+    text = target_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    errors: list[str] = []
+
+    # 1. Secret / URL / local absolute path / SEC005 scan across full review-pr.md
+    errors.extend(
+        _common.check_no_secrets_or_abs_paths(text, file_path=str(target_path))
+    )
+
+    # 2. Reject any forbidden live-traffic / Finding C enablement flag anywhere in file
+    for label, pattern in _SHADOW_FORBIDDEN_FLAG_PATTERNS:
+        if pattern.search(text):
+            errors.append(
+                f"review-pr.md contains forbidden Shadow Mode override: {label!r}"
+            )
+
+    # 3. Locate Phase 2 Shadow Mode section heading and span
+    headings = _common.extract_headings(text)
+    shadow_idx: int | None = None
+    for idx, (_lvl, title, _line_no) in enumerate(headings):
+        if "shadow mode" in title.lower():
+            shadow_idx = idx
+            break
+
+    if shadow_idx is None:
+        errors.append("Missing Phase 2 Shadow Mode section heading in review-pr.md.")
+        return {
+            "ok": False,
+            "review_pr_path": str(target_path),
+            "section_start_line": None,
+            "section_end_line": None,
+            "errors": errors,
+        }
+
+    sec_level, _sec_title, start_line = headings[shadow_idx]
+    end_line = len(lines)
+    for next_level, _next_title, next_line_no in headings[shadow_idx + 1 :]:
+        if next_level <= sec_level:
+            end_line = next_line_no - 1
+            break
+    while end_line > start_line and not lines[end_line - 1].strip():
+        end_line -= 1
+
+    section_text = "\n".join(lines[start_line - 1 : end_line])
+
+    # 4. Mandatory Shadow Mode safety flags
+    for label, pattern in _SHADOW_REQUIRED_FLAG_PATTERNS:
+        if not pattern.search(section_text):
+            errors.append(
+                f"review-pr.md Shadow Mode section missing mandatory flag: {label!r}"
+            )
+
+    # 5. Mandatory tokens (redline guard, rollback switches, log sanitization, draft note,
+    #    executable bypass call contract, and fail-open error isolation)
+    for token in _SHADOW_REQUIRED_TOKENS:
+        if token not in section_text:
+            errors.append(
+                f"review-pr.md Shadow Mode section missing required clause: {token!r}"
+            )
+
+    for token in _SHADOW_REQUIRED_CALL_CONTRACT_TOKENS:
+        if token not in section_text:
+            errors.append(
+                f"review-pr.md Shadow Mode section missing executable call contract token: {token!r}"
+            )
+
+    if not _SHADOW_FAILURE_ISOLATION_RE.search(section_text):
+        errors.append(
+            "review-pr.md Shadow Mode section must specify fail-open error isolation that does not interrupt or alter main L0 + L2 review flow."
+        )
+
+    if not _APPROVED_ZERO_RE.search(section_text):
+        errors.append(
+            "review-pr.md Shadow Mode section must explicitly disclose 'approved = 0'."
+        )
+
+    # 6. Node whitelist & redline isolation (6 L1 allowed; 21 L0 + WF-09 + AH-10 excluded)
+    section_nodes = set(_common.extract_node_ids(section_text))
+    for allowed_node in _SHADOW_ALLOWED_L1_NODES:
+        if allowed_node not in section_nodes:
+            errors.append(
+                f"review-pr.md Shadow Mode section missing allowed L1 node: {allowed_node}"
+            )
+    for excluded_node in _SHADOW_EXCLUDED_L2_NODES:
+        if excluded_node not in section_nodes:
+            errors.append(
+                f"review-pr.md Shadow Mode section must explicitly exclude L2 node: {excluded_node}"
+            )
+    if "21" not in section_text or "L0" not in section_text:
+        errors.append(
+            "review-pr.md Shadow Mode section must explicitly exclude the 21 L0 redline nodes."
+        )
+    if not _SHADOW_REDLINE_BAN_RE.search(section_text):
+        errors.append(
+            "review-pr.md Shadow Mode section must explicitly prohibit L0/WF-09/AH-10 from entering Kev/Shadow Mode."
+        )
+
+    # 7. Finding C prohibition and rejection of permissive Finding C phrasing
+    if not _FINDING_C_PROHIBITION_RE.search(section_text):
+        errors.append(
+            "review-pr.md Shadow Mode section must explicitly prohibit outputting Finding C."
+        )
+    if _has_permissive_finding_c(section_text):
+        errors.append(
+            "review-pr.md Shadow Mode section must not permit outputting Finding C on draft rulings."
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "review_pr_path": str(target_path),
+        "section_start_line": start_line,
+        "section_end_line": end_line,
+        "errors": errors,
+    }
+
+
+def verify_wiring_gate(
+    benchmark_path: Path | str | None = None,
+    review_pr_path: Path | str | None = None,
+    *,
+    thresholds_path: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    check_shadow_section: bool = True,
+) -> dict[str, Any]:
+    """Verify Phase 1/2 GO verdict gate and review-pr.md Shadow Mode wiring contract."""
+    base_root = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else registry.find_repo_root()
+    )
+    target_benchmark = (
+        Path(benchmark_path).expanduser().resolve()
+        if benchmark_path is not None
+        else (base_root / "reports" / "phase1-lora-benchmark.json").resolve()
+    )
+    target_thresholds = (
+        Path(thresholds_path).expanduser().resolve()
+        if thresholds_path is not None
+        else (base_root / "config" / "thresholds.json").resolve()
+    )
+
+    thresholds = registry.load_thresholds(target_thresholds)
+    ece_max = float(thresholds["ece_max"])
+    abstain_rate_max = float(thresholds["abstain_rate_max"])
+    threshold_range = [float(x) for x in thresholds["abstain_threshold_range"]]
+
+    benchmark_errors: list[str] = []
+    if not target_benchmark.is_file():
+        benchmark_errors.append(
+            f"Wiring gate rejected: benchmark verdict report not found: {target_benchmark}"
+        )
+    else:
+        parsed_ok = False
+        payload: Any = None
+        try:
+            raw_text = target_benchmark.read_text(encoding="utf-8")
+            payload = json.loads(raw_text)
+            parsed_ok = True
+        except (OSError, json.JSONDecodeError) as exc:
+            benchmark_errors.append(
+                f"Wiring gate rejected: invalid benchmark JSON ({exc})"
+            )
+
+        if parsed_ok:
+            if not isinstance(payload, dict):
+                benchmark_errors.append(
+                    f"Wiring gate rejected: benchmark JSON root must be an object "
+                    f"(got {type(payload).__name__})."
+                )
+            else:
+                report_mode = payload.get("report_mode")
+                if report_mode != "single_model":
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: report_mode is {report_mode!r}, expected 'single_model'."
+                    )
+
+                verdict = payload.get("verdict")
+                if verdict != "GO":
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: verdict is {verdict!r}, expected 'GO'."
+                    )
+
+                verdict_reason = payload.get("verdict_reason")
+                if verdict_reason != "ALL_GATES_PASSED":
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: verdict_reason is {verdict_reason!r}, "
+                        f"expected 'ALL_GATES_PASSED'."
+                    )
+
+                models_map = payload.get("models")
+                model_name = payload.get("model")
+                if (
+                    isinstance(models_map, dict)
+                    and isinstance(model_name, str)
+                    and isinstance(models_map.get(model_name), dict)
+                ):
+                    model_entry = models_map[model_name]
+                    if "verdict" in model_entry and model_entry.get("verdict") != "GO":
+                        benchmark_errors.append(
+                            f"Wiring gate rejected: models[{model_name!r}].verdict is "
+                            f"{model_entry.get('verdict')!r}, expected 'GO'."
+                        )
+                    if (
+                        "verdict_reason" in model_entry
+                        and model_entry.get("verdict_reason") != "ALL_GATES_PASSED"
+                    ):
+                        benchmark_errors.append(
+                            f"Wiring gate rejected: models[{model_name!r}].verdict_reason is "
+                            f"{model_entry.get('verdict_reason')!r}, expected 'ALL_GATES_PASSED'."
+                        )
+
+                l2_fn = payload.get("l2_baseline_fn_rate")
+                l2_fn_valid = _is_valid_rate(l2_fn)
+                if l2_fn is None or not l2_fn_valid:
+                    benchmark_errors.append(
+                        "Wiring gate rejected: l2_baseline_fn_rate must be non-null and within [0, 1]."
+                    )
+
+                ece = payload.get("ece_calibrated")
+                if not _is_valid_rate(ece):
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: ece_calibrated ({ece!r}) must be a number in [0, 1]."
+                    )
+                elif float(ece) > ece_max:
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: ece_calibrated ({ece}) exceeds ece_max ({ece_max})."
+                    )
+
+                abstain = payload.get("abstain_rate")
+                if not _is_valid_rate(abstain):
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: abstain_rate ({abstain!r}) must be a number in [0, 1]."
+                    )
+                elif float(abstain) > abstain_rate_max:
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: abstain_rate ({abstain}) exceeds "
+                        f"abstain_rate_max ({abstain_rate_max})."
+                    )
+
+                fn_rate = payload.get("fn_rate")
+                if not _is_valid_rate(fn_rate):
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: fn_rate ({fn_rate!r}) must be a number in [0, 1]."
+                    )
+                elif l2_fn_valid and float(fn_rate) > float(l2_fn):
+                    benchmark_errors.append(
+                        f"Wiring gate rejected: fn_rate ({fn_rate}) exceeds "
+                        f"l2_baseline_fn_rate ({l2_fn})."
+                    )
+
+                thresholds_used = payload.get("thresholds_used")
+                if thresholds_used is not None:
+                    if not isinstance(thresholds_used, dict):
+                        benchmark_errors.append(
+                            "Wiring gate rejected: thresholds_used must be an object."
+                        )
+                    else:
+                        used_range = thresholds_used.get("abstain_threshold_range")
+                        range_valid = isinstance(used_range, list) and all(
+                            not isinstance(x, bool) and isinstance(x, (int, float))
+                            for x in used_range
+                        )
+                        if (
+                            thresholds_used.get("ece_max") != thresholds["ece_max"]
+                            or thresholds_used.get("abstain_rate_max")
+                            != thresholds["abstain_rate_max"]
+                            or not range_valid
+                            or [float(x) for x in used_range] != threshold_range
+                        ):
+                            benchmark_errors.append(
+                                "Wiring gate rejected: thresholds_used does not match config/thresholds.json."
+                            )
+
+    shadow_result: dict[str, Any] | None = None
+    if check_shadow_section:
+        shadow_result = verify_review_pr_shadow_section(
+            review_pr_path, repo_root=base_root
+        )
+
+    errors = list(benchmark_errors)
+    if shadow_result is not None:
+        errors.extend(shadow_result["errors"])
+
+    return {
+        "ok": len(errors) == 0,
+        "allowed": len(errors) == 0,
+        "benchmark_ok": len(benchmark_errors) == 0,
+        "shadow_section_ok": True
+        if shadow_result is None
+        else bool(shadow_result["ok"]),
+        "benchmark_path": str(target_benchmark),
+        "review_pr_path": shadow_result["review_pr_path"]
+        if shadow_result is not None
+        else None,
+        "shadow_section": shadow_result,
+        "errors": errors,
+    }
+
+
+def _extract_flattened_kev_prediction(
+    *,
+    node_id: str,
+    target_qid: str,
+    raw_answer: Any,
+    isolation_mode: Any = None,
+) -> dict[str, Any]:
+    """Flatten one normalized Kev answer onto the top-level dict expected by Shadow runner."""
+    if hasattr(raw_answer, "to_dict") and callable(raw_answer.to_dict):
+        answer = raw_answer.to_dict()
+    elif isinstance(raw_answer, Mapping):
+        answer = dict(raw_answer)
+    else:
+        raise ValueError(
+            f"KevClient answer for {target_qid!r} must be a mapping, "
+            f"got {type(raw_answer).__name__}."
+        )
+
+    qtype = answer.get("type")
+    if qtype not in ("choice", "score", "noul"):
+        raise ValueError(
+            f"Unsupported Kev answer type for {target_qid!r}: {qtype!r}."
+        )
+
+    raw_conf = answer.get("answer_confidence")
+    if (
+        raw_conf is None
+        or isinstance(raw_conf, bool)
+        or not isinstance(raw_conf, (int, float))
+        or not math.isfinite(float(raw_conf))
+    ):
+        raise ValueError(
+            "Score/confidence separation violation [C-SCORE-CONFIDENCE]: "
+            f"Kev answer for {target_qid!r} must include numeric 'answer_confidence' "
+            "(never derived from 'score')."
+        )
+    ans_conf = float(raw_conf)
+    if ans_conf < -1e-9 or ans_conf > 1.0 + 1e-9:
+        raise ValueError(
+            f"answer_confidence for {target_qid!r} must be in [0.0, 1.0], got {ans_conf!r}."
+        )
+    ans_conf = max(0.0, min(1.0, ans_conf))
+
+    raw_probs = answer.get("probabilities")
+    if not isinstance(raw_probs, Mapping) or not raw_probs:
+        raise ValueError(
+            f"Kev answer for {target_qid!r} missing non-empty 'probabilities' map."
+        )
+    probs: dict[str, float] = {str(k): float(v) for k, v in raw_probs.items()}
+
+    flattened: dict[str, Any] = {
+        "node_id": node_id,
+        "question_id": target_qid,
+        "type": qtype,
+        "answer_confidence": ans_conf,
+        "probabilities": probs,
+        "distribution": dict(probs),
+    }
+
+    ent_conf = answer.get("entropy_confidence")
+    if (
+        ent_conf is not None
+        and not isinstance(ent_conf, bool)
+        and isinstance(ent_conf, (int, float))
+        and math.isfinite(float(ent_conf))
+    ):
+        flattened["entropy_confidence"] = float(ent_conf)
+
+    raw_server_conf = answer.get("raw_confidence")
+    if (
+        raw_server_conf is not None
+        and not isinstance(raw_server_conf, bool)
+        and isinstance(raw_server_conf, (int, float))
+        and math.isfinite(float(raw_server_conf))
+    ):
+        flattened["raw_confidence"] = float(raw_server_conf)
+
+    if isolation_mode is not None:
+        flattened["isolation_mode"] = str(isolation_mode)
+
+    if qtype == "choice":
+        choice_val = answer.get("choice")
+        if not isinstance(choice_val, str) or not choice_val.strip():
+            raise ValueError(
+                f"Choice answer for {target_qid!r} missing non-empty 'choice'."
+            )
+        flattened["choice"] = choice_val
+        flattened["pred_label"] = choice_val
+    elif qtype == "noul":
+        noul_val = answer.get("noul")
+        if (
+            noul_val is None
+            or isinstance(noul_val, bool)
+            or not isinstance(noul_val, (int, float))
+            or not math.isfinite(float(noul_val))
+        ):
+            raise ValueError(f"Noul answer for {target_qid!r} missing numeric 'noul'.")
+        p_true = max(0.0, min(1.0, float(noul_val)))
+        flattened["noul"] = p_true
+        flattened["pred_label"] = "true" if p_true >= 0.5 else "false"
+    else:  # qtype == "score"
+        score_val = answer.get("score")
+        if (
+            score_val is None
+            or isinstance(score_val, bool)
+            or not isinstance(score_val, (int, float))
+            or not math.isfinite(float(score_val))
+        ):
+            raise ValueError(f"Score answer for {target_qid!r} missing numeric 'score'.")
+        score_num = float(score_val)
+        flattened["score"] = score_num
+        flattened["pred_label"] = str(int(round(score_num)))
+        legend = answer.get("legend")
+        if isinstance(legend, Mapping):
+            flattened["legend"] = {str(k): str(v) for k, v in legend.items()}
+
+    if isinstance(answer.get("conflict_note"), str):
+        flattened["conflict_note"] = answer["conflict_note"]
+    if isinstance(answer.get("metadata"), Mapping):
+        flattened["metadata"] = dict(answer["metadata"])
+
+    return flattened
+
+
+def build_kev_shadow_predictor(
+    client: Any,
+    *,
+    question_id: str | None = None,
+    model: str | None = None,
+    one_question_per_request: bool = True,
+) -> Callable[..., dict[str, Any]]:
+    """Build a Shadow Mode `predictor` callable adapting `KevClient.system_one()`.
+
+    - Validates typed Kev questions (`choice` / `score` / `noul`) and resolves the
+      single target `question_id` (rejecting ambiguous multi-question mappings
+      when `question_id` is omitted).
+    - Invokes `client.system_one(state=..., questions=..., model=...,
+      one_question_per_request=...)` without passing `node_id`.
+    - Unpacks `resp["answers"][target_qid]` to top-level fields required by
+      `run_shadow_comparison()`, strictly separating `score` from
+      `answer_confidence` (`[C-SCORE-CONFIDENCE]`).
+    """
+    if isinstance(client, type) or not callable(getattr(client, "system_one", None)):
+        raise TypeError(
+            "build_kev_shadow_predictor() requires a KevClient instance with callable "
+            f"system_one(), got {type(client).__name__}."
+        )
+    if question_id is not None and (
+        not isinstance(question_id, str) or not question_id.strip()
+    ):
+        raise ValueError(
+            f"question_id must be a non-empty string, got {question_id!r}."
+        )
+
+    from kevh.clients.kev_client import _validate_questions
+
+    def _kev_shadow_predictor(
+        *,
+        node_id: str,
+        state: Any,
+        questions: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        if not isinstance(questions, Mapping) or not questions:
+            raise ValueError(
+                "Kev shadow predictor requires a non-empty typed questions mapping "
+                "({'<qid>': {'type': 'choice'|'score'|'noul', ...}})."
+            )
+        _validate_questions(questions)
+
+        if question_id is not None:
+            if question_id not in questions:
+                raise ValueError(
+                    f"Specified question_id {question_id!r} not found in questions "
+                    f"(available: {sorted(questions)!r})."
+                )
+            target_qid = question_id
+        elif len(questions) == 1:
+            target_qid = next(iter(questions.keys()))
+        else:
+            raise ValueError(
+                f"Ambiguous multi-question payload ({sorted(questions)!r}) without "
+                "explicit question_id; specify question_id or pass one typed question."
+            )
+
+        resp = client.system_one(
+            state=state,
+            questions=questions,
+            model=model,
+            one_question_per_request=bool(one_question_per_request),
+        )
+        if not isinstance(resp, Mapping):
+            raise ValueError(
+                f"KevClient.system_one() must return a mapping, got {type(resp).__name__}."
+            )
+        answers = resp.get("answers")
+        if not isinstance(answers, Mapping) or target_qid not in answers:
+            raise ValueError(
+                f"KevClient.system_one() response missing answers[{target_qid!r}]."
+            )
+
+        flattened = _extract_flattened_kev_prediction(
+            node_id=node_id,
+            target_qid=target_qid,
+            raw_answer=answers[target_qid],
+            isolation_mode=resp.get("isolation_mode"),
+        )
+
+        # Preserve strictly whitelisted AH-05 structured metadata if present on the question
+        # without copying any raw source code or unwhitelisted fields.
+        if node_id == "AH-05":
+            qspec_meta = questions[target_qid].get("metadata")
+            if isinstance(qspec_meta, Mapping):
+                safe_meta = {
+                    str(k): copy.deepcopy(v)
+                    for k, v in qspec_meta.items()
+                    if str(k) in _AH05_SAFE_META_KEYS
+                }
+                if safe_meta:
+                    merged_meta = dict(safe_meta)
+                    existing_meta = flattened.get("metadata")
+                    if isinstance(existing_meta, Mapping):
+                        merged_meta.update(existing_meta)
+                    flattened["metadata"] = merged_meta
+
+        return flattened
+
+    return _kev_shadow_predictor
+
+
+class ShadowDispatchHandle:
+    """Thread-safe handle for observing a background Shadow Mode execution."""
+
+    def __init__(self, *, initial_result: dict[str, Any] | None = None) -> None:
+        self._done_event = threading.Event()
+        self._lock = threading.Lock()
+        self._result: dict[str, Any] | None = (
+            dict(initial_result) if initial_result is not None else None
+        )
+        if initial_result is not None:
+            self._done_event.set()
+
+    def _complete(self, outcome: dict[str, Any]) -> None:
+        with self._lock:
+            if self._result is None:
+                self._result = dict(outcome)
+            self._done_event.set()
+
+    @property
+    def done(self) -> bool:
+        """Return True once the background shadow task finishes or times out."""
+        return self._done_event.is_set()
+
+    @property
+    def result(self) -> dict[str, Any] | None:
+        """Return a shallow copy of the completed outcome dict, or None while running."""
+        with self._lock:
+            return dict(self._result) if self._result is not None else None
+
+    def wait(self, timeout: float | None = None) -> dict[str, Any] | None:
+        """Block until the background shadow task finishes or `timeout` elapses."""
+        if not self._done_event.wait(timeout=timeout):
+            return None
+        return self.result
+
+
+def _execute_shadow_with_timeout(
+    *,
+    run_fn: Callable[[], Any],
+    timeout_seconds: float,
+    cancelled: threading.Event,
+) -> dict[str, Any]:
+    """Run `run_fn()` on a daemon worker thread guarded by `worker.join(timeout)`."""
+    t0 = time.monotonic()
+    worker_state: dict[str, Any] = {"report": None, "error": None}
+    worker_done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            worker_state["report"] = run_fn()
+        except BaseException as exc:  # isolate all bypass failures from main flow
+            worker_state["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            worker_done.set()
+
+    worker = threading.Thread(
+        target=_worker,
+        name="kevh-shadow-worker",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=timeout_seconds)
+    elapsed = round(max(0.0, time.monotonic() - t0), 6)
+
+    if worker.is_alive() or not worker_done.is_set():
+        cancelled.set()
+        err_msg = (
+            f"ShadowTimeoutError: shadow bypass exceeded timeout of "
+            f"{timeout_seconds:.3f}s"
+        )
+        return {
+            "ok": False,
+            "report": None,
+            "shadow_error": err_msg,
+            "timed_out": True,
+            "elapsed_seconds": elapsed,
+            "shadow_only": True,
+            "enables_l1_traffic": False,
+            "decision_applied": False,
+            "finding_c_permitted": False,
+            "errors": [f"Shadow bypass isolated error: {err_msg}"],
+        }
+
+    if worker_state["error"] is not None:
+        err_msg = str(worker_state["error"])
+        return {
+            "ok": False,
+            "report": None,
+            "shadow_error": err_msg,
+            "timed_out": False,
+            "elapsed_seconds": elapsed,
+            "shadow_only": True,
+            "enables_l1_traffic": False,
+            "decision_applied": False,
+            "finding_c_permitted": False,
+            "errors": [f"Shadow bypass isolated error: {err_msg}"],
+        }
+
+    report = worker_state["report"]
+    return {
+        "ok": True,
+        "report": report,
+        "shadow_error": None,
+        "timed_out": False,
+        "elapsed_seconds": elapsed,
+        "shadow_only": bool(report.shadow_only),
+        "enables_l1_traffic": bool(report.enables_l1_traffic),
+        "decision_applied": bool(report.decision_applied),
+        "finding_c_permitted": bool(report.finding_c_permitted),
+        "errors": [],
+    }
+
+
+def dispatch_review_pr_shadow(
+    node_id: str,
+    l2_result: Any,
+    *,
+    predictor: Callable[..., Any] | None = None,
+    kev_client: Any | None = None,
+    question_id: str | None = None,
+    model: str | None = None,
+    one_question_per_request: bool = True,
+    l1_prediction: Any = None,
+    state: Any = None,
+    questions: Mapping[str, Any] | None = None,
+    ground_truth: str | None = None,
+    abstain_threshold: float | None = None,
+    env: Mapping[str, str] | None = None,
+    logger: Any | None = None,
+    detector: Any | None = None,
+    benchmark_path: Path | str | None = None,
+    review_pr_path: Path | str | None = None,
+    thresholds_path: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    nodes_path: Path | str | None = None,
+    flags_override: Mapping[str, Any] | None = None,
+    background: bool = True,
+    timeout_seconds: float = 2.0,
+) -> dict[str, Any]:
+    """Gate and dispatch a review-pr Shadow Mode observation with fail-open L2 isolation.
+
+    1. Validates `timeout_seconds > 0` and runs `verify_wiring_gate()` synchronously;
+       any non-GO / malformed verdict rejects immediately with zero threads, zero
+       predictor calls, and zero log writes.
+    2. Checks `resolve_shadow_mode(node_id, env=env)` so rollback kill switches
+       (`KEVH_L1_ENABLED=0` or `KEVH_NODE_<ID>_MODE=l2_only`) take the fast
+       `l2_only` path immediately without launching inference.
+    3. Adapts `kev_client` via `build_kev_shadow_predictor()` or accepts a callable
+       `predictor`; invalid types/callables are isolated into `shadow_error`.
+    4. When `background=True` (default), launches a daemon monitor + daemon worker
+       with `worker.join(timeout=timeout_seconds)` and returns immediately with
+       `handle=<ShadowDispatchHandle>` without blocking L2. When `background=False`,
+       enforces `timeout_seconds` synchronously on a daemon worker thread.
+    5. Operates solely on deep copies of `l2_result`, `state`, and `questions` so
+       caller objects are never mutated.
+    """
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(float(timeout_seconds))
+        or float(timeout_seconds) <= 0.0
+    ):
+        raise ValueError(
+            f"timeout_seconds must be a positive finite number, got {timeout_seconds!r}."
+        )
+    timeout_val = float(timeout_seconds)
+    t_start = time.monotonic()
+
+    gate = verify_wiring_gate(
+        benchmark_path=benchmark_path,
+        review_pr_path=review_pr_path,
+        thresholds_path=thresholds_path,
+        repo_root=repo_root,
+        check_shadow_section=True,
+    )
+    if not gate["allowed"]:
+        return {
+            "ok": False,
+            "allowed": False,
+            "gate_allowed": False,
+            "dispatched": False,
+            "background": bool(background),
+            "timed_out": False,
+            "elapsed_seconds": round(max(0.0, time.monotonic() - t_start), 6),
+            "gate": gate,
+            "l2_result": l2_result,
+            "report": None,
+            "handle": None,
+            "shadow_error": None,
+            "shadow_only": True,
+            "enables_l1_traffic": False,
+            "decision_applied": False,
+            "finding_c_permitted": False,
+            "errors": list(gate["errors"]),
+        }
+
+    from kevh.shadow import resolve_shadow_mode, run_shadow_comparison
+
+    def _isolated_error(err_msg: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "allowed": True,
+            "gate_allowed": True,
+            "dispatched": False,
+            "background": bool(background),
+            "timed_out": False,
+            "elapsed_seconds": round(max(0.0, time.monotonic() - t_start), 6),
+            "gate": gate,
+            "l2_result": l2_result,
+            "report": None,
+            "handle": None,
+            "shadow_error": err_msg,
+            "shadow_only": True,
+            "enables_l1_traffic": False,
+            "decision_applied": False,
+            "finding_c_permitted": False,
+            "errors": [f"Shadow bypass isolated error: {err_msg}"],
+        }
+
+    # Resolve predictor / kev_client and isolate any type/configuration error
+    try:
+        if kev_client is not None and predictor is not None:
+            raise ValueError("Cannot specify both 'kev_client' and 'predictor'.")
+        if kev_client is not None:
+            resolved_predictor: Callable[..., Any] | None = build_kev_shadow_predictor(
+                kev_client,
+                question_id=question_id,
+                model=model,
+                one_question_per_request=one_question_per_request,
+            )
+        elif predictor is not None:
+            if not callable(predictor):
+                raise TypeError(
+                    f"predictor must be callable, got {type(predictor).__name__}."
+                )
+            resolved_predictor = predictor
+        else:
+            resolved_predictor = None
+
+        env_copy = dict(env) if env is not None else None
+        l2_copy = copy.deepcopy(l2_result)
+        state_copy = copy.deepcopy(state)
+        questions_copy = copy.deepcopy(questions)
+        flags_copy = copy.deepcopy(flags_override) if flags_override is not None else None
+
+        # Fast-path rollback check (also enforces L0/L2 redline via assert_shadow_node)
+        mode_info = resolve_shadow_mode(
+            node_id, env=env_copy, nodes_path=nodes_path
+        )
+    except Exception as exc:
+        return _isolated_error(f"{type(exc).__name__}: {exc}")
+
+    cancelled = threading.Event()
+    is_l2_only = mode_info["mode"] == "l2_only"
+
+    if is_l2_only:
+        effective_predictor: Callable[..., Any] | None = None
+        effective_l1_prediction: Any = None
+    elif resolved_predictor is not None:
+        base_predictor = resolved_predictor
+
+        def _guarded_predictor(*, node_id: str, state: Any, questions: Any) -> Any:
+            pred = base_predictor(node_id=node_id, state=state, questions=questions)
+            if cancelled.is_set():
+                raise TimeoutError(
+                    "Shadow bypass worker completed after timeout; result discarded."
+                )
+            return pred
+
+        effective_predictor = _guarded_predictor
+        effective_l1_prediction = l1_prediction
+    else:
+        effective_predictor = None
+        effective_l1_prediction = l1_prediction
+
+    def _run_shadow() -> Any:
+        return run_shadow_comparison(
+            node_id=node_id,
+            l2_result=l2_copy,
+            predictor=effective_predictor,
+            l1_prediction=effective_l1_prediction,
+            state=state_copy,
+            questions=questions_copy,
+            ground_truth=ground_truth,
+            abstain_threshold=abstain_threshold,
+            env=env_copy,
+            logger=logger,
+            detector=detector,
+            nodes_path=nodes_path,
+            flags_override=flags_copy,
+        )
+
+    if background:
+        handle = ShadowDispatchHandle()
+
+        def _monitor() -> None:
+            outcome = _execute_shadow_with_timeout(
+                run_fn=_run_shadow,
+                timeout_seconds=timeout_val,
+                cancelled=cancelled,
+            )
+            handle._complete(outcome)
+
+        monitor = threading.Thread(
+            target=_monitor,
+            name="kevh-shadow-monitor",
+            daemon=True,
+        )
+        monitor.start()
+        return {
+            "ok": True,
+            "allowed": True,
+            "gate_allowed": True,
+            "dispatched": True,
+            "background": True,
+            "timed_out": False,
+            "elapsed_seconds": round(max(0.0, time.monotonic() - t_start), 6),
+            "gate": gate,
+            "l2_result": l2_result,
+            "report": None,
+            "handle": handle,
+            "shadow_error": None,
+            "shadow_only": True,
+            "enables_l1_traffic": False,
+            "decision_applied": False,
+            "finding_c_permitted": False,
+            "errors": [],
+        }
+
+    # Synchronous time-bounded mode (background=False)
+    outcome = _execute_shadow_with_timeout(
+        run_fn=_run_shadow,
+        timeout_seconds=timeout_val,
+        cancelled=cancelled,
+    )
+    handle = ShadowDispatchHandle(initial_result=outcome)
+    return {
+        "ok": bool(outcome["ok"]),
+        "allowed": True,
+        "gate_allowed": True,
+        "dispatched": bool(outcome["ok"]),
+        "background": False,
+        "timed_out": bool(outcome["timed_out"]),
+        "elapsed_seconds": float(outcome["elapsed_seconds"]),
+        "gate": gate,
+        "l2_result": l2_result,
+        "report": outcome["report"],
+        "handle": handle,
+        "shadow_error": outcome["shadow_error"],
+        "shadow_only": bool(outcome["shadow_only"]),
+        "enables_l1_traffic": bool(outcome["enables_l1_traffic"]),
+        "decision_applied": bool(outcome["decision_applied"]),
+        "finding_c_permitted": bool(outcome["finding_c_permitted"]),
+        "errors": list(outcome["errors"]),
+    }
+
+
 def check(
     doc_path: Path | str | None = None,
     *,
     repo_root: Path | str | None = None,
+    benchmark_path: Path | str | None = None,
+    review_pr_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Verify gas-review-pr-kev-spec.md against ai-harness, gas-modules-private, and kevh contracts."""
     base_root = (
@@ -382,6 +1393,43 @@ def check(
                 f"Missing required threshold value {t_val!r} from config/thresholds.json"
             )
 
+    # 7. For the official docs/gas-review-pr-kev-spec.md, run full wiring gate
+    #    (benchmark GO verdict + review-pr.md Shadow Mode section) & verify exact anchors
+    shadow_section_checked = False
+    wiring_gate_checked = False
+    wiring_gate_ok: bool | None = None
+    default_doc = (base_root / DEFAULT_DOC_REL).resolve()
+    if target_doc == default_doc:
+        shadow_section_checked = True
+        wiring_gate_checked = True
+        gate_result = verify_wiring_gate(
+            benchmark_path=benchmark_path,
+            review_pr_path=review_pr_path,
+            repo_root=base_root,
+            check_shadow_section=True,
+        )
+        wiring_gate_ok = bool(gate_result["ok"])
+        errors.extend(gate_result["errors"])
+        shadow_result = gate_result.get("shadow_section") or {}
+        s_start = shadow_result.get("section_start_line")
+        s_end = shadow_result.get("section_end_line")
+        if s_start is not None and s_end is not None:
+            review_pr_spans = {
+                (ref.start_line, ref.end_line)
+                for ref in refs
+                if ref.alias == "ai-harness" and ref.rel_path == "skills/review-pr.md"
+            }
+            if (s_start, s_end) not in review_pr_spans:
+                errors.append(
+                    f"Official spec missing exact Shadow Mode anchor "
+                    f"@ai-harness/skills/review-pr.md:{s_start}-{s_end}."
+                )
+            if (29, 194) not in review_pr_spans:
+                errors.append(
+                    "Official spec missing original review-pr anchor "
+                    "@ai-harness/skills/review-pr.md:29-194."
+                )
+
     return {
         "ok": len(errors) == 0,
         "spec": SPEC_NAME,
@@ -389,5 +1437,8 @@ def check(
         "refs_checked": len(refs),
         "nodes_checked": len(node_ids),
         "rules_checked": rules_checked,
+        "shadow_section_checked": shadow_section_checked,
+        "wiring_gate_checked": wiring_gate_checked,
+        "wiring_gate_ok": wiring_gate_ok,
         "errors": errors,
     }
