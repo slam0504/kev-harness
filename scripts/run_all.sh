@@ -2,7 +2,7 @@
 # End-to-end verification runner for kev-harness (Bash 3.2 compatible).
 #
 # Exit codes:
-#   0  All 9 verification steps passed (no --skip-smoke)
+#   0  All 12 verification steps passed (no --skip-smoke)
 #   1  One or more verification steps failed, or --skip-smoke was used
 #   2  Usage error or missing/invalid --baseline path
 
@@ -126,9 +126,25 @@ fi
 PYTEST_BIN="${KEVH_RUN_ALL_PYTEST_BIN:-${REPO_ROOT}/.venv/bin/pytest}"
 SMOKE_SCRIPT="${KEVH_RUN_ALL_SMOKE_SCRIPT:-${REPO_ROOT}/scripts/smoke_test.sh}"
 VERIFY_BENCH_SCRIPT="${KEVH_RUN_ALL_VERIFY_BENCH_SCRIPT:-${REPO_ROOT}/scripts/verify_benchmark.py}"
+VERIFY_L2_SCRIPT="${KEVH_RUN_ALL_VERIFY_L2_SCRIPT:-${REPO_ROOT}/scripts/verify_l2_baseline.py}"
+VERIFY_RULINGS_SCRIPT="${KEVH_RUN_ALL_VERIFY_RULINGS_SCRIPT:-${REPO_ROOT}/scripts/verify_ruling_audit_pack.py}"
 VERIFY_SPECS_SCRIPT="${KEVH_RUN_ALL_VERIFY_SPECS_SCRIPT:-${REPO_ROOT}/scripts/verify_specs.py}"
 SECRET_SCAN_SCRIPT="${KEVH_RUN_ALL_SECRET_SCAN_SCRIPT:-${REPO_ROOT}/scripts/secret_scan.py}"
 CHECK_READONLY_SCRIPT="${KEVH_RUN_ALL_CHECK_READONLY_SCRIPT:-${REPO_ROOT}/scripts/check_readonly.sh}"
+
+resolve_repo_path() {
+  local raw="$1"
+  case "${raw}" in
+    /*) printf '%s\n' "${raw}" ;;
+    *)  printf '%s\n' "${REPO_ROOT}/${raw}" ;;
+  esac
+}
+
+PHASE1_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_PHASE1_REPORT_PATH:-reports/phase1-ece-benchmark.json}")"
+L2_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_L2_REPORT_PATH:-reports/l2-baseline-benchmark.json}")"
+LORA_REPORT_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_LORA_REPORT_PATH:-reports/phase1-lora-benchmark.json}")"
+RULING_PACK_PATH="$(resolve_repo_path "${KEVH_RUN_ALL_RULING_PACK_PATH:-reports/ruling-audit-pack.json}")"
+READONLY_GO_ALLOW_PATH="external/ai-harness/skills/review-pr.md"
 
 if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
   PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
@@ -209,10 +225,12 @@ record_step() {
   esac
 }
 
+TOTAL_STEPS=12
+
 run_step_banner() {
   local idx="$1"
   local name="$2"
-  kevh_log_info "=== Step ${idx}/9: ${name} ==="
+  kevh_log_info "=== Step ${idx}/${TOTAL_STEPS}: ${name} ==="
 }
 
 # 1. readonly_snapshot (never overwrites --baseline)
@@ -264,19 +282,53 @@ else
   fi
 fi
 
-# 4. verify_benchmark
-run_step_banner 4 "verify_benchmark"
+# 4. verify_benchmark_phase1
+run_step_banner 4 "verify_benchmark_phase1"
 step_rc=0
-"${VERIFY_PYTHON_BIN}" "${VERIFY_BENCH_SCRIPT}" "${REPO_ROOT}/reports/phase1-ece-benchmark.json" || step_rc=$?
+"${VERIFY_PYTHON_BIN}" "${VERIFY_BENCH_SCRIPT}" "${PHASE1_REPORT_PATH}" || step_rc=$?
 if [ "${step_rc}" -eq 0 ]; then
-  record_step "verify_benchmark" "PASS" "${step_rc}"
+  record_step "verify_benchmark_phase1" "PASS" "${step_rc}"
 else
-  kevh_log_error "Step 'verify_benchmark' failed (exit=${step_rc})."
-  record_step "verify_benchmark" "FAIL" "${step_rc}"
+  kevh_log_error "Step 'verify_benchmark_phase1' failed (exit=${step_rc})."
+  record_step "verify_benchmark_phase1" "FAIL" "${step_rc}"
 fi
 
-# 5. verify_spec_workflow_rag
-run_step_banner 5 "verify_spec_workflow_rag"
+# 5. verify_l2_baseline
+run_step_banner 5 "verify_l2_baseline"
+step_rc=0
+"${VERIFY_PYTHON_BIN}" "${VERIFY_L2_SCRIPT}" "${L2_REPORT_PATH}" || step_rc=$?
+if [ "${step_rc}" -eq 0 ]; then
+  record_step "verify_l2_baseline" "PASS" "${step_rc}"
+else
+  kevh_log_error "Step 'verify_l2_baseline' failed (exit=${step_rc})."
+  record_step "verify_l2_baseline" "FAIL" "${step_rc}"
+fi
+
+# 6. verify_benchmark_lora
+run_step_banner 6 "verify_benchmark_lora"
+step_rc=0
+"${VERIFY_PYTHON_BIN}" "${VERIFY_BENCH_SCRIPT}" "${LORA_REPORT_PATH}" --l2-baseline "${L2_REPORT_PATH}" || step_rc=$?
+VERIFY_BENCH_LORA_RC="${step_rc}"
+if [ "${step_rc}" -eq 0 ]; then
+  record_step "verify_benchmark_lora" "PASS" "${step_rc}"
+else
+  kevh_log_error "Step 'verify_benchmark_lora' failed (exit=${step_rc})."
+  record_step "verify_benchmark_lora" "FAIL" "${step_rc}"
+fi
+
+# 7. verify_ruling_audit_pack
+run_step_banner 7 "verify_ruling_audit_pack"
+step_rc=0
+"${VERIFY_PYTHON_BIN}" "${VERIFY_RULINGS_SCRIPT}" "${RULING_PACK_PATH}" || step_rc=$?
+if [ "${step_rc}" -eq 0 ]; then
+  record_step "verify_ruling_audit_pack" "PASS" "${step_rc}"
+else
+  kevh_log_error "Step 'verify_ruling_audit_pack' failed (exit=${step_rc})."
+  record_step "verify_ruling_audit_pack" "FAIL" "${step_rc}"
+fi
+
+# 8. verify_spec_workflow_rag
+run_step_banner 8 "verify_spec_workflow_rag"
 step_rc=0
 "${VERIFY_PYTHON_BIN}" "${VERIFY_SPECS_SCRIPT}" --spec workflow-rag || step_rc=$?
 if [ "${step_rc}" -eq 0 ]; then
@@ -286,8 +338,8 @@ else
   record_step "verify_spec_workflow_rag" "FAIL" "${step_rc}"
 fi
 
-# 6. verify_spec_gas_review_pr
-run_step_banner 6 "verify_spec_gas_review_pr"
+# 9. verify_spec_gas_review_pr
+run_step_banner 9 "verify_spec_gas_review_pr"
 step_rc=0
 "${VERIFY_PYTHON_BIN}" "${VERIFY_SPECS_SCRIPT}" --spec gas-review-pr || step_rc=$?
 if [ "${step_rc}" -eq 0 ]; then
@@ -297,8 +349,8 @@ else
   record_step "verify_spec_gas_review_pr" "FAIL" "${step_rc}"
 fi
 
-# 7. secret_scan (static URL allowlist at config/secret_url_allowlist.json; no '*' and no docs/data/reports/tests)
-run_step_banner 7 "secret_scan"
+# 10. secret_scan (static URL allowlist at config/secret_url_allowlist.json; no '*' and no docs/data/reports/tests)
+run_step_banner 10 "secret_scan"
 step_rc=0
 if [ ! -f "${URL_ALLOWLIST_PATH}" ]; then
   kevh_log_error "URL allowlist file does not exist or is not a regular file: ${URL_ALLOWLIST_PATH}"
@@ -316,10 +368,70 @@ else
   record_step "secret_scan" "FAIL" "${step_rc}"
 fi
 
-# 8. readonly_compare_baseline
-run_step_banner 8 "readonly_compare_baseline"
+# 11. readonly_compare_baseline (strict fail-closed GO/NO-GO branching)
+run_step_banner 11 "readonly_compare_baseline"
+USE_GO_ALLOWLIST=0
+GO_DECISION_NOTE=""
+if [ "${VERIFY_BENCH_LORA_RC}" -ne 0 ]; then
+  GO_DECISION_NOTE="verify_benchmark_lora failed (exit=${VERIFY_BENCH_LORA_RC}); fail-closed to strict 4-repo readonly"
+else
+  go_check_rc=0
+  GO_DECISION_NOTE="$("${PYTHON_BIN}" - "${LORA_REPORT_PATH}" <<'PY'
+import json
+import math
+import os
+import sys
+
+path = sys.argv[1]
+name = os.path.basename(path)
+if not os.path.isfile(path):
+    print(f"LoRA report missing ({name}); fail-closed to strict 4-repo readonly")
+    sys.exit(1)
+
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception as exc:
+    print(f"LoRA report parse error ({name}: {type(exc).__name__}); fail-closed to strict 4-repo readonly")
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    print(f"LoRA report root is {type(data).__name__}, expected object; fail-closed to strict 4-repo readonly")
+    sys.exit(1)
+
+verdict = data.get("verdict")
+verdict_reason = data.get("verdict_reason")
+l2_fn = data.get("l2_baseline_fn_rate")
+
+if verdict != "GO":
+    print(f"verdict={verdict!r} (expected 'GO'); using strict 4-repo readonly")
+    sys.exit(1)
+
+if verdict_reason != "ALL_GATES_PASSED":
+    print(f"verdict_reason={verdict_reason!r} (expected 'ALL_GATES_PASSED'); fail-closed to strict 4-repo readonly")
+    sys.exit(1)
+
+if isinstance(l2_fn, bool) or not isinstance(l2_fn, (int, float)) or not math.isfinite(l2_fn) or not (0.0 <= float(l2_fn) <= 1.0):
+    print(f"l2_baseline_fn_rate={l2_fn!r} is not a valid numeric rate; fail-closed to strict 4-repo readonly")
+    sys.exit(1)
+
+print(f"verdict=GO, verdict_reason=ALL_GATES_PASSED, l2_baseline_fn_rate={float(l2_fn):.4f}")
+sys.exit(0)
+PY
+)" || go_check_rc=$?
+  if [ "${go_check_rc}" -eq 0 ]; then
+    USE_GO_ALLOWLIST=1
+  fi
+fi
+
 step_rc=0
-bash "${CHECK_READONLY_SCRIPT}" compare "${BASELINE_PATH}" || step_rc=$?
+if [ "${USE_GO_ALLOWLIST}" -eq 1 ]; then
+  kevh_log_info "Readonly baseline mode: GO allowlist (--allow ${READONLY_GO_ALLOW_PATH}) [${GO_DECISION_NOTE}]"
+  bash "${CHECK_READONLY_SCRIPT}" compare "${BASELINE_PATH}" --allow "${READONLY_GO_ALLOW_PATH}" || step_rc=$?
+else
+  kevh_log_info "Readonly baseline mode: strict 4-repo full readonly (no --allow) [${GO_DECISION_NOTE}]"
+  bash "${CHECK_READONLY_SCRIPT}" compare "${BASELINE_PATH}" || step_rc=$?
+fi
 if [ "${step_rc}" -eq 0 ]; then
   record_step "readonly_compare_baseline" "PASS" "${step_rc}"
 else
@@ -327,8 +439,8 @@ else
   record_step "readonly_compare_baseline" "FAIL" "${step_rc}"
 fi
 
-# 9. readonly_compare_run_start
-run_step_banner 9 "readonly_compare_run_start"
+# 12. readonly_compare_run_start (always strict; never --allow)
+run_step_banner 12 "readonly_compare_run_start"
 step_rc=0
 bash "${CHECK_READONLY_SCRIPT}" compare "${RUN_START_SNAPSHOT}" || step_rc=$?
 if [ "${step_rc}" -eq 0 ]; then
@@ -375,5 +487,5 @@ if [ "${#FAILED_STEPS[@]}" -gt 0 ] || [ "${SKIP_SMOKE}" -eq 1 ]; then
   exit 1
 fi
 
-echo "[OK] All 9 verification steps passed."
+echo "[OK] All ${TOTAL_STEPS} verification steps passed."
 exit 0

@@ -1,4 +1,4 @@
-"""Tests for scripts/run_all.sh using isolated executable stubs in tmp_path."""
+"""Tests for scripts/run_all.sh (12-step Phase 1 + Phase 2 runner) using isolated stubs."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from typing import Iterator
 
 import pytest
 
+GO_ALLOWLIST_PATH = "external/ai-harness/skills/review-pr.md"
+
 
 def _make_exec(path: Path, content: str) -> Path:
     path.write_text(content, encoding="utf-8")
@@ -28,6 +30,9 @@ def _setup_stubs(
     repo_root: Path,
     *,
     baseline_path: Path | None = None,
+    lora_report_path: Path | None = None,
+    l2_report_path: Path | None = None,
+    ruling_pack_path: Path | None = None,
 ) -> tuple[dict[str, str], Path, Path]:
     """Create stub scripts and dummy baseline file in tmp_path, returning (env, log_file, baseline)."""
     if baseline_path is None:
@@ -85,6 +90,8 @@ esac
     )
 
     verify_bench_dummy = _make_exec(tmp_path / "verify_benchmark.py", "# stub\n")
+    verify_l2_dummy = _make_exec(tmp_path / "verify_l2_baseline.py", "# stub\n")
+    verify_rulings_dummy = _make_exec(tmp_path / "verify_ruling_audit_pack.py", "# stub\n")
     verify_specs_dummy = _make_exec(tmp_path / "verify_specs.py", "# stub\n")
     secret_scan_dummy = _make_exec(tmp_path / "secret_scan.py", "# stub\n")
 
@@ -96,8 +103,24 @@ script="${1:-}"
 shift || true
 case "$(basename "${script}")" in
   verify_benchmark.py)
-    printf 'verify_benchmark:%s\\n' "$*" >> "${KEVH_STUB_LOG}"
-    exit "${KEVH_STUB_RC_VERIFY_BENCH:-0}"
+    case " $* " in
+      *" --l2-baseline "*)
+        printf 'verify_benchmark_lora:%s\\n' "$*" >> "${KEVH_STUB_LOG}"
+        exit "${KEVH_STUB_RC_VERIFY_BENCH_LORA:-0}"
+        ;;
+      *)
+        printf 'verify_benchmark_phase1:%s\\n' "$*" >> "${KEVH_STUB_LOG}"
+        exit "${KEVH_STUB_RC_VERIFY_BENCH_PHASE1:-0}"
+        ;;
+    esac
+    ;;
+  verify_l2_baseline.py)
+    printf 'verify_l2_baseline:%s\\n' "$*" >> "${KEVH_STUB_LOG}"
+    exit "${KEVH_STUB_RC_VERIFY_L2:-0}"
+    ;;
+  verify_ruling_audit_pack.py)
+    printf 'verify_ruling_audit_pack:%s\\n' "$*" >> "${KEVH_STUB_LOG}"
+    exit "${KEVH_STUB_RC_VERIFY_RULINGS:-0}"
     ;;
   verify_specs.py)
     spec_name="${2:-}"
@@ -131,12 +154,20 @@ esac
             "KEVH_RUN_ALL_PYTEST_BIN": str(pytest_stub),
             "KEVH_RUN_ALL_SMOKE_SCRIPT": str(smoke_stub),
             "KEVH_RUN_ALL_VERIFY_BENCH_SCRIPT": str(verify_bench_dummy),
+            "KEVH_RUN_ALL_VERIFY_L2_SCRIPT": str(verify_l2_dummy),
+            "KEVH_RUN_ALL_VERIFY_RULINGS_SCRIPT": str(verify_rulings_dummy),
             "KEVH_RUN_ALL_VERIFY_SPECS_SCRIPT": str(verify_specs_dummy),
             "KEVH_RUN_ALL_SECRET_SCAN_SCRIPT": str(secret_scan_dummy),
             "KEVH_RUN_ALL_CHECK_READONLY_SCRIPT": str(check_ro_stub),
             "KEVH_RUN_ALL_PYTHON_BIN": str(python_stub),
         }
     )
+    if lora_report_path is not None:
+        env["KEVH_RUN_ALL_LORA_REPORT_PATH"] = str(lora_report_path)
+    if l2_report_path is not None:
+        env["KEVH_RUN_ALL_L2_REPORT_PATH"] = str(l2_report_path)
+    if ruling_pack_path is not None:
+        env["KEVH_RUN_ALL_RULING_PACK_PATH"] = str(ruling_pack_path)
     return env, log_file, baseline_path
 
 
@@ -211,24 +242,38 @@ def test_run_all_success_and_readonly_baseline_untouched(
     assert after_bytes == before_bytes
     assert after_sha256 == before_sha256
 
+    combined = res.stdout + "\n" + res.stderr
+    for idx in range(1, 13):
+        assert f"Step {idx}/12:" in combined
+    assert "All 12 verification steps passed." in combined
+
     calls = _read_calls(log_file)
-    assert len(calls) == 9, f"Expected 9 stub calls, got {len(calls)}: {calls}"
+    assert len(calls) == 12, f"Expected 12 stub calls, got {len(calls)}: {calls}"
 
     run_start_resolved = str((repo_root / ".scratch" / "ro-run-start.json").resolve())
     baseline_resolved = str(baseline_path.resolve())
+    phase1_report = str(repo_root / "reports" / "phase1-ece-benchmark.json")
+    l2_report = str(repo_root / "reports" / "l2-baseline-benchmark.json")
+    lora_report = str(repo_root / "reports" / "phase1-lora-benchmark.json")
+    ruling_pack = str(repo_root / "reports" / "ruling-audit-pack.json")
 
     assert calls[0] == f"check_readonly:snapshot {run_start_resolved} --force"
     assert calls[1].startswith("pytest:")
     assert calls[2] == "smoke:"
-    assert calls[3].startswith("verify_benchmark:")
-    assert calls[4] == "verify_specs:--spec workflow-rag"
-    assert calls[5] == "verify_specs:--spec gas-review-pr"
-    assert calls[6].startswith("secret_scan:")
-    assert calls[7] == f"check_readonly:compare {baseline_resolved}"
-    assert calls[8] == f"check_readonly:compare {run_start_resolved}"
+    assert calls[3] == f"verify_benchmark_phase1:{phase1_report}"
+    assert calls[4] == f"verify_l2_baseline:{l2_report}"
+    assert calls[5] == f"verify_benchmark_lora:{lora_report} --l2-baseline {l2_report}"
+    assert calls[6] == f"verify_ruling_audit_pack:{ruling_pack}"
+    assert calls[7] == "verify_specs:--spec workflow-rag"
+    assert calls[8] == "verify_specs:--spec gas-review-pr"
+    assert calls[9].startswith("secret_scan:")
+    # Repo reports/phase1-lora-benchmark.json is GO (ALL_GATES_PASSED) with numeric l2_baseline_fn_rate
+    assert calls[10] == f"check_readonly:compare {baseline_resolved} --allow {GO_ALLOWLIST_PATH}"
+    assert calls[11] == f"check_readonly:compare {run_start_resolved}"
+    assert "GO allowlist" in combined
 
     # Verify run_all.sh passes the static config/secret_url_allowlist.json to secret_scan.py
-    secret_scan_args = calls[6][len("secret_scan:") :].split()
+    secret_scan_args = calls[9][len("secret_scan:") :].split()
     assert "--exclude" in secret_scan_args
     exclude_idx = secret_scan_args.index("--exclude")
     assert secret_scan_args[exclude_idx + 1] == (
@@ -261,12 +306,192 @@ def test_run_all_success_and_readonly_baseline_untouched(
     assert allowlist["src/kevh/clients/kev_client.py"] == [f"{http_scheme}{{self.host}}:{{self.port}}"]
 
 
+def test_run_all_synthetic_go_branch_enables_allowlist_only_on_baseline_compare(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    lora_report = tmp_path / "synthetic-go-lora.json"
+    lora_report.write_text(
+        json.dumps(
+            {
+                "verdict": "GO",
+                "verdict_reason": "ALL_GATES_PASSED",
+                "l2_baseline_fn_rate": 0.3389,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    l2_report = tmp_path / "synthetic-l2.json"
+    l2_report.write_text("{}\n", encoding="utf-8")
+    ruling_pack = tmp_path / "synthetic-rulings.json"
+    ruling_pack.write_text("{}\n", encoding="utf-8")
+
+    env, log_file, baseline_path = _setup_stubs(
+        tmp_path,
+        repo_root,
+        lora_report_path=lora_report,
+        l2_report_path=l2_report,
+        ruling_pack_path=ruling_pack,
+    )
+
+    res = _run_all(repo_root, ["--baseline", str(baseline_path)], env)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    calls = _read_calls(log_file)
+    assert len(calls) == 12
+    baseline_resolved = str(baseline_path.resolve())
+    run_start_resolved = str((repo_root / ".scratch" / "ro-run-start.json").resolve())
+
+    assert calls[4] == f"verify_l2_baseline:{l2_report}"
+    assert calls[5] == f"verify_benchmark_lora:{lora_report} --l2-baseline {l2_report}"
+    assert calls[6] == f"verify_ruling_audit_pack:{ruling_pack}"
+    assert calls[10] == f"check_readonly:compare {baseline_resolved} --allow {GO_ALLOWLIST_PATH}"
+    assert calls[11] == f"check_readonly:compare {run_start_resolved}"
+    assert "--allow" not in calls[11]
+    assert "GO allowlist" in (res.stdout + "\n" + res.stderr)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload_text"),
+    [
+        (
+            "no_go",
+            json.dumps(
+                {
+                    "verdict": "NO-GO",
+                    "verdict_reason": "ECE_EXCEEDED",
+                    "l2_baseline_fn_rate": 0.3389,
+                }
+            ),
+        ),
+        (
+            "trigger_lora",
+            json.dumps(
+                {
+                    "verdict": "TRIGGER_LORA",
+                    "verdict_reason": "ALL_MODELS_EXCEED_ECE",
+                    "l2_baseline_fn_rate": None,
+                }
+            ),
+        ),
+        ("json_null", "null"),
+        ("json_array", '["GO"]'),
+        ("malformed_json", "{not-valid-json"),
+        ("missing_file", None),
+        (
+            "go_null_l2_fn_rate",
+            json.dumps(
+                {
+                    "verdict": "GO",
+                    "verdict_reason": "ALL_GATES_PASSED",
+                    "l2_baseline_fn_rate": None,
+                }
+            ),
+        ),
+        (
+            "go_bool_l2_fn_rate",
+            json.dumps(
+                {
+                    "verdict": "GO",
+                    "verdict_reason": "ALL_GATES_PASSED",
+                    "l2_baseline_fn_rate": True,
+                }
+            ),
+        ),
+        (
+            "go_wrong_verdict_reason",
+            json.dumps(
+                {
+                    "verdict": "GO",
+                    "verdict_reason": "PARTIAL_GATES",
+                    "l2_baseline_fn_rate": 0.3389,
+                }
+            ),
+        ),
+    ],
+)
+def test_run_all_nogo_or_invalid_lora_report_uses_strict_readonly(
+    repo_root: Path,
+    tmp_path: Path,
+    case_name: str,
+    payload_text: str | None,
+) -> None:
+    lora_report = tmp_path / f"lora-{case_name}.json"
+    if payload_text is not None:
+        lora_report.write_text(payload_text + "\n", encoding="utf-8")
+
+    env, log_file, baseline_path = _setup_stubs(
+        tmp_path,
+        repo_root,
+        lora_report_path=lora_report,
+    )
+
+    res = _run_all(repo_root, ["--baseline", str(baseline_path)], env)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    calls = _read_calls(log_file)
+    assert len(calls) == 12
+    baseline_resolved = str(baseline_path.resolve())
+    run_start_resolved = str((repo_root / ".scratch" / "ro-run-start.json").resolve())
+    assert calls[10] == f"check_readonly:compare {baseline_resolved}"
+    assert "--allow" not in calls[10]
+    assert calls[11] == f"check_readonly:compare {run_start_resolved}"
+    assert "--allow" not in calls[11]
+    assert "strict 4-repo full readonly" in (res.stdout + "\n" + res.stderr)
+
+
+def test_run_all_fail_closed_when_lora_verifier_fails_despite_go_json(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    lora_report = tmp_path / "forged-go-lora.json"
+    lora_report.write_text(
+        json.dumps(
+            {
+                "verdict": "GO",
+                "verdict_reason": "ALL_GATES_PASSED",
+                "l2_baseline_fn_rate": 0.3389,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env, log_file, baseline_path = _setup_stubs(
+        tmp_path,
+        repo_root,
+        lora_report_path=lora_report,
+    )
+    env["KEVH_STUB_RC_VERIFY_BENCH_LORA"] = "1"
+
+    res = _run_all(repo_root, ["--baseline", str(baseline_path)], env)
+    assert res.returncode == 1
+    combined = res.stdout + "\n" + res.stderr
+    assert "[FAIL] verify_benchmark_lora" in combined
+    assert "strict 4-repo full readonly" in combined
+
+    calls = _read_calls(log_file)
+    assert len(calls) == 12
+    baseline_resolved = str(baseline_path.resolve())
+    run_start_resolved = str((repo_root / ".scratch" / "ro-run-start.json").resolve())
+    assert calls[10] == f"check_readonly:compare {baseline_resolved}"
+    assert "--allow" not in calls[10]
+    assert calls[11] == f"check_readonly:compare {run_start_resolved}"
+    assert "--allow" not in calls[11]
+
+
 @pytest.mark.parametrize(
     ("env_var", "expected_step_name"),
     [
         ("KEVH_STUB_RC_PYTEST", "pytest"),
         ("KEVH_STUB_RC_SMOKE", "smoke_test"),
-        ("KEVH_STUB_RC_VERIFY_BENCH", "verify_benchmark"),
+        ("KEVH_STUB_RC_VERIFY_BENCH_PHASE1", "verify_benchmark_phase1"),
+        ("KEVH_STUB_RC_VERIFY_L2", "verify_l2_baseline"),
+        ("KEVH_STUB_RC_VERIFY_BENCH_LORA", "verify_benchmark_lora"),
+        ("KEVH_STUB_RC_VERIFY_RULINGS", "verify_ruling_audit_pack"),
         ("KEVH_STUB_RC_SPEC_WORKFLOW", "verify_spec_workflow_rag"),
         ("KEVH_STUB_RC_SPEC_GAS", "verify_spec_gas_review_pr"),
         ("KEVH_STUB_RC_SECRET_SCAN", "secret_scan"),
@@ -288,11 +513,14 @@ def test_run_all_single_step_failure_propagates_and_runs_both_readonly_compares(
     assert f"[FAIL] {expected_step_name}" in combined
 
     calls = _read_calls(log_file)
-    assert len(calls) == 9, f"All 9 steps must still execute on failure: {calls}"
+    assert len(calls) == 12, f"All 12 steps must still execute on failure: {calls}"
     baseline_resolved = str(baseline_path.resolve())
     run_start_resolved = str((repo_root / ".scratch" / "ro-run-start.json").resolve())
-    assert calls[7] == f"check_readonly:compare {baseline_resolved}"
-    assert calls[8] == f"check_readonly:compare {run_start_resolved}"
+    if env_var == "KEVH_STUB_RC_VERIFY_BENCH_LORA":
+        assert calls[10] == f"check_readonly:compare {baseline_resolved}"
+    else:
+        assert calls[10] == f"check_readonly:compare {baseline_resolved} --allow {GO_ALLOWLIST_PATH}"
+    assert calls[11] == f"check_readonly:compare {run_start_resolved}"
 
 
 def test_run_all_skip_smoke_warns_and_forces_nonzero(
@@ -311,10 +539,10 @@ def test_run_all_skip_smoke_warns_and_forces_nonzero(
 
     calls = _read_calls(log_file)
     assert not any(c.startswith("smoke:") for c in calls), "smoke stub must not run with --skip-smoke"
-    assert len(calls) == 8
+    assert len(calls) == 11
     baseline_resolved = str(baseline_path.resolve())
     run_start_resolved = str((repo_root / ".scratch" / "ro-run-start.json").resolve())
-    assert calls[-2] == f"check_readonly:compare {baseline_resolved}"
+    assert calls[-2] == f"check_readonly:compare {baseline_resolved} --allow {GO_ALLOWLIST_PATH}"
     assert calls[-1] == f"check_readonly:compare {run_start_resolved}"
 
 
@@ -452,7 +680,7 @@ def test_run_all_readonly_snapshot_failure_with_stale_file_exits_1(
         assert "readonly_snapshot" in combined
 
         calls = _read_calls(log_file)
-        assert len(calls) == 9
+        assert len(calls) == 12
         assert calls[0].startswith("check_readonly:snapshot ")
 
 
@@ -487,7 +715,7 @@ def test_run_all_readonly_compare_baseline_failure_intercepted(
     assert "[PASS] readonly_compare_run_start" in combined
 
     calls = _read_calls(log_file)
-    assert len(calls) == 9
+    assert len(calls) == 12
 
 
 def test_run_all_readonly_compare_run_start_failure_intercepted(
@@ -506,7 +734,7 @@ def test_run_all_readonly_compare_run_start_failure_intercepted(
     assert "[FAIL] readonly_compare_run_start" in combined
 
     calls = _read_calls(log_file)
-    assert len(calls) == 9
+    assert len(calls) == 12
 
 
 def test_run_all_readme_and_tests_pass_secret_scan_without_allowlist(
