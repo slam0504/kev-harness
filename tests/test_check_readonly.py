@@ -311,3 +311,698 @@ def test_compare_against_real_pre_m1_immutable_baseline(repo_root: Path) -> None
 
     res = _run_readonly(repo_root, "compare", str(baseline))
     assert res.returncode == 0, res.stderr or res.stdout
+
+
+ALLOWLIST_ARG = "external/ai-harness/skills/review-pr.md"
+
+
+def _init_four_repo_fixture(
+    repo_root: Path,
+    scratch_dir: Path,
+    *,
+    include_review_pr_in_head: bool = True,
+) -> tuple[dict[str, Path], Path, Path]:
+    repos: dict[str, Path] = {}
+    for alias in ("ai-harness", "gas-modules-private", "rag-harness", "workflow"):
+        rdir = scratch_dir / alias
+        _init_fake_git_repo(rdir)
+        repos[alias] = rdir
+
+    ai_repo = repos["ai-harness"]
+    (ai_repo / "other.txt").write_text("other tracked content\n", encoding="utf-8")
+    _git(ai_repo, "add", "other.txt")
+    if include_review_pr_in_head:
+        (ai_repo / "skills").mkdir(parents=True, exist_ok=True)
+        (ai_repo / "skills" / "review-pr.md").write_text("# review-pr v1\n", encoding="utf-8")
+        _git(ai_repo, "add", "skills/review-pr.md")
+    _git(ai_repo, "commit", "-m", "add fixture files")
+
+    # Mirror real baseline where ai-harness has pre-existing untracked .agent/ files.
+    agent_dir = ai_repo / ".agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / "checkpoint.log").write_text("checkpoint baseline\n", encoding="utf-8")
+
+    repos_json = _write_repos_json(scratch_dir, repos)
+    baseline = scratch_dir / "four-repos-baseline.json"
+    snap = _run_readonly(
+        repo_root, "snapshot", str(baseline), "--repos-json", str(repos_json)
+    )
+    assert snap.returncode == 0, snap.stderr
+    return repos, repos_json, baseline
+
+
+def test_allowlist_cli_validation_and_rejection(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    repos, repos_json, baseline = _init_four_repo_fixture(repo_root, scratch_dir)
+
+    # snapshot must reject --allow in both space and '=' forms.
+    snap_out = scratch_dir / "snap-reject.json"
+    for allow_flags in (["--allow", ALLOWLIST_ARG], [f"--allow={ALLOWLIST_ARG}"]):
+        res = _run_readonly(
+            repo_root,
+            "snapshot",
+            str(snap_out),
+            "--repos-json",
+            str(repos_json),
+            *allow_flags,
+        )
+        assert res.returncode == 2
+        assert "[ERROR]" in res.stderr
+        assert not snap_out.exists()
+
+    # Missing or empty --allow value -> exit 2.
+    res_missing = _run_readonly(
+        repo_root, "compare", str(baseline), "--repos-json", str(repos_json), "--allow"
+    )
+    assert res_missing.returncode == 2
+    assert "[ERROR]" in res_missing.stderr
+
+    res_empty = _run_readonly(
+        repo_root, "compare", str(baseline), "--repos-json", str(repos_json), "--allow="
+    )
+    assert res_empty.returncode == 2
+    assert "[ERROR]" in res_empty.stderr
+
+    # Disallowed paths: other files, other repos, traversal, absolute paths, wildcards.
+    disallowed_paths = [
+        "external/ai-harness/skills/other.md",
+        "external/ai-harness/README.md",
+        "external/gas-modules-private/README.md",
+        "workflow/README.md",
+        "rag-harness/README.md",
+        "external/ai-harness/skills/../skills/review-pr.md",
+        "../external/ai-harness/skills/review-pr.md",
+        "./external/ai-harness/skills/review-pr.md",
+        "skills/review-pr.md",
+        "/tmp/external/ai-harness/skills/review-pr.md",
+        "external/ai-harness/skills/*.md",
+        "external/ai-harness/*",
+    ]
+    for bad_path in disallowed_paths:
+        res_space = _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            bad_path,
+        )
+        assert res_space.returncode == 2, f"expected exit 2 for {bad_path!r}"
+        assert "[ERROR]" in res_space.stderr
+
+        res_eq = _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            f"--allow={bad_path}",
+        )
+        assert res_eq.returncode == 2, f"expected exit 2 for --allow={bad_path!r}"
+        assert "[ERROR]" in res_eq.stderr
+
+    # Duplicate --allow must be rejected even when both specify the exact allowed path.
+    for dup_flags in (
+        ["--allow", ALLOWLIST_ARG, "--allow", ALLOWLIST_ARG],
+        [f"--allow={ALLOWLIST_ARG}", "--allow", ALLOWLIST_ARG],
+        ["--allow", ALLOWLIST_ARG, "--allow", "external/ai-harness/README.md"],
+    ):
+        res_dup = _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            *dup_flags,
+        )
+        assert res_dup.returncode == 2
+        assert "[ERROR]" in res_dup.stderr
+
+    # Missing ai-harness repo in comparison target must return exit 2.
+    no_ai_dir = scratch_dir / "no-ai-only"
+    no_ai_dir.mkdir(parents=True, exist_ok=True)
+    no_ai_repos_json = _write_repos_json(
+        no_ai_dir,
+        {"gas-modules-private": repos["gas-modules-private"]},
+    )
+    no_ai_baseline = scratch_dir / "no-ai-baseline.json"
+    assert (
+        _run_readonly(
+            repo_root, "snapshot", str(no_ai_baseline), "--repos-json", str(no_ai_repos_json)
+        ).returncode
+        == 0
+    )
+    res_no_ai = _run_readonly(
+        repo_root,
+        "compare",
+        str(no_ai_baseline),
+        "--repos-json",
+        str(no_ai_repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_no_ai.returncode == 2
+    assert "[ERROR]" in res_no_ai.stderr
+
+    # Also exit 2 when baseline has ai-harness but target repos-json omits it.
+    res_missing_in_target = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(no_ai_repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_missing_in_target.returncode == 2
+    assert "[ERROR]" in res_missing_in_target.stderr
+
+
+def test_default_mode_rejects_review_pr_modification(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    repos, repos_json, baseline = _init_four_repo_fixture(repo_root, scratch_dir)
+    review_pr = repos["ai-harness"] / "skills" / "review-pr.md"
+    review_pr.write_text("# review-pr v2 shadow bypass\n", encoding="utf-8")
+
+    # Without --allow, strict readonly mode must fail (exit 1).
+    res = _run_readonly(
+        repo_root, "compare", str(baseline), "--repos-json", str(repos_json)
+    )
+    assert res.returncode == 1
+    assert "ai-harness" in res.stderr
+
+
+def test_allowlist_git_permits_unmodified_unstaged_and_staged_review_pr(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    repos, repos_json, baseline = _init_four_repo_fixture(repo_root, scratch_dir)
+    ai_repo = repos["ai-harness"]
+    review_pr = ai_repo / "skills" / "review-pr.md"
+
+    # 1. Unmodified passes with both --allow <path> and --allow=<path>.
+    res_clean = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_clean.returncode == 0, res_clean.stderr
+    assert f"allowlist: {ALLOWLIST_ARG}" in res_clean.stdout
+
+    res_clean_eq = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        f"--allow={ALLOWLIST_ARG}",
+    )
+    assert res_clean_eq.returncode == 0, res_clean_eq.stderr
+    assert f"allowlist: {ALLOWLIST_ARG}" in res_clean_eq.stdout
+
+    # 2. Unstaged modification (' M') passes in allowlist mode.
+    review_pr.write_text("# review-pr v2 unstaged\n", encoding="utf-8")
+    res_unstaged = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_unstaged.returncode == 0, res_unstaged.stderr
+    assert f"allowlist: {ALLOWLIST_ARG}" in res_unstaged.stdout
+
+    # 3. Staged modification ('M ') passes in allowlist mode.
+    _git(ai_repo, "add", "skills/review-pr.md")
+    res_staged = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_staged.returncode == 0, res_staged.stderr
+
+    # 4. Staged + further unstaged modification ('MM') passes in allowlist mode.
+    review_pr.write_text("# review-pr v3 staged and modified\n", encoding="utf-8")
+    res_mm = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_mm.returncode == 0, res_mm.stderr
+
+    # 5. Staged modification + worktree reverted to HEAD ('MM' with empty diff HEAD) passes.
+    review_pr.write_text("# review-pr v1\n", encoding="utf-8")
+    res_mm_reverted = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_mm_reverted.returncode == 0, res_mm_reverted.stderr
+
+
+def test_allowlist_git_rejects_other_file_changes_and_additions_in_ai_harness(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    repos, repos_json, baseline = _init_four_repo_fixture(repo_root, scratch_dir)
+    ai_repo = repos["ai-harness"]
+    review_pr = ai_repo / "skills" / "review-pr.md"
+    review_pr.write_text("# review-pr allowed edit\n", encoding="utf-8")
+
+    # Sanity: valid allowed edit passes first.
+    assert (
+        _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        ).returncode
+        == 0
+    )
+
+    # Modify another tracked file -> must fail (exit 1).
+    other = ai_repo / "other.txt"
+    other.write_text("tampered other file\n", encoding="utf-8")
+    res_other = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_other.returncode == 1
+    assert "ai-harness" in res_other.stderr
+    other.write_text("other tracked content\n", encoding="utf-8")
+
+    # Modify existing baseline untracked file (.agent/checkpoint.log) -> must fail (exit 1).
+    checkpoint = ai_repo / ".agent" / "checkpoint.log"
+    checkpoint.write_text("tampered checkpoint\n", encoding="utf-8")
+    res_untracked_mod = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_untracked_mod.returncode == 1
+    assert ".agent/checkpoint.log" in res_untracked_mod.stderr
+    checkpoint.write_text("checkpoint baseline\n", encoding="utf-8")
+
+    # Add a brand new untracked file -> must fail (exit 1).
+    extra = ai_repo / "skills" / "extra.md"
+    extra.write_text("unexpected new file\n", encoding="utf-8")
+    res_new = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_new.returncode == 1
+    assert "ai-harness" in res_new.stderr
+    extra.unlink()
+
+
+def test_allowlist_git_rejects_delete_symlink_dir_rename_and_head_advance(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    repos, repos_json, baseline = _init_four_repo_fixture(repo_root, scratch_dir)
+    ai_repo = repos["ai-harness"]
+    review_pr = ai_repo / "skills" / "review-pr.md"
+
+    # 1. Deleting review-pr.md must fail (exit 1).
+    review_pr.unlink()
+    res_del = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_del.returncode == 1
+    assert "ai-harness" in res_del.stderr
+
+    # 2. Replacing review-pr.md with a symlink must fail (exit 1).
+    target = ai_repo / "other.txt"
+    review_pr.symlink_to(target)
+    res_symlink = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_symlink.returncode == 1
+    assert "ai-harness" in res_symlink.stderr
+    review_pr.unlink()
+
+    # 3. Replacing review-pr.md with a directory must fail (exit 1).
+    review_pr.mkdir()
+    (review_pr / "nested.md").write_text("sneaky\n", encoding="utf-8")
+    res_dir = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_dir.returncode == 1
+    assert "ai-harness" in res_dir.stderr
+    shutil.rmtree(review_pr)
+
+    # Restore regular file from HEAD.
+    _git(ai_repo, "checkout", "--", "skills/review-pr.md")
+
+    # 4. Staged deletion + recreated file ('D ' + '??') must fail (exit 1).
+    _git(ai_repo, "rm", "--cached", "skills/review-pr.md")
+    res_rm_cached = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_rm_cached.returncode == 1
+    assert "ai-harness" in res_rm_cached.stderr
+    _git(ai_repo, "reset", "HEAD", "--", "skills/review-pr.md")
+
+    # 5. Renaming review-pr.md to another path must fail (exit 1).
+    _git(ai_repo, "mv", "skills/review-pr.md", "skills/renamed.md")
+    res_rename = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_rename.returncode == 1
+    assert "ai-harness" in res_rename.stderr
+    _git(ai_repo, "reset", "--hard", "HEAD")
+
+    # 5b. Renaming another file onto review-pr.md must fail (exit 1).
+    _git(ai_repo, "mv", "-f", "other.txt", "skills/review-pr.md")
+    res_rename_onto = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_rename_onto.returncode == 1
+    assert "ai-harness" in res_rename_onto.stderr
+    _git(ai_repo, "reset", "--hard", "HEAD")
+
+    # 6. Advancing HEAD with a commit on review-pr.md must fail (exit 1).
+    review_pr.write_text("# review-pr committed\n", encoding="utf-8")
+    _git(ai_repo, "add", "skills/review-pr.md")
+    _git(ai_repo, "commit", "-m", "advance ai-harness head")
+    res_head = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_head.returncode == 1
+    assert "head changed" in res_head.stderr
+
+
+def test_allowlist_git_rejects_newly_added_untracked_review_pr(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    repos, repos_json, baseline = _init_four_repo_fixture(
+        repo_root, scratch_dir, include_review_pr_in_head=False
+    )
+    ai_repo = repos["ai-harness"]
+    review_pr = ai_repo / "skills" / "review-pr.md"
+    review_pr.parent.mkdir(parents=True, exist_ok=True)
+    review_pr.write_text("# brand new untracked review-pr\n", encoding="utf-8")
+
+    # Untracked ('??') must fail (exit 1).
+    res_untracked = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_untracked.returncode == 1
+    assert "ai-harness" in res_untracked.stderr
+
+    # Newly staged ('A ') must also fail (exit 1).
+    _git(ai_repo, "add", "skills/review-pr.md")
+    res_added = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_added.returncode == 1
+    assert "ai-harness" in res_added.stderr
+
+
+def test_allowlist_enforces_strict_readonly_on_other_three_repos(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    repos, repos_json, baseline = _init_four_repo_fixture(repo_root, scratch_dir)
+    # Validly modify ai-harness/skills/review-pr.md first.
+    (repos["ai-harness"] / "skills" / "review-pr.md").write_text(
+        "# review-pr allowed change\n", encoding="utf-8"
+    )
+
+    for alias in ("gas-modules-private", "rag-harness", "workflow"):
+        rdir = repos[alias]
+        tracked = rdir / "tracked.txt"
+        original = tracked.read_text(encoding="utf-8")
+
+        # Modification fails.
+        tracked.write_text("tampered\n", encoding="utf-8")
+        res_mod = _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        )
+        assert res_mod.returncode == 1
+        assert alias in res_mod.stderr
+        tracked.write_text(original, encoding="utf-8")
+
+        # Addition fails.
+        added = rdir / "intruder.txt"
+        added.write_text("new\n", encoding="utf-8")
+        res_add = _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        )
+        assert res_add.returncode == 1
+        assert alias in res_add.stderr
+        added.unlink()
+
+        # Deletion fails.
+        tracked.unlink()
+        res_del = _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        )
+        assert res_del.returncode == 1
+        assert alias in res_del.stderr
+        tracked.write_text(original, encoding="utf-8")
+
+
+def test_allowlist_nongit_ai_harness_directory(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    ai_dir = scratch_dir / "ai-harness-nongit"
+    (ai_dir / "skills").mkdir(parents=True)
+    review_pr = ai_dir / "skills" / "review-pr.md"
+    other = ai_dir / "other.txt"
+    review_pr.write_text("# nongit v1\n", encoding="utf-8")
+    other.write_text("keep untouched\n", encoding="utf-8")
+
+    wf_dir = scratch_dir / "workflow-nongit"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "wf.txt").write_text("wf v1\n", encoding="utf-8")
+
+    repos_json = _write_repos_json(
+        scratch_dir, {"ai-harness": ai_dir, "workflow": wf_dir}
+    )
+    baseline = scratch_dir / "nongit-baseline.json"
+    assert (
+        _run_readonly(
+            repo_root, "snapshot", str(baseline), "--repos-json", str(repos_json)
+        ).returncode
+        == 0
+    )
+
+    # Modifying existing skills/review-pr.md passes in allowlist mode, fails in default mode.
+    review_pr.write_text("# nongit v2\n", encoding="utf-8")
+    res_default = _run_readonly(
+        repo_root, "compare", str(baseline), "--repos-json", str(repos_json)
+    )
+    assert res_default.returncode == 1
+
+    res_allow = _run_readonly(
+        repo_root,
+        "compare",
+        str(baseline),
+        "--repos-json",
+        str(repos_json),
+        "--allow",
+        ALLOWLIST_ARG,
+    )
+    assert res_allow.returncode == 0, res_allow.stderr
+    assert f"allowlist: {ALLOWLIST_ARG}" in res_allow.stdout
+
+    # Modifying another file fails.
+    other.write_text("tampered\n", encoding="utf-8")
+    assert (
+        _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        ).returncode
+        == 1
+    )
+    other.write_text("keep untouched\n", encoding="utf-8")
+
+    # Adding another file in non-git ai-harness fails.
+    extra_nongit = ai_dir / "extra.txt"
+    extra_nongit.write_text("unexpected\n", encoding="utf-8")
+    assert (
+        _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        ).returncode
+        == 1
+    )
+    extra_nongit.unlink()
+
+    # Deleting skills/review-pr.md fails.
+    review_pr.unlink()
+    assert (
+        _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        ).returncode
+        == 1
+    )
+
+    # Replacing skills/review-pr.md with symlink fails.
+    review_pr.symlink_to(other)
+    assert (
+        _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        ).returncode
+        == 1
+    )
+    review_pr.unlink()
+
+    # Baseline without skills/review-pr.md -> newly adding it must fail (exit 1).
+    baseline_no_file = scratch_dir / "nongit-no-file-baseline.json"
+    assert (
+        _run_readonly(
+            repo_root, "snapshot", str(baseline_no_file), "--repos-json", str(repos_json)
+        ).returncode
+        == 0
+    )
+    review_pr.write_text("# newly created\n", encoding="utf-8")
+    assert (
+        _run_readonly(
+            repo_root,
+            "compare",
+            str(baseline_no_file),
+            "--repos-json",
+            str(repos_json),
+            "--allow",
+            ALLOWLIST_ARG,
+        ).returncode
+        == 1
+    )
