@@ -869,7 +869,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-root",
         default=None,
-        help="Optional output directory root (defaults to repository root).",
+        help="Optional output directory root (defaults to active private overlay dir in private mode, otherwise repository root).",
     )
     parser.add_argument(
         "--cache-path",
@@ -942,12 +942,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     explicit_out_root = Path(args.output_root).expanduser().resolve() if args.output_root else None
-    out_root = explicit_out_root if explicit_out_root is not None else _REPO_ROOT
     cache_path = Path(args.cache_path).expanduser().resolve() if args.cache_path else None
 
     try:
         if args.public:
-            return _handle_public_mode(args, out_root)
+            public_out_root = explicit_out_root if explicit_out_root is not None else _REPO_ROOT
+            return _handle_public_mode(args, public_out_root)
 
         if args.check:
             result = check_dataset(repo_root=_REPO_ROOT, output_root=explicit_out_root)
@@ -976,7 +976,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         result = build_dataset(
             repo_root=_REPO_ROOT,
-            output_root=out_root,
+            output_root=explicit_out_root,
             cache_path=cache_path,
             use_cache=not args.no_cache,
         )

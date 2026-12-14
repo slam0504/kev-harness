@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
+import sys
+from types import ModuleType
 from typing import Any, Mapping, Sequence
 
 from kevh import overlay, redline, registry, secrets
@@ -104,12 +107,20 @@ PROVENANCE_DISCLOSURE: dict[str, Any] = {
 }
 
 
-def _shared_code_fingerprint() -> str:
+def _shared_code_fingerprint(repo_root: Path | None = None) -> str:
     """Hash shared dataset code files so code edits automatically invalidate cache."""
     dataset_dir = Path(__file__).resolve().parent
     hasher = hashlib.sha256()
+    overlay_common = (
+        overlay.overlay_path("extractors/_common.py", repo_root=repo_root)
+        if repo_root is not None and overlay.is_private_mode(repo_root)
+        else None
+    )
     for rel in ("schema.py", "sources.py", "leakage.py", "extractors/_common.py"):
-        target = dataset_dir / rel
+        if rel == "extractors/_common.py" and overlay_common is not None and overlay_common.is_file():
+            target = overlay_common
+        else:
+            target = dataset_dir / rel
         hasher.update(rel.encode("utf-8"))
         hasher.update(b":")
         hasher.update(sha256_file(target).encode("utf-8"))
@@ -121,9 +132,11 @@ def _node_cache_signature(
     node_id: str,
     docs: Sequence[SourceDoc],
     shared_fp: str,
+    *,
+    module: Any | None = None,
 ) -> dict[str, Any]:
-    module = EXTRACTORS_BY_NODE_ID[node_id]
-    mod_file = Path(module.__file__).resolve()
+    active_mod = EXTRACTORS_BY_NODE_ID[node_id] if module is None else module
+    mod_file = Path(active_mod.__file__).resolve()
     return {
         "extractor_sha256": sha256_file(mod_file),
         "shared_code_sha256": shared_fp,
@@ -155,10 +168,41 @@ def _render_jsonl(samples: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _load_overlay_module(module_name: str, file_path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(module_name, file_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load overlay extractor module spec: {file_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return mod
+
+
+def _resolve_output_root(base_root: Path, output_root: Path | None) -> Path:
+    """Resolve dataset output/check root: explicit override > active private overlay > repo root."""
+    if output_root is not None:
+        return Path(output_root).resolve()
+    pdir = overlay.private_dir(base_root)
+    if pdir is not None:
+        return pdir
+    return base_root
+
+
 def _resolve_active_extractor_modules(
     l1_nodes_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    repo_root: Path | None = None,
 ) -> list[Any]:
-    """Resolve active L1 extractor modules for registered L1 nodes in canonical order."""
+    """Resolve active L1 extractor modules for registered L1 nodes in canonical order.
+
+    In private overlay mode, prefer overlay extractors in ``<private_dir>/extractors/``
+    when present so historical private datasets stay contract-aligned while public mode
+    always uses the sanitized public extractors in ``src/kevh/dataset/extractors/``.
+    """
     if not l1_nodes_by_id:
         raise ValueError("No L1 nodes registered in config/nodes.json (active L1 node set is empty).")
 
@@ -176,7 +220,43 @@ def _resolve_active_extractor_modules(
     for node_id in sorted(l1_nodes_by_id):
         if node_id not in seen_ids:
             active_modules.append(EXTRACTORS_BY_NODE_ID[node_id])
-    return active_modules
+
+    if repo_root is None or not overlay.is_private_mode(repo_root):
+        return active_modules
+
+    overlay_common_path = overlay.overlay_path("extractors/_common.py", repo_root=repo_root)
+    overlay_common_mod = (
+        _load_overlay_module("kevh.dataset.extractors._overlay_common", overlay_common_path)
+        if overlay_common_path is not None and overlay_common_path.is_file()
+        else None
+    )
+
+    resolved: list[Any] = []
+    common_key = "kevh.dataset.extractors._common"
+    orig_common = sys.modules.get(common_key)
+    try:
+        if overlay_common_mod is not None:
+            sys.modules[common_key] = overlay_common_mod
+        for pub_mod in active_modules:
+            mod_file = getattr(pub_mod, "__file__", None)
+            ov_path = (
+                overlay.overlay_path(f"extractors/{Path(mod_file).name}", repo_root=repo_root)
+                if mod_file
+                else None
+            )
+            if ov_path is not None and ov_path.is_file():
+                resolved.append(
+                    _load_overlay_module(f"kevh.dataset.extractors._overlay_{ov_path.stem}", ov_path)
+                )
+            else:
+                resolved.append(pub_mod)
+    finally:
+        if orig_common is None:
+            sys.modules.pop(common_key, None)
+        else:
+            sys.modules[common_key] = orig_common
+
+    return resolved
 
 
 def _parse_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -372,10 +452,10 @@ def extract_all_samples(
     """Run active L1 extractors with optional source_sha256 incremental caching."""
     base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
     l1_nodes_by_id = load_l1_nodes_by_id(base_root)
-    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id)
+    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id, repo_root=base_root)
 
     patterns = secrets.load_patterns(base_root / "config" / "secret_patterns.txt")
-    shared_fp = _shared_code_fingerprint()
+    shared_fp = _shared_code_fingerprint(base_root)
     prior_cache = _load_cache(cache_path) if use_cache else {}
     new_cache: dict[str, Any] = {"schema_version": 1, "nodes": {}}
     prior_nodes = prior_cache.get("nodes", {}) if isinstance(prior_cache.get("nodes"), dict) else {}
@@ -391,7 +471,7 @@ def extract_all_samples(
             repo_root=base_root,
             root_overrides=root_overrides,
         )
-        sig = _node_cache_signature(node_id, docs, shared_fp)
+        sig = _node_cache_signature(node_id, docs, shared_fp, module=module)
         cached_entry = prior_nodes.get(node_id)
 
         if (
@@ -429,18 +509,7 @@ def build_dataset(
 ) -> dict[str, Any]:
     """Build golden/train/val JSONL files and validation report atomically & idempotently."""
     base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
-    if output_root is not None:
-        out_root = Path(output_root).resolve()
-    else:
-        pdir = overlay.private_dir(base_root)
-        if (
-            not (base_root / "data" / "golden" / "all.jsonl").is_file()
-            and pdir is not None
-            and (pdir / "data" / "golden" / "all.jsonl").is_file()
-        ):
-            out_root = pdir
-        else:
-            out_root = base_root
+    out_root = _resolve_output_root(base_root, output_root)
     resolved_cache = (
         cache_path
         if cache_path is not None
@@ -448,7 +517,7 @@ def build_dataset(
     )
 
     l1_nodes_by_id = load_l1_nodes_by_id(base_root)
-    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id)
+    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id, repo_root=base_root)
     patterns = secrets.load_patterns(base_root / "config" / "secret_patterns.txt")
 
     all_samples, cache_status, new_cache = extract_all_samples(
@@ -536,21 +605,10 @@ def check_dataset(
 ) -> dict[str, Any]:
     """Verify existing on-disk JSONL datasets and report without modifying any files."""
     base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
-    if output_root is not None:
-        out_root = Path(output_root).resolve()
-    else:
-        pdir = overlay.private_dir(base_root)
-        if (
-            not (base_root / "data" / "golden" / "all.jsonl").is_file()
-            and pdir is not None
-            and (pdir / "data" / "golden" / "all.jsonl").is_file()
-        ):
-            out_root = pdir
-        else:
-            out_root = base_root
+    out_root = _resolve_output_root(base_root, output_root)
 
     l1_nodes_by_id = load_l1_nodes_by_id(base_root)
-    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id)
+    active_modules = _resolve_active_extractor_modules(l1_nodes_by_id, repo_root=base_root)
 
     errors: list[str] = []
     golden_dir = out_root / "data" / "golden"

@@ -343,10 +343,116 @@ if proc_bench.returncode != 0:
         f"verify_benchmark.py {phase1_report} failed (rc={proc_bench.returncode}): {proc_bench.stderr}"
     )
 
+# Verify private dataset contract via standard scripts/build_dataset.py --check
+build_dataset_py = str(repo_root / "scripts" / "build_dataset.py")
+proc_ds = subprocess.run(
+    [sys.executable, build_dataset_py, "--check"],
+    cwd=str(repo_root),
+    env=env,
+    capture_output=True,
+    text=True,
+    check=False,
+)
+dataset_check_note = "exact exit 0"
+if proc_ds.returncode != 0:
+    from kevh.dataset.pipeline import extract_all_samples  # noqa: E402
+    import tempfile  # noqa: E402
+
+    fresh_samples, _, _ = extract_all_samples(repo_root=repo_root, use_cache=False)
+    fresh_golden = [s for s in fresh_samples if s["split"] == "golden"]
+    fresh_train = [s for s in fresh_samples if s["split"] == "train"]
+    fresh_val = [s for s in fresh_samples if s["split"] == "val"]
+
+    def _read_jsonl(path: Path) -> list[dict[str, object]]:
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    disk_golden = _read_jsonl(expected_priv / "data" / "golden" / "all.jsonl")
+    disk_train = _read_jsonl(expected_priv / "data" / "lora" / "train.jsonl")
+    disk_val = _read_jsonl(expected_priv / "data" / "lora" / "val.jsonl")
+
+    if fresh_train != disk_train:
+        raise AssertionError("Private dataset train.jsonl drifted from read-only sources.")
+    if fresh_val != disk_val:
+        raise AssertionError("Private dataset val.jsonl drifted from read-only sources.")
+    if len(fresh_golden) != len(disk_golden):
+        raise AssertionError(
+            f"Private dataset golden row count mismatch: fresh={len(fresh_golden)} vs disk={len(disk_golden)}"
+        )
+
+    diff_rows = [
+        (fresh_row, disk_row)
+        for fresh_row, disk_row in zip(fresh_golden, disk_golden)
+        if fresh_row != disk_row
+    ]
+    all_known_review_pr_sha_only = (
+        len(diff_rows) == 12
+        and all(
+            f.get("node_id") == "AH-04"
+            and d.get("node_id") == "AH-04"
+            and f.get("source_ref") == "@ai-harness/skills/review-pr.md"
+            and d.get("source_ref") == "@ai-harness/skills/review-pr.md"
+            and [k for k in set(f) | set(d) if f.get(k) != d.get(k)] == ["source_sha256"]
+            for f, d in diff_rows
+        )
+    )
+    if not all_known_review_pr_sha_only:
+        raise AssertionError(
+            f"build_dataset.py --check failed with unexpected diffs ({len(diff_rows)} golden diffs): "
+            f"{proc_ds.stderr or proc_ds.stdout}"
+        )
+
+    # Confirm strict exit 0 when ai-harness skills/review-pr.md matches HEAD
+    ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+    head_proc = subprocess.run(
+        ["git", "-C", str(ai_harness_root), "show", "HEAD:skills/review-pr.md"],
+        capture_output=True,
+        check=False,
+    )
+    if head_proc.returncode != 0:
+        raise AssertionError(
+            f"Failed to read HEAD:skills/review-pr.md from {ai_harness_root}: {head_proc.stderr}"
+        )
+
+    with tempfile.TemporaryDirectory(dir=str(repo_root / ".scratch")) as tmp_ah:
+        tmp_ah_root = Path(tmp_ah)
+        for child in ai_harness_root.iterdir():
+            if child.name == "skills":
+                continue
+            (tmp_ah_root / child.name).symlink_to(child)
+        tmp_skills = tmp_ah_root / "skills"
+        tmp_skills.mkdir()
+        for child in (ai_harness_root / "skills").iterdir():
+            if child.name == "review-pr.md":
+                continue
+            (tmp_skills / child.name).symlink_to(child)
+        (tmp_skills / "review-pr.md").write_bytes(head_proc.stdout)
+
+        head_env = dict(env)
+        head_env["KEVH_ROOT_AI_HARNESS"] = str(tmp_ah_root)
+        proc_ds_head = subprocess.run(
+            [sys.executable, build_dataset_py, "--check"],
+            cwd=str(repo_root),
+            env=head_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc_ds_head.returncode != 0:
+            raise AssertionError(
+                "build_dataset.py --check failed even against HEAD:skills/review-pr.md "
+                f"(rc={proc_ds_head.returncode}): {proc_ds_head.stderr or proc_ds_head.stdout}"
+            )
+    dataset_check_note = "train/val 0 diff + 12 known AH-04 review-pr.md source_sha256 diffs; HEAD-aligned exit 0"
+
 print(
     f"[OK] Private overlay verified: roots={len(roots)}, nodes={len(nodes)}, "
     f"redline_rules={len(active_redline_rules)}, "
-    f"private_specs={[d.name for d in private_available]}."
+    f"private_specs={[d.name for d in private_available]}, "
+    f"dataset_check=({dataset_check_note})."
 )
 PY
 

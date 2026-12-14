@@ -52,6 +52,20 @@ PUBLIC_ROOT_KEYS: frozenset[str] = frozenset(
 
 PRIVATE_NODE_PREFIXES: tuple[str, ...] = ("AH-", "GAS-")
 VALID_KINDS: frozenset[str] = frozenset({"copied", "generated_overlay_config"})
+PRIVATE_EXTRACTOR_MODULES: tuple[str, ...] = (
+    "_common.py",
+    "wf_01.py",
+    "wf_03.py",
+    "wf_08.py",
+    "wf_12.py",
+    "wf_15.py",
+    "ah_04.py",
+    "ah_05.py",
+    "ah_06.py",
+    "ah_07.py",
+    "gas_08.py",
+    "gas_09.py",
+)
 
 
 def _glob_to_regex(pattern: str) -> Pattern[str]:
@@ -196,7 +210,7 @@ def _parse_l0_term_rules_from_source(source: str) -> list[dict[str, Any]]:
     return rules
 
 
-def _git_show_file(repo_root: Path, ref: str, rel_path: str) -> str | None:
+def _git_show_bytes(repo_root: Path, ref: str, rel_path: str) -> bytes | None:
     proc = subprocess.run(
         ["git", "-C", str(repo_root), "show", f"{ref}:{rel_path}"],
         capture_output=True,
@@ -204,7 +218,37 @@ def _git_show_file(repo_root: Path, ref: str, rel_path: str) -> str | None:
     )
     if proc.returncode != 0:
         return None
-    return proc.stdout.decode("utf-8", errors="replace")
+    return proc.stdout
+
+
+def _git_show_file(repo_root: Path, ref: str, rel_path: str) -> str | None:
+    raw = _git_show_bytes(repo_root, ref, rel_path)
+    if raw is None:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _extract_private_extractors(
+    repo_root: Path,
+    *,
+    dest: Path | None = None,
+) -> dict[str, bytes]:
+    """Backup pre-split extractor modules from baseline git tag into <dest>/extractors/."""
+    payloads: dict[str, bytes] = {}
+    for mod_name in PRIVATE_EXTRACTOR_MODULES:
+        rel_src = f"src/kevh/dataset/extractors/{mod_name}"
+        raw: bytes | None = None
+        for ref in ("public-private-split-base", "pre-private-removal"):
+            raw = _git_show_bytes(repo_root, ref, rel_src)
+            if raw is not None:
+                break
+        if raw is None and dest is not None:
+            existing = dest / "extractors" / mod_name
+            if existing.is_file():
+                raw = existing.read_bytes()
+        if raw is not None:
+            payloads[f"extractors/{mod_name}"] = raw
+    return payloads
 
 
 def _extract_private_redline_rules(repo_root: Path) -> list[dict[str, Any]]:
@@ -321,6 +365,7 @@ def build_private_overlay_configs(
         if existing_redline.is_file():
             payloads["config/redline.local.json"] = existing_redline.read_bytes()
 
+    payloads.update(_extract_private_extractors(repo_root, dest=dest))
     return payloads
 
 

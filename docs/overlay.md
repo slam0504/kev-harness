@@ -110,7 +110,7 @@ cp config/nodes.local.json.example config/nodes.local.json
 # 依本機相對目錄位置編輯 config/roots.local.json 與 config/nodes.local.json
 ```
 
-### 2. 純公開模式驗收（不依賴任何私密資料或外部倉庫）
+### 2. 純公開模式驗收（公開規格檢查 `workflow-rag` 依賴公開上游 `workflow` 與 `rag-harness`，不依賴任何私密資料或私密倉庫）
 
 ```bash
 KEV_HARNESS_PRIVATE_DIR="" bash scripts/run_all.sh --public

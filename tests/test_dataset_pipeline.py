@@ -1873,9 +1873,9 @@ def test_incremental_idempotency_selective_recompute_and_check_cli(
         fresh_train = [s for s in fresh_samples if s["split"] == "train"]
         fresh_val = [s for s in fresh_samples if s["split"] == "val"]
 
-        disk_golden = _read_jsonl(repo_root / "data" / "golden" / "all.jsonl")
-        disk_train = _read_jsonl(repo_root / "data" / "lora" / "train.jsonl")
-        disk_val = _read_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+        disk_golden = _read_jsonl(overlay.resolve_data_path("data/golden/all.jsonl", repo_root=repo_root))
+        disk_train = _read_jsonl(overlay.resolve_data_path("data/lora/train.jsonl", repo_root=repo_root))
+        disk_val = _read_jsonl(overlay.resolve_data_path("data/lora/val.jsonl", repo_root=repo_root))
 
         assert len(disk_train) == 265
         assert len(disk_val) == 135

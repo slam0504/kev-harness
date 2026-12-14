@@ -372,3 +372,110 @@ def check(doc_path: Path | None = None, *, repo_root: Path | None = None) -> dic
         env_overrides={"KEV_HARNESS_PRIVATE_DIR": ""},
     )
     assert rejected_proc.returncode == 2
+
+
+def test_build_dataset_default_output_root_uses_private_dir_in_private_mode(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: omitting --output-root in private mode must target private_dir(), never public repo_root."""
+    import importlib.util
+
+    from kevh.dataset import pipeline
+
+    synth_priv = tmp_path / "priv_overlay"
+    synth_priv.mkdir(parents=True)
+
+    # 1. Pipeline _resolve_output_root resolves to private_dir() in private mode, repo_root in public mode.
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(synth_priv))
+    assert pipeline._resolve_output_root(repo_root, None) == synth_priv.resolve()
+    explicit = tmp_path / "explicit_out"
+    assert pipeline._resolve_output_root(repo_root, explicit) == explicit.resolve()
+
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    assert pipeline._resolve_output_root(repo_root, None) == repo_root.resolve()
+
+    # 2. scripts/build_dataset.py main() forwards output_root=None when --output-root is omitted.
+    script_path = repo_root / "scripts" / "build_dataset.py"
+    spec = importlib.util.spec_from_file_location("build_dataset_cli_test", script_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    captured: dict[str, object] = {}
+
+    def _fake_build_dataset(
+        *,
+        repo_root: Path | None = None,
+        output_root: Path | None = None,
+        cache_path: Path | None = None,
+        use_cache: bool = True,
+    ) -> dict[str, object]:
+        captured["output_root_arg"] = output_root
+        captured["resolved_out_root"] = pipeline._resolve_output_root(
+            repo_root if repo_root is not None else _REPO_ROOT,
+            output_root,
+        )
+        return {
+            "ok": True,
+            "cache_status": {},
+            "report": {
+                "totals": {"all": 0, "golden": 0, "train": 0, "val": 0},
+                "leakage": {
+                    "source_sha256": {"global_overlap_count": 0},
+                    "scenario_group_id": {"global_overlap_count": 0},
+                    "near_duplicate": {"near_duplicate_count": 0},
+                    "decision_core": {"near_duplicate_count": 0},
+                },
+                "coverage": {},
+            },
+        }
+
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(synth_priv))
+    monkeypatch.setattr(cli_mod, "build_dataset", _fake_build_dataset)
+
+    rc = cli_mod.main(["--json"])
+    assert rc == 0
+    assert captured["output_root_arg"] is None
+    assert captured["resolved_out_root"] == synth_priv.resolve()
+    assert captured["resolved_out_root"] != repo_root.resolve()
+
+
+def test_overlay_extractors_used_only_in_private_mode(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Private mode dynamically prefers <private_dir>/extractors/*.py; public mode uses public extractors."""
+    from kevh.dataset import pipeline
+    from kevh.dataset.schema import load_l1_nodes_by_id
+
+    synth_priv = tmp_path / "priv_extractors_overlay"
+    ext_dir = synth_priv / "extractors"
+    ext_dir.mkdir(parents=True)
+    pub_wf01 = (repo_root / "src" / "kevh" / "dataset" / "extractors" / "wf_01.py").read_text(
+        encoding="utf-8"
+    )
+    ov_wf01_path = ext_dir / "wf_01.py"
+    ov_wf01_path.write_text(pub_wf01 + "\nOVERLAY_MARKER = 'private-overlay-wf01'\n", encoding="utf-8")
+
+    # Private mode loads overlay wf_01.py
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(synth_priv))
+    l1_nodes = load_l1_nodes_by_id(repo_root)
+    priv_mods = {
+        m.NODE_ID: m for m in pipeline._resolve_active_extractor_modules(l1_nodes, repo_root=repo_root)
+    }
+    assert Path(priv_mods["WF-01"].__file__).resolve() == ov_wf01_path.resolve()
+    assert getattr(priv_mods["WF-01"], "OVERLAY_MARKER", None) == "private-overlay-wf01"
+
+    # Forced public mode ignores overlay and loads public src/kevh/dataset/extractors/wf_01.py
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    pub_l1_nodes = load_l1_nodes_by_id(repo_root)
+    pub_mods = {
+        m.NODE_ID: m for m in pipeline._resolve_active_extractor_modules(pub_l1_nodes, repo_root=repo_root)
+    }
+    assert Path(pub_mods["WF-01"].__file__).resolve() == (
+        repo_root / "src" / "kevh" / "dataset" / "extractors" / "wf_01.py"
+    ).resolve()
+    assert not hasattr(pub_mods["WF-01"], "OVERLAY_MARKER")
