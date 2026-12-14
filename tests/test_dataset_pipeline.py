@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -46,6 +47,7 @@ from kevh.dataset.pipeline import (
     MIN_GOLDEN_PER_NODE,
     build_dataset,
     check_dataset,
+    extract_all_samples,
 )
 from kevh.dataset.schema import (
     DRAFT_CONFLICT_NOTE,
@@ -1637,6 +1639,41 @@ def test_validation_report_discloses_assumption_a3(repo_root: Path) -> None:
     assert report["leakage"]["scenario_group_id"]["ok"] is True
 
 
+def _load_verify_wiring_gate(repo_root: Path):
+    """Dynamically import verify_wiring_gate from scripts/spec_checks/gas_review_pr.py."""
+    scripts_dir = str(repo_root / "scripts")
+    added = scripts_dir not in sys.path
+    if added:
+        sys.path.insert(0, scripts_dir)
+    try:
+        from spec_checks.gas_review_pr import verify_wiring_gate
+    finally:
+        if added and scripts_dir in sys.path:
+            sys.path.remove(scripts_dir)
+    return verify_wiring_gate
+
+
+def _build_pre_m10_ai_harness_view(
+    ai_harness_root: Path,
+    target_dir: Path,
+    head_bytes: bytes,
+) -> Path:
+    """Create a symlinked ai-harness view with skills/review-pr.md restored to HEAD bytes."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for entry in ai_harness_root.iterdir():
+        if entry.name == "skills":
+            skills_dir = target_dir / "skills"
+            skills_dir.mkdir(parents=True, exist_ok=True)
+            for skill_entry in entry.iterdir():
+                if skill_entry.name == "review-pr.md":
+                    (skills_dir / "review-pr.md").write_bytes(head_bytes)
+                else:
+                    (skills_dir / skill_entry.name).symlink_to(skill_entry.resolve())
+        else:
+            (target_dir / entry.name).symlink_to(entry.resolve())
+    return target_dir
+
+
 def test_incremental_idempotency_selective_recompute_and_check_cli(
     repo_root: Path,
     tmp_path: Path,
@@ -1719,7 +1756,7 @@ def test_incremental_idempotency_selective_recompute_and_check_cli(
     # --check must not overwrite tampered file
     assert tampered_path.read_text(encoding="utf-8") == tampered_content
 
-    # CLI --check on committed repository artifacts returns exit 0
+    # CLI --check on committed repository artifacts
     proc = subprocess.run(
         [sys.executable, str(repo_root / "scripts" / "build_dataset.py"), "--check"],
         cwd=str(repo_root),
@@ -1727,4 +1764,78 @@ def test_incremental_idempotency_selective_recompute_and_check_cli(
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
+
+    verify_wiring_gate = _load_verify_wiring_gate(repo_root)
+    gate = verify_wiring_gate(repo_root=repo_root)
+    ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+    review_pr_path = ai_harness_root / "skills" / "review-pr.md"
+    head_proc = subprocess.run(
+        ["git", "-C", str(ai_harness_root), "show", "HEAD:skills/review-pr.md"],
+        capture_output=True,
+        check=False,
+    )
+    live_bytes = review_pr_path.read_bytes() if review_pr_path.is_file() else b""
+    head_bytes = head_proc.stdout if head_proc.returncode == 0 else b""
+    review_pr_modified = (
+        head_proc.returncode == 0
+        and review_pr_path.is_file()
+        and live_bytes != head_bytes
+    )
+
+    if gate.get("allowed") is True and review_pr_modified:
+        assert live_bytes.startswith(head_bytes), (
+            "Post-GO review-pr.md modification must only append Shadow Mode section after HEAD bytes."
+        )
+        assert proc.returncode == 1, proc.stderr or proc.stdout
+
+        fresh_samples, _, _ = extract_all_samples(repo_root=repo_root, use_cache=False)
+        fresh_golden = [s for s in fresh_samples if s["split"] == "golden"]
+        fresh_train = [s for s in fresh_samples if s["split"] == "train"]
+        fresh_val = [s for s in fresh_samples if s["split"] == "val"]
+
+        disk_golden = _read_jsonl(repo_root / "data" / "golden" / "all.jsonl")
+        disk_train = _read_jsonl(repo_root / "data" / "lora" / "train.jsonl")
+        disk_val = _read_jsonl(repo_root / "data" / "lora" / "val.jsonl")
+
+        assert len(disk_train) == 265
+        assert len(disk_val) == 135
+        assert len(disk_golden) == 497
+        assert fresh_train == disk_train
+        assert fresh_val == disk_val
+        assert len(fresh_golden) == len(disk_golden)
+
+        diff_rows = [
+            (idx, fresh_row, disk_row)
+            for idx, (fresh_row, disk_row) in enumerate(zip(fresh_golden, disk_golden))
+            if fresh_row != disk_row
+        ]
+        assert len(diff_rows) == 12, (
+            f"Expected 12 AH-04 review-pr.md diffs, got {len(diff_rows)}"
+        )
+        for idx, fresh_row, disk_row in diff_rows:
+            assert fresh_row["node_id"] == "AH-04"
+            assert disk_row["node_id"] == "AH-04"
+            assert fresh_row["source_ref"] == "@ai-harness/skills/review-pr.md"
+            assert disk_row["source_ref"] == "@ai-harness/skills/review-pr.md"
+            assert set(fresh_row.keys()) == set(disk_row.keys())
+            diff_fields = {k for k in fresh_row if fresh_row[k] != disk_row[k]}
+            assert diff_fields == {"source_sha256"}, (
+                f"Golden row {idx} differed in unexpected fields: {diff_fields}"
+            )
+
+        pre_m10_ai_harness = _build_pre_m10_ai_harness_view(
+            ai_harness_root,
+            out_dir / "pre_m10_ai_harness",
+            head_bytes,
+        )
+        pre_m10_proc = subprocess.run(
+            [sys.executable, str(repo_root / "scripts" / "build_dataset.py"), "--check"],
+            cwd=str(repo_root),
+            env={**os.environ, "KEVH_ROOT_AI_HARNESS": str(pre_m10_ai_harness)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pre_m10_proc.returncode == 0, pre_m10_proc.stderr or pre_m10_proc.stdout
+    else:
+        assert proc.returncode == 0, proc.stderr

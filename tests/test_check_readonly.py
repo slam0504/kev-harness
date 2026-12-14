@@ -6,9 +6,12 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import uuid
 
 import pytest
+
+from kevh import registry
 
 
 @pytest.fixture()
@@ -305,15 +308,63 @@ def test_compare_usage_and_schema_errors(repo_root: Path, scratch_dir: Path) -> 
     assert _run_readonly(repo_root, "compare", str(bad_schema)).returncode == 2
 
 
+ALLOWLIST_ARG = "external/ai-harness/skills/review-pr.md"
+
+
+def _check_wiring_gate_and_review_pr_diff(repo_root: Path) -> tuple[bool, bool]:
+    """Return (gate_allowed, review_pr_differs_from_head)."""
+    scripts_dir = str(repo_root / "scripts")
+    added = scripts_dir not in sys.path
+    if added:
+        sys.path.insert(0, scripts_dir)
+    try:
+        from spec_checks.gas_review_pr import verify_wiring_gate
+    finally:
+        if added and scripts_dir in sys.path:
+            sys.path.remove(scripts_dir)
+
+    gate = verify_wiring_gate(repo_root=repo_root)
+    gate_allowed = gate.get("allowed") is True
+
+    ai_harness_root = registry.resolve_root("ai-harness", repo_root=repo_root)
+    review_pr_path = ai_harness_root / "skills" / "review-pr.md"
+    head_proc = subprocess.run(
+        ["git", "-C", str(ai_harness_root), "show", "HEAD:skills/review-pr.md"],
+        capture_output=True,
+        check=False,
+    )
+    review_pr_modified = (
+        head_proc.returncode == 0
+        and review_pr_path.is_file()
+        and review_pr_path.read_bytes() != head_proc.stdout
+    )
+    return gate_allowed, review_pr_modified
+
+
 def test_compare_against_real_pre_m1_immutable_baseline(repo_root: Path) -> None:
     baseline = repo_root.parent / "workflow-records" / "kev-harness-p1" / "ro-baseline-pre-m1-v3.json"
     assert baseline.is_file(), f"Immutable baseline missing: {baseline}"
 
-    res = _run_readonly(repo_root, "compare", str(baseline))
-    assert res.returncode == 0, res.stderr or res.stdout
+    gate_allowed, review_pr_modified = _check_wiring_gate_and_review_pr_diff(repo_root)
+    if gate_allowed and review_pr_modified:
+        res_allowed = _run_readonly(
+            repo_root, "compare", str(baseline), "--allow", ALLOWLIST_ARG
+        )
+        assert res_allowed.returncode == 0, res_allowed.stderr or res_allowed.stdout
 
-
-ALLOWLIST_ARG = "external/ai-harness/skills/review-pr.md"
+        res_strict = _run_readonly(repo_root, "compare", str(baseline))
+        assert res_strict.returncode == 1, res_strict.stderr or res_strict.stdout
+        diff_lines = [
+            line for line in res_strict.stderr.splitlines() if line.startswith("[DIFF]")
+        ]
+        assert diff_lines, res_strict.stderr
+        assert all(line.startswith("[DIFF] ai-harness:") for line in diff_lines), diff_lines
+        assert "skills/review-pr.md" in res_strict.stderr
+        for other_alias in ("gas-modules-private", "rag-harness", "workflow"):
+            assert not any(other_alias in line for line in diff_lines), diff_lines
+    else:
+        res = _run_readonly(repo_root, "compare", str(baseline))
+        assert res.returncode == 0, res.stderr or res.stdout
 
 
 def _init_four_repo_fixture(
