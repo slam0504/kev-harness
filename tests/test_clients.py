@@ -800,3 +800,200 @@ def test_serve_kev_script_run_override_and_bash32_compat(repo_root: Path, tmp_pa
     )
     assert missing_res.returncode == 2
     assert "not found" in missing_res.stderr.lower() or "directory" in missing_res.stderr.lower()
+
+
+def test_serve_kev_resolve_kev_temperature_and_export(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    serve_script = repo_root / "scripts" / "serve_kev.sh"
+
+    fake_repo = tmp_path / "repo"
+    ckpt_dir = fake_repo / ".scratch" / "lora" / "checkpoints" / "kev-4b-r16"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "head.pt").write_text("dummy", encoding="utf-8")
+    (ckpt_dir / "lora_calibration.json").write_text(
+        json.dumps({"temperature": 1.145855, "fitted_split": "val"}, indent=2),
+        encoding="utf-8",
+    )
+
+    # Wire real verification dependencies into fake_repo so verify_report_dict() runs end-to-end
+    (fake_repo / "src").symlink_to(repo_root / "src")
+    (fake_repo / "config").symlink_to(repo_root / "config")
+    (fake_repo / "data").symlink_to(repo_root / "data")
+    fake_scripts = fake_repo / "scripts"
+    fake_scripts.mkdir(parents=True, exist_ok=True)
+    (fake_scripts / "verify_benchmark.py").symlink_to(repo_root / "scripts" / "verify_benchmark.py")
+
+    reports_dir = fake_repo / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / "l2-baseline-benchmark.json").symlink_to(
+        repo_root / "reports" / "l2-baseline-benchmark.json"
+    )
+    real_go_bench = json.loads(
+        (repo_root / "reports" / "phase1-lora-benchmark.json").read_text(encoding="utf-8")
+    )
+    (reports_dir / "phase1-lora-benchmark.json").write_text(
+        json.dumps(real_go_bench, indent=2), encoding="utf-8"
+    )
+
+    def _run_resolve(model_run_arg: str, root_arg: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env.pop("KEV_TEMPERATURE", None)
+        if extra_env:
+            env.update(extra_env)
+        cmd = f"source '{serve_script}'\nkevh_resolve_kev_temperature '{model_run_arg}' '{root_arg}'"
+        return subprocess.run(
+            ["bash", "-c", cmd],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    # 1. Verified GO phase1-lora-benchmark.json (passing real verify_report_dict) takes precedence over lora_calibration.json
+    res_go = _run_resolve(str(ckpt_dir), str(fake_repo))
+    assert res_go.returncode == 0, res_go.stderr
+    assert float(res_go.stdout.strip()) == pytest.approx(1.14605)
+
+    # 1b. Failed-gate or verify_report_dict-rejected report claiming verdict=GO must fall back to lora_calibration.json
+    for bad_case, mutate in (
+        ("ece_exceeded", lambda d: d.__setitem__("ece_calibrated", 0.9)),
+        ("abstain_exceeded", lambda d: d.__setitem__("abstain_rate", 0.8)),
+        ("fn_exceeded", lambda d: d.__setitem__("fn_rate", 0.5)),
+        ("l2_fn_null", lambda d: d.__setitem__("l2_baseline_fn_rate", None)),
+        (
+            "relaxed_threshold_range",
+            lambda d: d["thresholds_used"].__setitem__("abstain_threshold_range", [0.0, 1.0]),
+        ),
+        (
+            "model_sample_count_mismatch",
+            lambda d: d["models"]["kev-4b"].__setitem__("sample_count", 1),
+        ),
+        (
+            "model_false_negative_rate_exceeded",
+            lambda d: d["models"]["kev-4b"].__setitem__("false_negative_rate", 0.9),
+        ),
+    ):
+        tampered = json.loads(json.dumps(real_go_bench))
+        mutate(tampered)
+        tampered["models"]["kev-4b"]["temperature"] = 1.8
+        (reports_dir / "phase1-lora-benchmark.json").write_text(
+            json.dumps(tampered, indent=2), encoding="utf-8"
+        )
+        res_tampered = _run_resolve(str(ckpt_dir), str(fake_repo))
+        assert res_tampered.returncode == 0, res_tampered.stderr
+        assert float(res_tampered.stdout.strip()) == pytest.approx(1.145855), (
+            f"Expected fallback to lora_calibration.json for {bad_case}, "
+            f"got {res_tampered.stdout.strip()!r}"
+        )
+
+    # 1c. Missing verification dependencies (e.g., verify_benchmark.py absent) must fail closed and fall back
+    incomplete_repo = tmp_path / "incomplete_repo"
+    inc_ckpt = incomplete_repo / ".scratch" / "lora" / "checkpoints" / "kev-4b-r16"
+    inc_ckpt.mkdir(parents=True, exist_ok=True)
+    (inc_ckpt / "lora_calibration.json").write_text(
+        json.dumps({"temperature": 1.145855}, indent=2), encoding="utf-8"
+    )
+    (incomplete_repo / "config").symlink_to(repo_root / "config")
+    inc_reports = incomplete_repo / "reports"
+    inc_reports.mkdir(parents=True, exist_ok=True)
+    tampered_inc = json.loads(json.dumps(real_go_bench))
+    tampered_inc["models"]["kev-4b"]["sample_count"] = 1
+    tampered_inc["models"]["kev-4b"]["temperature"] = 1.8
+    (inc_reports / "phase1-lora-benchmark.json").write_text(
+        json.dumps(tampered_inc, indent=2), encoding="utf-8"
+    )
+    res_inc = _run_resolve(str(inc_ckpt), str(incomplete_repo))
+    assert res_inc.returncode == 0, res_inc.stderr
+    assert float(res_inc.stdout.strip()) == pytest.approx(1.145855)
+
+    # Restore valid GO benchmark report
+    (reports_dir / "phase1-lora-benchmark.json").write_text(
+        json.dumps(real_go_bench, indent=2), encoding="utf-8"
+    )
+
+    # 2. Unmatched temporary checkpoint dir with lora_calibration.json falls back to calibration JSON
+    other_ckpt = tmp_path / "other-lora-ckpt"
+    other_ckpt.mkdir(parents=True, exist_ok=True)
+    (other_ckpt / "lora_calibration.json").write_text(
+        json.dumps({"temperature": 1.145855}, indent=2), encoding="utf-8"
+    )
+    res_cal = _run_resolve(str(other_ckpt), str(fake_repo))
+    assert res_cal.returncode == 0, res_cal.stderr
+    assert float(res_cal.stdout.strip()) == pytest.approx(1.145855)
+
+    # 3. Explicit KEV_TEMPERATURE=1.0 is preserved without overwriting (protects bench/runner.py)
+    res_explicit = _run_resolve(str(ckpt_dir), str(fake_repo), {"KEV_TEMPERATURE": "1.0"})
+    assert res_explicit.returncode == 0, res_explicit.stderr
+    assert res_explicit.stdout.strip() == "1.0"
+
+    # 3b. Invalid explicit KEV_TEMPERATURE fails closed with exit code 2
+    for bad_t in ("not-a-number", "0", "-1.5", "nan", "inf"):
+        res_bad = _run_resolve(str(ckpt_dir), str(fake_repo), {"KEV_TEMPERATURE": bad_t})
+        assert res_bad.returncode == 2, f"expected exit 2 for KEV_TEMPERATURE={bad_t!r}"
+
+    # 4. Zero-shot HF repo ref returns empty string without forcing KEV_TEMPERATURE
+    res_hf = _run_resolve("jaredpalmer/kev-4b@6cfce5c2fa4b4bd64026336ab649c5ca78857d52", str(fake_repo))
+    assert res_hf.returncode == 0, res_hf.stderr
+    assert res_hf.stdout.strip() == ""
+
+    # 5. End-to-end serve_kev.sh exports KEV_TEMPERATURE when --run has lora_calibration.json
+    fake_vendor = tmp_path / "vendor"
+    fake_py = fake_vendor / "kev" / ".venv" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    cap_file = tmp_path / "uv_temp_capture.txt"
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "KEV_TEMPERATURE=%s\\nARGS=%s\\n" "${{KEV_TEMPERATURE:-<UNSET>}}" "$*" > \'{cap_file}\'\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+
+    run_env = dict(os.environ)
+    run_env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+    run_env["KEVH_VENDOR_DIR"] = str(fake_vendor)
+    run_env.pop("KEVH_KEV_RUN", None)
+    run_env.pop("KEV_TEMPERATURE", None)
+
+    e2e_cal = subprocess.run(
+        ["bash", str(serve_script), "4b", "18113", "--run", str(other_ckpt)],
+        env=run_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert e2e_cal.returncode == 0, e2e_cal.stderr
+    assert "KEV_TEMPERATURE=1.145855" in cap_file.read_text(encoding="utf-8")
+    assert "Using calibrated temperature KEV_TEMPERATURE=1.145855" in e2e_cal.stderr
+
+    # Explicit KEV_TEMPERATURE=1.0 is respected by serve_kev.sh end-to-end
+    run_env_raw = dict(run_env)
+    run_env_raw["KEV_TEMPERATURE"] = "1.0"
+    e2e_raw = subprocess.run(
+        ["bash", str(serve_script), "4b", "18114", "--run", str(other_ckpt)],
+        env=run_env_raw,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert e2e_raw.returncode == 0, e2e_raw.stderr
+    assert "KEV_TEMPERATURE=1.0" in cap_file.read_text(encoding="utf-8")
+
+    # Zero-shot HF ref leaves KEV_TEMPERATURE unset
+    e2e_hf = subprocess.run(
+        ["bash", str(serve_script), "4b", "18115"],
+        env=run_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert e2e_hf.returncode == 0, e2e_hf.stderr
+    assert "KEV_TEMPERATURE=<UNSET>" in cap_file.read_text(encoding="utf-8")

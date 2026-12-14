@@ -58,6 +58,7 @@ def _valid_synthetic_report() -> dict[str, Any]:
             "kev-4b": {
                 "verdict": "GO",
                 "verdict_reason": "ALL_GATES_PASSED",
+                "temperature": 1.14605,
             }
         },
     }
@@ -745,6 +746,7 @@ def test_real_kev_client_integration_choice_score_noul_and_score_confidence_sepa
 ) -> None:
     """E2E integration with real KevClient(transport=...) across choice, score, and noul."""
     http_calls: list[dict[str, Any]] = []
+    health_calls: list[str] = []
 
     def fake_transport(
         method: str,
@@ -752,6 +754,18 @@ def test_real_kev_client_integration_choice_score_noul_and_score_confidence_sepa
         payload: dict[str, Any] | None,
         timeout: float,
     ) -> dict[str, Any]:
+        if method == "GET" and path == "/v1/models":
+            health_calls.append(path)
+            return {
+                "models": [
+                    {
+                        "name": "kev-latest",
+                        "run": ".scratch/lora/checkpoints/kev-4b-r16",
+                        "backend": "mlx",
+                        "temperature": 1.14605,
+                    }
+                ]
+            }
         assert method == "POST"
         assert path == "/v1/systemone"
         assert isinstance(payload, dict)
@@ -921,7 +935,7 @@ def test_real_kev_client_integration_choice_score_noul_and_score_confidence_sepa
     assert out_score["report"].score == pytest.approx(2.4)
     assert out_score["report"].answer_confidence == pytest.approx(0.88)
     assert out_score["report"].abstained is False
-    assert out_score["report"].l1_pred_label == "2"
+    assert out_score["report"].l1_pred_label == "3"
     assert l2_score == l2_score_before
     assert out_score["l2_result"] is l2_score
 
@@ -1004,6 +1018,7 @@ def test_real_kev_client_integration_choice_score_noul_and_score_confidence_sepa
     assert out_noul["l2_result"] is l2_noul
 
     # Verify HTTP transport, detector, JSONL logs, [C-SCORE-CONFIDENCE] fields, and secret_scan
+    assert len(health_calls) == 4
     assert len(http_calls) == 4
     assert detector.sample_count == 4
     assert logger.written_count == 4
@@ -1049,6 +1064,16 @@ def test_kev_shadow_predictor_multi_question_selection_and_invalid_type_isolatio
         payload: dict[str, Any] | None,
         timeout: float,
     ) -> dict[str, Any]:
+        if method == "GET" and path == "/v1/models":
+            return {
+                "models": [
+                    {
+                        "name": "kev-latest",
+                        "backend": "mlx",
+                        "temperature": 1.14605,
+                    }
+                ]
+            }
         assert isinstance(payload, dict)
         q_keys = list(payload["questions"].keys())
         seen_batches.append(q_keys)
@@ -1160,6 +1185,16 @@ def test_dispatch_background_async_returns_immediately_and_writes_sanitized_log(
         payload: dict[str, Any] | None,
         timeout: float,
     ) -> dict[str, Any]:
+        if method == "GET" and path == "/v1/models":
+            return {
+                "models": [
+                    {
+                        "name": "kev-latest",
+                        "backend": "mlx",
+                        "temperature": 1.14605,
+                    }
+                ]
+            }
         started.set()
         release.wait(timeout=2.0)
         return {
@@ -1505,3 +1540,488 @@ def test_dispatch_review_pr_shadow_kill_switches_isolate_stalled_logger_with_tim
         assert predictor_calls == 0
     finally:
         release_sync.set()
+
+
+def test_b1_score_primitive_argmax_counterexample_via_kev_client(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    """B1 regression via real KevClient + dispatch_review_pr_shadow: argmax(probs)='0' != round(0.6)='1'."""
+    def fake_transport(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        if method == "GET" and path == "/v1/models":
+            return {
+                "models": [
+                    {
+                        "name": "kev-latest",
+                        "backend": "mlx",
+                        "temperature": 1.14605,
+                    }
+                ]
+            }
+        assert method == "POST" and path == "/v1/systemone" and isinstance(payload, dict)
+        qid = next(iter(payload["questions"].keys()))
+        return {
+            "answers": {
+                qid: {
+                    "type": "score",
+                    "score": 0.6,
+                    "answer_confidence": 0.8,
+                    "probabilities": {"0": 0.8, "1": 0.0, "2": 0.0, "3": 0.2},
+                    "legend": {"0": "none", "1": "low", "2": "mid", "3": "high"},
+                }
+            }
+        }
+
+    client = KevClient(transport=fake_transport, one_question_per_request=True)
+    bench_path = repo_root / "reports" / "phase1-lora-benchmark.json"
+    review_pr_path = _resolve_real_review_pr(repo_root)
+
+    for node_id in ("GAS-09", "AH-05"):
+        l2_result = {"label": "0", "status": "draft"}
+        outcome = gas_review_pr.dispatch_review_pr_shadow(
+            node_id,
+            l2_result,
+            kev_client=client,
+            state={"step": 3, "module": "m09"},
+            questions={
+                "score_q": {
+                    "type": "score",
+                    "question": "Score relevance level",
+                    "criteria": ["none", "low", "mid", "high"],
+                }
+            },
+            ground_truth="0",
+            env={},
+            benchmark_path=bench_path,
+            review_pr_path=review_pr_path,
+            repo_root=repo_root,
+            background=False,
+        )
+        assert outcome["ok"] is True, outcome["errors"]
+        rep = outcome["report"]
+        assert rep is not None
+        assert rep.pred_label == "0"
+        assert rep.l1_pred_label == "0"
+        assert rep.agreed is True
+        assert rep.correct is True
+        assert rep.score == pytest.approx(0.6)
+        assert rep.answer_confidence == pytest.approx(0.8)
+
+
+def test_b2_gas08_val004_calibration_alignment_and_anti_double_calibration(
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    """B2 regression (GAS-08-val-004): single-pass calibration on T=1.0, no double-scaling on GO T, fail-closed on mismatch."""
+    bench_path = repo_root / "reports" / "phase1-lora-benchmark.json"
+    review_pr_path = _resolve_real_review_pr(repo_root)
+    gas08_question = {
+        "gas08_val_004": {
+            "type": "noul",
+            "question": "Does diff expand busy-retry beyond pre-POST lock contention?",
+        }
+    }
+
+    # Verify GO benchmark calibrated temperature is automatically extracted
+    gate = gas_review_pr.verify_wiring_gate(
+        benchmark_path=bench_path,
+        review_pr_path=review_pr_path,
+        repo_root=repo_root,
+    )
+    assert gate["ok"] is True
+    assert gate["calibrated_temperature"] == pytest.approx(1.14605)
+
+    # 1. Server at raw T=1.0 returning GAS-08-val-004 raw p_true=0.869486 -> adapter scales once with T=1.14605
+    #    Calibrated confidence ≈ 0.839532 < GAS-08 threshold 0.85 -> abstained MUST flip to True!
+    raw_health_calls = 0
+
+    def raw_server_transport(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        nonlocal raw_health_calls
+        if method == "GET" and path == "/v1/models":
+            raw_health_calls += 1
+            return {
+                "models": [
+                    {
+                        "name": "kev-latest",
+                        "backend": "mlx",
+                        "temperature": 1.0,
+                    }
+                ]
+            }
+        assert method == "POST" and path == "/v1/systemone" and isinstance(payload, dict)
+        qid = next(iter(payload["questions"].keys()))
+        if qid == "gas08_val_004":
+            return {"answers": {qid: {"type": "noul", "noul": 0.869486}}}
+        if qid == "score_raw":
+            return {
+                "answers": {
+                    qid: {
+                        "type": "score",
+                        "score": 0.6,
+                        "answer_confidence": 0.8,
+                        "probabilities": {"0": 0.8, "1": 0.0, "2": 0.0, "3": 0.2},
+                    }
+                }
+            }
+        if qid == "choice_raw":
+            return {
+                "answers": {
+                    qid: {
+                        "type": "choice",
+                        "choice": "draft_conflict",
+                        "probabilities": {"A": 0.1, "B": 0.1, "draft_conflict": 0.8},
+                    }
+                }
+            }
+        raise AssertionError(f"Unexpected question {qid!r}")
+
+    raw_client = KevClient(transport=raw_server_transport, one_question_per_request=True)
+
+    # Direct predictor check: verifies caching (GET /v1/models called once across 3 calls) and all 3 primitives
+    pred_fn = gas_review_pr.build_kev_shadow_predictor(
+        raw_client,
+        calibrated_temperature=1.14605,
+    )
+    noul_pred = pred_fn(node_id="GAS-08", state={"step": 3}, questions=gas08_question)
+    assert noul_pred["calibration_applied"] == "client_adapter"
+    assert noul_pred["temperature_used"] == pytest.approx(1.14605)
+    assert noul_pred["answer_confidence"] == pytest.approx(0.839532, abs=1e-5)
+    assert noul_pred["noul"] == pytest.approx(0.839532, abs=1e-5)
+    assert noul_pred["pred_label"] == "true"
+    assert 0.0 < noul_pred["entropy_confidence"] < 1.0
+
+    score_pred = pred_fn(
+        node_id="GAS-09",
+        state={"step": 3},
+        questions={"score_raw": {"type": "score", "question": "score", "criteria": ["0", "1", "2", "3"]}},
+    )
+    assert score_pred["calibration_applied"] == "client_adapter"
+    assert score_pred["pred_label"] == "0"
+    assert score_pred["answer_confidence"] < 0.8
+    assert score_pred["score"] != score_pred["answer_confidence"]
+
+    choice_pred = pred_fn(
+        node_id="AH-06",
+        state={"step": 5},
+        questions={
+            "choice_raw": {
+                "type": "choice",
+                "question": "choice",
+                "criteria": {"A": "a", "B": "b", "draft_conflict": "d"},
+            }
+        },
+    )
+    assert choice_pred["calibration_applied"] == "client_adapter"
+    assert choice_pred["pred_label"] == "draft_conflict"
+    assert choice_pred["choice"] == "draft_conflict"
+    assert choice_pred["answer_confidence"] < 0.8
+    assert raw_health_calls == 1
+
+    # E2E dispatch_review_pr_shadow against raw T=1.0 server (auto-loads T=1.14605 from GO report)
+    l2_raw = {"label": "true", "status": "draft"}
+    out_raw = gas_review_pr.dispatch_review_pr_shadow(
+        "GAS-08",
+        l2_raw,
+        kev_client=raw_client,
+        state={"step": 3, "module": "m09"},
+        questions=gas08_question,
+        env={},
+        benchmark_path=bench_path,
+        review_pr_path=review_pr_path,
+        repo_root=repo_root,
+        background=False,
+    )
+    assert out_raw["ok"] is True, out_raw["errors"]
+    assert out_raw["report"] is not None
+    assert out_raw["report"].answer_confidence == pytest.approx(0.839532, abs=1e-5)
+    assert out_raw["report"].abstain_threshold == pytest.approx(0.85)
+    assert out_raw["report"].abstained is True
+
+    # 2. Server already running at GO temperature (1.14605 or 1.145855 within 1e-3) -> NO double calibration!
+    for srv_temp in (1.14605, 1.145855):
+        def calibrated_server_transport(
+            method: str,
+            path: str,
+            payload: dict[str, Any] | None,
+            timeout: float,
+            _temp: float = srv_temp,
+        ) -> dict[str, Any]:
+            if method == "GET" and path == "/v1/models":
+                return {
+                    "models": [
+                        {
+                            "name": "kev-latest",
+                            "backend": "mlx",
+                            "temperature": _temp,
+                        }
+                    ]
+                }
+            assert method == "POST" and path == "/v1/systemone" and isinstance(payload, dict)
+            qid = next(iter(payload["questions"].keys()))
+            return {"answers": {qid: {"type": "noul", "noul": 0.839532}}}
+
+        cal_client = KevClient(transport=calibrated_server_transport, one_question_per_request=True)
+        cal_pred_fn = gas_review_pr.build_kev_shadow_predictor(
+            cal_client,
+            calibrated_temperature=1.14605,
+        )
+        cal_pred = cal_pred_fn(node_id="GAS-08", state={"step": 3}, questions=gas08_question)
+        assert cal_pred["calibration_applied"] == "server"
+        assert cal_pred["temperature_used"] == pytest.approx(srv_temp)
+        assert cal_pred["answer_confidence"] == pytest.approx(0.839532)
+
+        out_cal = gas_review_pr.dispatch_review_pr_shadow(
+            "GAS-08",
+            {"label": "true", "status": "draft"},
+            kev_client=cal_client,
+            state={"step": 3, "module": "m09"},
+            questions=gas08_question,
+            env={},
+            benchmark_path=bench_path,
+            review_pr_path=review_pr_path,
+            repo_root=repo_root,
+            background=False,
+        )
+        assert out_cal["ok"] is True, out_cal["errors"]
+        assert out_cal["report"] is not None
+        assert out_cal["report"].answer_confidence == pytest.approx(0.839532)
+        assert out_cal["report"].abstained is True
+
+    # 3. Server running mismatched temperature (T=1.80) -> fail-closed, isolated shadow_error, L2 untouched
+    def mismatch_server_transport(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        if method == "GET" and path == "/v1/models":
+            return {
+                "models": [
+                    {
+                        "name": "kev-latest",
+                        "backend": "mlx",
+                        "temperature": 1.80,
+                    }
+                ]
+            }
+        assert method == "POST" and path == "/v1/systemone" and isinstance(payload, dict)
+        qid = next(iter(payload["questions"].keys()))
+        return {"answers": {qid: {"type": "noul", "noul": 0.78}}}
+
+    mismatch_client = KevClient(transport=mismatch_server_transport, one_question_per_request=True)
+    mismatch_pred_fn = gas_review_pr.build_kev_shadow_predictor(
+        mismatch_client,
+        calibrated_temperature=1.14605,
+    )
+    with pytest.raises(ValueError, match="refusing double calibration"):
+        mismatch_pred_fn(node_id="GAS-08", state={"step": 3}, questions=gas08_question)
+
+    l2_mismatch = {"label": "true", "status": "draft", "findings": ["keep-l2-safe"]}
+    l2_mismatch_before = copy.deepcopy(l2_mismatch)
+    out_mismatch = gas_review_pr.dispatch_review_pr_shadow(
+        "GAS-08",
+        l2_mismatch,
+        kev_client=mismatch_client,
+        state={"step": 3, "module": "m09"},
+        questions=gas08_question,
+        env={},
+        benchmark_path=bench_path,
+        review_pr_path=review_pr_path,
+        repo_root=repo_root,
+        background=False,
+    )
+    assert out_mismatch["ok"] is False
+    assert out_mismatch["report"] is None
+    assert out_mismatch["shadow_error"] is not None
+    assert "refusing double calibration" in out_mismatch["shadow_error"]
+    assert out_mismatch["l2_result"] is l2_mismatch
+    assert l2_mismatch == l2_mismatch_before
+
+
+def test_bench_runner_forces_raw_kev_temperature_1_0_for_serve_kev(
+    monkeypatch: pytest.MonkeyPatch,
+    repo_root: Path,
+    scratch_dir: Path,
+) -> None:
+    """Verify bench/runner.py explicitly exports KEV_TEMPERATURE='1.0' when launching serve_kev.sh."""
+    from kevh.bench import runner as bench_runner
+
+    captured: dict[str, Any] = {}
+
+    class _StopAfterLaunch(RuntimeError):
+        pass
+
+    def _fake_popen(cmd: Any, **kwargs: Any) -> Any:
+        captured["cmd"] = list(cmd)
+        captured["env"] = dict(kwargs["env"])
+        raise _StopAfterLaunch("captured serve_kev.sh launch env")
+
+    monkeypatch.setenv("KEV_TEMPERATURE", "1.14605")
+    monkeypatch.setattr(bench_runner, "assert_port_available", lambda host, port: None)
+    monkeypatch.setattr(bench_runner.subprocess, "Popen", _fake_popen)
+
+    with pytest.raises(_StopAfterLaunch):
+        bench_runner.run_kev_model(
+            "4b",
+            [],
+            [],
+            repo_root=repo_root,
+            vendor_dir=scratch_dir / "vendor",
+            port=18999,
+            checkpoint_run=scratch_dir / "fake-ckpt",
+            checkpoint_id="fake-ckpt",
+        )
+
+    assert "env" in captured
+    assert captured["env"]["KEV_TEMPERATURE"] == "1.0"
+    assert captured["env"]["HF_HUB_OFFLINE"] == "1"
+    assert captured["env"]["TRANSFORMERS_OFFLINE"] == "1"
+    assert any("serve_kev.sh" in str(arg) for arg in captured["cmd"])
+
+
+def test_b2_expected_temperature_1_0_still_checks_server_health_and_rejects_mismatch(
+    repo_root: Path,
+) -> None:
+    """Even when calibrated_temperature=1.0, adapter must query GET /v1/models and reject T_server=1.8."""
+    calls: list[tuple[str, str]] = []
+
+    def _mismatched_transport(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        calls.append((method, path))
+        if method == "GET" and path == "/v1/models":
+            return {
+                "models": [
+                    {
+                        "run": ".scratch/lora/checkpoints/kev-4b-r16",
+                        "base": "Qwen/Qwen3.5-4B-Base",
+                        "backend": "mlx",
+                        "device": "mps",
+                        "dtype": "bfloat16",
+                        "temperature": 1.8,
+                    }
+                ]
+            }
+        if method == "POST" and path == "/v1/systemone":
+            return {
+                "answers": {
+                    "q_noul": {
+                        "type": "noul",
+                        "noul": 0.9,
+                        "probabilities": {"true": 0.9, "false": 0.1},
+                    }
+                }
+            }
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client = KevClient(transport=_mismatched_transport, one_question_per_request=True)
+    predictor = gas_review_pr.build_kev_shadow_predictor(
+        client,
+        calibrated_temperature=1.0,
+    )
+    with pytest.raises(ValueError, match="Server temperature mismatch"):
+        predictor(
+            node_id="GAS-08",
+            state={"step": 3},
+            questions={"q_noul": {"type": "noul", "instructions": "check busy retry"}},
+        )
+    assert ("GET", "/v1/models") in calls
+
+    # Also verify dispatch_review_pr_shadow isolates the mismatch error and preserves l2_result
+    calls.clear()
+    l2_result = {"label": "true", "status": "draft"}
+    l2_before = copy.deepcopy(l2_result)
+    outcome = gas_review_pr.dispatch_review_pr_shadow(
+        "GAS-08",
+        l2_result,
+        kev_client=client,
+        calibrated_temperature=1.0,
+        state={"step": 3},
+        questions={"q_noul": {"type": "noul", "instructions": "check busy retry"}},
+        env={},
+        benchmark_path=repo_root / "reports" / "phase1-lora-benchmark.json",
+        review_pr_path=_resolve_real_review_pr(repo_root),
+        repo_root=repo_root,
+        background=False,
+        timeout_seconds=2.0,
+    )
+    assert ("GET", "/v1/models") in calls
+    assert outcome["ok"] is False
+    assert outcome["shadow_error"] is not None
+    assert "Server temperature mismatch" in outcome["shadow_error"]
+    assert outcome["l2_result"] is l2_result
+    assert l2_result == l2_before
+
+
+@pytest.mark.parametrize("bad_temp", [None, 0.0, -1.0, 25.0])
+def test_b2_missing_or_invalid_go_temperature_fails_closed_without_calling_kev(
+    repo_root: Path,
+    scratch_dir: Path,
+    bad_temp: float | None,
+) -> None:
+    """Missing/invalid temperature in GO benchmark report must fail wiring gate & dispatch with 0 HTTP calls."""
+    bad_report = _valid_synthetic_report()
+    if bad_temp is None:
+        bad_report["models"]["kev-4b"].pop("temperature", None)
+    else:
+        bad_report["models"]["kev-4b"]["temperature"] = bad_temp
+    bench_file = scratch_dir / f"bad-temp-{bad_temp}.json"
+    bench_file.write_text(json.dumps(bad_report, indent=2), encoding="utf-8")
+
+    gate = gas_review_pr.verify_wiring_gate(
+        benchmark_path=bench_file,
+        review_pr_path=_resolve_real_review_pr(repo_root),
+        repo_root=repo_root,
+    )
+    assert gate["allowed"] is False
+    assert gate["ok"] is False
+    assert gate["benchmark_ok"] is False
+    assert gate["calibrated_temperature"] is None
+    assert any("calibrated temperature" in e.lower() for e in gate["errors"])
+
+    calls: list[tuple[str, str]] = []
+
+    def _fail_if_called(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        calls.append((method, path))
+        raise AssertionError("KevClient must not be called when GO calibrated temperature is missing/invalid")
+
+    client = KevClient(transport=_fail_if_called, one_question_per_request=True)
+    l2_result = {"label": "true", "status": "draft"}
+    l2_before = copy.deepcopy(l2_result)
+    outcome = gas_review_pr.dispatch_review_pr_shadow(
+        "GAS-08",
+        l2_result,
+        kev_client=client,
+        state={"step": 3},
+        questions={"q_noul": {"type": "noul", "instructions": "check busy retry"}},
+        env={},
+        benchmark_path=bench_file,
+        review_pr_path=_resolve_real_review_pr(repo_root),
+        repo_root=repo_root,
+        background=False,
+        timeout_seconds=2.0,
+    )
+    assert outcome["ok"] is False
+    assert outcome["allowed"] is False
+    assert outcome["dispatched"] is False
+    assert calls == []
+    assert outcome["l2_result"] is l2_result
+    assert l2_result == l2_before

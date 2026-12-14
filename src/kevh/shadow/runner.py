@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
@@ -98,7 +99,28 @@ def _collect_ah05_metadata(prediction: Any, state: Any) -> dict[str, Any]:
     return extra_meta
 
 
+def _argmax_from_probabilities(prediction: Any) -> str | None:
+    for prob_key in ("probabilities", "distribution"):
+        raw_probs = extract_prediction_value(prediction, prob_key, None)
+        if not isinstance(raw_probs, Mapping) or not raw_probs:
+            continue
+        numeric_probs: dict[str, float] = {}
+        for k, v in raw_probs.items():
+            if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)):
+                numeric_probs[str(k)] = float(v)
+        if numeric_probs:
+            best_key = max(numeric_probs.keys(), key=lambda k: numeric_probs[k])
+            sanitized = sanitize_label(best_key)
+            if sanitized is not None:
+                return sanitized
+    return None
+
+
 def _extract_pred_label(prediction: Any, primitive: str) -> str | None:
+    if primitive == "score":
+        argmax_label = _argmax_from_probabilities(prediction)
+        if argmax_label is not None:
+            return argmax_label
     for key in ("pred_label", "label"):
         val = extract_prediction_value(prediction, key, None)
         if val is not None:
@@ -110,11 +132,11 @@ def _extract_pred_label(prediction: Any, primitive: str) -> str | None:
         val = extract_prediction_value(prediction, "noul", None)
         if isinstance(val, bool):
             return "true" if val else "false"
-        if isinstance(val, (int, float)):
+        if isinstance(val, (int, float)) and math.isfinite(float(val)):
             return "true" if float(val) >= 0.5 else "false"
     if primitive == "score":
         val = extract_prediction_value(prediction, "score", None)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
             return str(int(round(float(val))))
     return None
 

@@ -536,6 +536,7 @@ def verify_wiring_gate(
     threshold_range = [float(x) for x in thresholds["abstain_threshold_range"]]
 
     benchmark_errors: list[str] = []
+    parsed_payload: dict[str, Any] | None = None
     if not target_benchmark.is_file():
         benchmark_errors.append(
             f"Wiring gate rejected: benchmark verdict report not found: {target_benchmark}"
@@ -559,6 +560,7 @@ def verify_wiring_gate(
                     f"(got {type(payload).__name__})."
                 )
             else:
+                parsed_payload = payload
                 report_mode = payload.get("report_mode")
                 if report_mode != "single_model":
                     benchmark_errors.append(
@@ -662,6 +664,16 @@ def verify_wiring_gate(
                                 "Wiring gate rejected: thresholds_used does not match config/thresholds.json."
                             )
 
+    calibrated_temp = (
+        _extract_go_calibrated_temperature(parsed_payload)
+        if len(benchmark_errors) == 0 and parsed_payload is not None
+        else None
+    )
+    if len(benchmark_errors) == 0 and parsed_payload is not None and calibrated_temp is None:
+        benchmark_errors.append(
+            "Wiring gate rejected: GO benchmark report missing valid calibrated temperature in [0.05, 20.0]."
+        )
+
     shadow_result: dict[str, Any] | None = None
     if check_shadow_section:
         shadow_result = verify_review_pr_shadow_section(
@@ -680,12 +692,181 @@ def verify_wiring_gate(
         if shadow_result is None
         else bool(shadow_result["ok"]),
         "benchmark_path": str(target_benchmark),
+        "calibrated_temperature": calibrated_temp,
         "review_pr_path": shadow_result["review_pr_path"]
         if shadow_result is not None
         else None,
         "shadow_section": shadow_result,
         "errors": errors,
     }
+
+
+def _parse_positive_temperature(
+    value: Any,
+    *,
+    label: str = "temperature",
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    if (
+        value is None
+        or isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        raise ValueError(f"Invalid {label}: expected finite positive number, got {value!r}.")
+    fval = float(value)
+    if fval <= 0.0:
+        raise ValueError(f"Invalid {label}: must be > 0, got {fval!r}.")
+    if min_value is not None and fval < min_value:
+        raise ValueError(f"Invalid {label}: {fval!r} below minimum {min_value!r}.")
+    if max_value is not None and fval > max_value:
+        raise ValueError(f"Invalid {label}: {fval!r} exceeds maximum {max_value!r}.")
+    return fval
+
+
+def _extract_go_calibrated_temperature(benchmark_payload: Any) -> float | None:
+    """Extract verified GO calibration temperature from a benchmark report payload."""
+    if not isinstance(benchmark_payload, Mapping):
+        return None
+    if (
+        benchmark_payload.get("verdict") != "GO"
+        or benchmark_payload.get("verdict_reason") != "ALL_GATES_PASSED"
+    ):
+        return None
+
+    models_map = benchmark_payload.get("models")
+    if not isinstance(models_map, Mapping) or not models_map:
+        return None
+
+    model_entry: Mapping[str, Any] | None = None
+    model_name = benchmark_payload.get("model")
+    if isinstance(model_name, str) and isinstance(models_map.get(model_name), Mapping):
+        model_entry = models_map[model_name]
+    elif isinstance(models_map.get("kev-4b"), Mapping):
+        model_entry = models_map["kev-4b"]
+    elif len(models_map) == 1:
+        only_entry = next(iter(models_map.values()))
+        if isinstance(only_entry, Mapping):
+            model_entry = only_entry
+
+    if model_entry is None:
+        return None
+    if "verdict" in model_entry and model_entry.get("verdict") != "GO":
+        return None
+    if (
+        "verdict_reason" in model_entry
+        and model_entry.get("verdict_reason") != "ALL_GATES_PASSED"
+    ):
+        return None
+
+    raw_temp: Any = None
+    temp_scaling = model_entry.get("temperature_scaling")
+    if isinstance(temp_scaling, Mapping) and "temperature" in temp_scaling:
+        raw_temp = temp_scaling.get("temperature")
+    elif "temperature" in model_entry:
+        raw_temp = model_entry.get("temperature")
+
+    if (
+        raw_temp is None
+        or isinstance(raw_temp, bool)
+        or not isinstance(raw_temp, (int, float))
+        or not math.isfinite(float(raw_temp))
+    ):
+        return None
+    fval = float(raw_temp)
+    if not (0.05 <= fval <= 20.0):
+        return None
+    return fval
+
+
+def _recalibrate_prediction_if_needed(
+    flattened: Mapping[str, Any],
+    *,
+    primitive: str,
+    calibrated_temperature: float | None,
+    server_temperature: float | None,
+) -> dict[str, Any]:
+    """Verify server temperature and apply single-pass post-hoc calibration only when T_server == 1.0."""
+    out = dict(flattened)
+    if calibrated_temperature is None:
+        return out
+
+    cal_t = _parse_positive_temperature(
+        calibrated_temperature,
+        label="calibrated_temperature",
+        min_value=0.05,
+        max_value=20.0,
+    )
+
+    srv_t = _parse_positive_temperature(
+        server_temperature,
+        label="server_temperature",
+    )
+
+    # Case A: Server already applied the matching GO calibration temperature (including T=1.0 -> 1.0)
+    if abs(srv_t - cal_t) <= 1e-3:
+        out["calibration_applied"] = "server"
+        out["temperature_used"] = srv_t
+        return out
+
+    # Case B: Server ran with raw uncalibrated logits (T=1.0) -> apply single-pass scaling
+    if abs(srv_t - 1.0) <= 1e-6:
+        from kevh.bench.temperature import apply_temperature_to_probs
+        from kevh.clients.kev_client import compute_entropy_confidence
+
+        raw_probs = out.get("probabilities")
+        if not isinstance(raw_probs, Mapping) or not raw_probs:
+            raise ValueError(
+                "Cannot recalibrate prediction without non-empty 'probabilities' mapping."
+            )
+        scaled = apply_temperature_to_probs(raw_probs, cal_t)
+        if not isinstance(scaled, Mapping) or not scaled:
+            raise ValueError("Temperature scaling returned an empty probability distribution.")
+        cal_probs: dict[str, float] = {str(k): float(v) for k, v in scaled.items()}
+
+        ans_conf = round(max(0.0, min(1.0, max(cal_probs.values()))), 6)
+        ent_conf = compute_entropy_confidence(list(cal_probs.values()))
+
+        out["probabilities"] = dict(cal_probs)
+        out["distribution"] = dict(cal_probs)
+        out["answer_confidence"] = ans_conf
+        out["entropy_confidence"] = ent_conf
+
+        if primitive == "choice":
+            best_choice = max(cal_probs.keys(), key=lambda k: float(cal_probs[k]))
+            out["choice"] = best_choice
+            out["pred_label"] = best_choice
+        elif primitive == "noul":
+            if "true" not in cal_probs:
+                raise ValueError(
+                    f"Noul calibrated probabilities missing 'true' key: {list(cal_probs.keys())!r}."
+                )
+            p_true = max(0.0, min(1.0, float(cal_probs["true"])))
+            out["noul"] = round(p_true, 6)
+            out["pred_label"] = "true" if p_true >= 0.5 else "false"
+        elif primitive == "score":
+            out["pred_label"] = max(cal_probs.keys(), key=lambda k: float(cal_probs[k]))
+            try:
+                expected_score = sum(float(k) * float(p) for k, p in cal_probs.items())
+            except ValueError as exc:
+                raise ValueError(
+                    "Score calibrated probabilities require numeric class keys to recompute "
+                    f"expected score: {list(cal_probs.keys())!r}."
+                ) from exc
+            out["score"] = round(expected_score, 6)
+        else:
+            raise ValueError(f"Unsupported primitive for recalibration: {primitive!r}.")
+
+        out["calibration_applied"] = "client_adapter"
+        out["temperature_used"] = cal_t
+        return out
+
+    # Case C: Mismatched server temperature (neither 1.0 nor calibrated_temperature) -> fail-closed
+    raise ValueError(
+        f"Server temperature mismatch (server={srv_t}, expected calibrated={cal_t} or raw=1.0); "
+        "refusing double calibration."
+    )
 
 
 def _extract_flattened_kev_prediction(
@@ -736,7 +917,13 @@ def _extract_flattened_kev_prediction(
         raise ValueError(
             f"Kev answer for {target_qid!r} missing non-empty 'probabilities' map."
         )
-    probs: dict[str, float] = {str(k): float(v) for k, v in raw_probs.items()}
+    probs: dict[str, float] = {}
+    for k, v in raw_probs.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(
+                f"Kev answer for {target_qid!r} has invalid probability for key {k!r}: {v!r}."
+            )
+        probs[str(k)] = float(v)
 
     flattened: dict[str, Any] = {
         "node_id": node_id,
@@ -799,7 +986,9 @@ def _extract_flattened_kev_prediction(
             raise ValueError(f"Score answer for {target_qid!r} missing numeric 'score'.")
         score_num = float(score_val)
         flattened["score"] = score_num
-        flattened["pred_label"] = str(int(round(score_num)))
+        # Discrete predicted class is argmax(probabilities), matching bench/runner.py:741
+        # while keeping expected score strictly separate from answer_confidence ([C-SCORE-CONFIDENCE]).
+        flattened["pred_label"] = max(probs.keys(), key=lambda k: float(probs[k]))
         legend = answer.get("legend")
         if isinstance(legend, Mapping):
             flattened["legend"] = {str(k): str(v) for k, v in legend.items()}
@@ -818,6 +1007,8 @@ def build_kev_shadow_predictor(
     question_id: str | None = None,
     model: str | None = None,
     one_question_per_request: bool = True,
+    calibrated_temperature: float | None = None,
+    server_temperature: float | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Build a Shadow Mode `predictor` callable adapting `KevClient.system_one()`.
 
@@ -829,6 +1020,9 @@ def build_kev_shadow_predictor(
     - Unpacks `resp["answers"][target_qid]` to top-level fields required by
       `run_shadow_comparison()`, strictly separating `score` from
       `answer_confidence` (`[C-SCORE-CONFIDENCE]`).
+    - When `calibrated_temperature` is set (`!= 1.0`), verifies `server_temperature`
+      (via cached `client.health()`) to prevent double calibration and applies
+      single-pass post-hoc temperature scaling only if the server is running raw `T=1.0`.
     """
     if isinstance(client, type) or not callable(getattr(client, "system_one", None)):
         raise TypeError(
@@ -841,6 +1035,50 @@ def build_kev_shadow_predictor(
         raise ValueError(
             f"question_id must be a non-empty string, got {question_id!r}."
         )
+
+    validated_cal_temp: float | None = (
+        _parse_positive_temperature(
+            calibrated_temperature,
+            label="calibrated_temperature",
+            min_value=0.05,
+            max_value=20.0,
+        )
+        if calibrated_temperature is not None
+        else None
+    )
+    explicit_server_temp: float | None = (
+        _parse_positive_temperature(server_temperature, label="server_temperature")
+        if server_temperature is not None
+        else None
+    )
+
+    health_lock = threading.Lock()
+    cached_server_temp: dict[str, float | None] = {"value": explicit_server_temp}
+
+    def _resolve_server_temperature() -> float:
+        if cached_server_temp["value"] is not None:
+            return float(cached_server_temp["value"])
+        with health_lock:
+            if cached_server_temp["value"] is not None:
+                return float(cached_server_temp["value"])
+            health_fn = getattr(client, "health", None)
+            if not callable(health_fn):
+                raise ValueError(
+                    "KevClient missing callable health() to verify server temperature; "
+                    "refusing unverified calibration."
+                )
+            health_info = health_fn()
+            if not isinstance(health_info, Mapping):
+                raise ValueError(
+                    "KevClient.health() must return a mapping containing 'temperature'; "
+                    f"got {type(health_info).__name__}."
+                )
+            srv_temp = _parse_positive_temperature(
+                health_info.get("temperature"),
+                label="server temperature from GET /v1/models",
+            )
+            cached_server_temp["value"] = srv_temp
+            return srv_temp
 
     from kevh.clients.kev_client import _validate_questions
 
@@ -872,6 +1110,10 @@ def build_kev_shadow_predictor(
                 "explicit question_id; specify question_id or pass one typed question."
             )
 
+        effective_server_temp: float | None = explicit_server_temp
+        if validated_cal_temp is not None:
+            effective_server_temp = _resolve_server_temperature()
+
         resp = client.system_one(
             state=state,
             questions=questions,
@@ -893,6 +1135,12 @@ def build_kev_shadow_predictor(
             target_qid=target_qid,
             raw_answer=answers[target_qid],
             isolation_mode=resp.get("isolation_mode"),
+        )
+        flattened = _recalibrate_prediction_if_needed(
+            flattened,
+            primitive=str(flattened["type"]),
+            calibrated_temperature=validated_cal_temp,
+            server_temperature=effective_server_temp,
         )
 
         # Preserve strictly whitelisted AH-05 structured metadata if present on the question
@@ -1039,6 +1287,8 @@ def dispatch_review_pr_shadow(
     question_id: str | None = None,
     model: str | None = None,
     one_question_per_request: bool = True,
+    calibrated_temperature: float | None = None,
+    server_temperature: float | None = None,
     l1_prediction: Any = None,
     state: Any = None,
     questions: Mapping[str, Any] | None = None,
@@ -1141,11 +1391,23 @@ def dispatch_review_pr_shadow(
         if kev_client is not None and predictor is not None:
             raise ValueError("Cannot specify both 'kev_client' and 'predictor'.")
         if kev_client is not None:
+            effective_cal_temp = (
+                calibrated_temperature
+                if calibrated_temperature is not None
+                else gate.get("calibrated_temperature")
+            )
+            if effective_cal_temp is None:
+                raise ValueError(
+                    "Missing valid calibrated temperature from GO benchmark report; "
+                    "refusing uncalibrated shadow dispatch."
+                )
             resolved_predictor: Callable[..., Any] | None = build_kev_shadow_predictor(
                 kev_client,
                 question_id=question_id,
                 model=model,
                 one_question_per_request=one_question_per_request,
+                calibrated_temperature=effective_cal_temp,
+                server_temperature=server_temperature,
             )
         elif predictor is not None:
             if not callable(predictor):

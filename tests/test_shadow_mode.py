@@ -1142,3 +1142,57 @@ def test_strict_whitelist_handles_adversarial_fields_and_preserves_secret_drops(
         win_path,
     ):
         assert forbidden not in raw_jsonl
+
+
+@pytest.mark.parametrize("node_id", ["AH-05", "GAS-09"])
+def test_score_primitive_uses_argmax_probabilities_not_rounded_expected_score(
+    node_id: str,
+) -> None:
+    """B1 regression: expected score=0.6 rounds to 1, but argmax(probs) is class '0'."""
+    probs = {"0": 0.8, "1": 0.0, "2": 0.0, "3": 0.2}
+    report = run_shadow_comparison(
+        node_id,
+        l2_result={"label": "0"},
+        ground_truth="0",
+        l1_prediction={
+            "probabilities": probs,
+            "score": 0.6,
+            "answer_confidence": 0.8,
+        },
+    )
+    assert report.pred_label == "0"
+    assert report.l1_pred_label == "0"
+    assert report.agreed is True
+    assert report.correct is True
+    assert report.score == pytest.approx(0.6)
+    assert report.answer_confidence == pytest.approx(0.8)
+
+    # Also works via 'distribution' key and resists a stale rounded pred_label='1'
+    report_dist = run_shadow_comparison(
+        node_id,
+        l2_result={"label": "0"},
+        ground_truth="0",
+        l1_prediction={
+            "distribution": probs,
+            "pred_label": "1",
+            "score": 0.6,
+            "answer_confidence": 0.8,
+        },
+    )
+    assert report_dist.pred_label == "0"
+    assert report_dist.l1_pred_label == "0"
+    assert report_dist.agreed is True
+    assert report_dist.correct is True
+    assert report_dist.score == pytest.approx(0.6)
+
+    # Only when probability distribution is completely absent should score fallback round
+    report_fallback = run_shadow_comparison(
+        node_id,
+        l2_result={"label": "2"},
+        ground_truth="2",
+        l1_prediction={"score": 2.4, "answer_confidence": 0.90},
+    )
+    assert report_fallback.pred_label == "2"
+    assert report_fallback.agreed is True
+    assert report_fallback.correct is True
+    assert report_fallback.score == pytest.approx(2.4)

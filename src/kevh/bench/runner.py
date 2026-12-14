@@ -824,6 +824,9 @@ def run_kev_model(
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
     env["KEVH_VENDOR_DIR"] = str(vendor_dir)
+    # Offline benchmark must always collect raw uncalibrated logits (T=1.0) so
+    # post-hoc val temperature scaling is applied exactly once without double calibration.
+    env["KEV_TEMPERATURE"] = "1.0"
     if checkpoint_run is not None:
         env["KEVH_KEV_RUN"] = str(checkpoint_run)
     if "/opt/homebrew/bin" not in env.get("PATH", ""):
