@@ -1,63 +1,87 @@
 # kev-harness
 
-針對本地輕量推論模型（Kev / Laya）建立的離線評測、校準、LoRA 複測與 Shadow Mode 旁路工具。
+針對本地輕量推論模型（Kev / Laya）建立的離線評測、校準、LoRA 複測與 Shadow Mode 旁路引擎，對齊 `slam0504/ai-agent-loop` 工作流節點架構並支援公開／私密本地掛載（Local Overlay）。
 
 狀態：維護中
 
 ## 畫面
 
-![kev-harness 系統架構圖：由左至右為資料隔離、L0/L2 紅線守門與純離線三模型沙盒、Phase 1/2 評測與 LoRA 複測裁決、Shadow Mode 旁路與 5 分鐘回滾，底部為 12 步驟一鍵驗收與外部唯讀邊界](docs/architecture.png)
+![kev-harness 系統架構圖：由左至右為資料隔離、L0/L2 紅線守門與純離線三模型沙盒、Phase 1/2 評測與 LoRA 複測裁決、Shadow Mode 旁路與 5 分鐘回滾，底部為一鍵驗收與唯讀邊界](docs/architecture.png)
 
 整個流程在嚴格資料隔離與 `sandbox-exec`／`lsof` 零外聯沙盒下完成離線評測與 LoRA 複測，通過 `GO` 門檻後僅開放 `shadow_only: true` 旁路觀測並支援環境變數即時回滾。
 
 ## 功能
 
 - [x] 執行純離線 3 模型推論與冒煙測試（`kev-0.8b`、`kev-4b` MLX 與 `laya-multilingual` 322M ONNX），支援 `Choice` / `Score` / `Noul` 三原語並嚴格分離 `score` 與 `answer_confidence`（`[C-SCORE-CONFIDENCE]`）
-- [x] 隔離 `train`（265 筆）、`val`（135 筆）與凍結 `golden`（497 筆、11 個 L1 節點）資料集，執行 Phase 1 零微調 ECE 基準、Phase 2 A4 實測 L2 基準與條件式 `kev-4b` LoRA rank 16 實訓複測
+- [x] 提供純公開 `WF-*` 工作流資料集（`data/public/`：5 個 `WF-*` L1 節點 `WF-01`、`WF-03`、`WF-08`、`WF-12`、`WF-15`，包含 golden 220 筆、train 120 筆、val 60 筆），並支援動態掛載 `.private/` 本機私密資料集與報告
 - [x] 透過 macOS `sandbox-exec`（Seatbelt）與 `lsof` Fail-Closed 實時稽核，確保推論與訓練全程離線（`outbound_sockets_detected = 0`）
-- [x] 提供 12 步驟一鍵驗收管線（`scripts/run_all.sh`），整合單元測試、報告核對、規格引用檢查、機密掃描與外部專案唯讀比對
-- [x] 產出 43 條 `ai-harness` draft ruling 審核包（`reports/ruling-audit-pack.json` 與 `reports/ruling-audit-pack.md`）與 66 筆分層人工抽核表（`reports/human-audit-sheet.csv`）
+- [x] 提供一鍵驗收管線（`scripts/run_all.sh`），支援 `--public` 純公開模式與完整私密掛載模式，整合單元測試、公開邊界檢查、規格引用檢查、機密掃描與外部專案唯讀比對
 - [x] 提供 `shadow_only: true` 旁路核心（`src/kevh/shadow/`）與環境變數 5 分鐘即時回滾機制，強制鎖定 `enables_l1_traffic: false`、`decision_applied: false`
-- [x] 產出並自動驗證兩份可施工整合技術規格書（[Workflow × RAG-Harness 整合規格書](docs/workflow-rag-integration-spec.md)、[GAS Review-PR × Kev 整合規格書](docs/gas-review-pr-kev-spec.md)）
-- [ ] 完成 66 筆 A3 人工抽核表的實際人工覆核與一致率／Cohen's κ 外部效度驗證（待人工審閱）
+- [x] 產出並自動驗證公開整合技術規格書（[Workflow × RAG-Harness 整合規格書](docs/workflow-rag-integration-spec.md)）與本地掛載指南（[公開／私密掛載指南](docs/overlay.md)）
 
-### Phase 1 與 Phase 2 實測結果摘要
+### 公開資料集與校準門檻摘要
 
-#### Phase 1 零微調 ECE 基準（`reports/phase1-ece-benchmark.md`）
+公開倉庫預設包含純公開且去識別化／合成的 `WF-*` 工作流 L1 資料集（`data/public/`）：
 
-門檻契約取自 `config/thresholds.json`（`ece_max = 0.05`、`abstain_rate_max = 0.35`、`abstain_threshold_range = [0.75, 0.85]`），於 Apple M1 Max 64.0 GB、macOS 27.2.1 離線實測（`lsof` 通過 6 次、`outbound_sockets_detected = 0`）：
+| 資料集檔案 | 用途 | 筆數 | 涵蓋節點 |
+| --- | --- | ---: | --- |
+| `data/public/WF-*.jsonl` | 單節點 golden 評測集 | 各 44 | `WF-01`、`WF-03`、`WF-08`、`WF-12`、`WF-15` |
+| `data/public/all.jsonl` | 合併 golden 評測集 | 220 | 5 個 `WF-*` L1 節點 |
+| `data/public/train.jsonl` | 公開訓練集（與 val/golden 嚴格隔離） | 120 | 5 個 `WF-*` L1 節點 |
+| `data/public/val.jsonl` | 公開驗證集（早停與溫度縮放） | 60 | 5 個 `WF-*` L1 節點 |
 
-| 模型 | 準確率（Golden 497 筆） | 原始 ECE | 校準後 ECE | 溫度 `T`（Val 135 筆） | 棄權率（`τ=0.80`） | 高風險 FN 率（`τ=0.80`） | 單模型裁決 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `kev-4b` | 0.5634 | 0.0612 | **0.0537** | 0.9946 | 0.8712 | 0.0084 | `TRIGGER_LORA` (`ECE_EXCEEDED`) |
-| `laya-multilingual` | 0.4024 | 0.3531 | **0.0613** | 10.0000 | 1.0000 | 0.0000 | `TRIGGER_LORA` (`ECE_EXCEEDED`) |
-| `kev-0.8b` | 0.4266 | 0.1289 | **0.0813** | 1.8822 | 1.0000 | 0.0000 | `TRIGGER_LORA` (`ECE_EXCEEDED`) |
-
-Phase 1 頂層裁決為 **`TRIGGER_LORA`**（`ALL_MODELS_EXCEED_ECE`），`enables_l1_traffic = false`、`training_executed = false`。
-
-#### Phase 2 A4 實測 L2 基準與 `kev-4b` LoRA r16 複測
-
-- **A4 實測 L2 基準（`reports/l2-baseline-benchmark.json`）**：通過前置機密掃描後，針對凍結 `data/golden/all.jsonl` 497 筆樣本以 `executor = claude` 執行非互動評測（`parse_failures = 0`），測得 `overall_accuracy = 0.6137`（305 / 497）、`l2_baseline_fn_rate = 0.3389`（81 / 239）。
-- **條件式 `kev-4b` LoRA rank 16 實訓與離線複測（`reports/phase1-lora-benchmark.json`）**：以 `Qwen/Qwen3.5-4B-Base` 在 `data/lora/train.jsonl`（265 筆，`truncated_records = 0`）訓練、`data/lora/val.jsonl`（135 筆）早停與溫度縮放（`T = 1.1461`），`golden_touched = false`，離線複測 `lsof` 通過 2 次、`outbound_sockets_detected = 0`：
-
-| 指標 | 實測值（`kev-4b` LoRA r16） | 門檻契約（`config/thresholds.json` + A4） | 達標狀態 |
-| --- | ---: | --- | --- |
-| 整體準確率（Golden 497 筆） | **0.7847** | 參考指標（相對零微調 `0.5634` 提升 `+0.2213`） | — |
-| 覆蓋準確率（`τ = 0.80`） | **0.9072**（334 / 497 覆蓋） | 參考指標 | — |
-| 校準後 ECE（`ece_calibrated`） | **0.0475** | `<= 0.05` | PASS |
-| 棄權率（`abstain_rate` @ `τ = 0.80`） | **0.3280**（163 / 497） | `<= 0.35`（`τ ∈ [0.75, 0.85]`） | PASS |
-| 高風險漏判率（`fn_rate` @ `τ = 0.80`） | **0.0293**（7 / 239） | `<= l2_baseline_fn_rate`（`0.3389`） | PASS |
-
-Phase 2 頂層裁決為 **`GO`**（`verdict_reason = ALL_GATES_PASSED`），但 `enables_l1_traffic` 仍強制鎖定為 `false`，僅開放 `shadow_only: true` 旁路觀測。
+校準與棄權門檻契約定義於 `config/thresholds.json`（`ece_max = 0.05`、`abstain_rate_max = 0.35`、`abstain_threshold_range = [0.75, 0.85]`）。完整私密基準實測報告與 LoRA 複測結果僅保存於本機私密掛載目錄（`.private/reports/`）。
 
 ### 已知限制與保護邊界
 
-- **唯讀保護邊界**：3 個外部專案（`workflow`、`rag-harness`、`external/gas-modules-private`）全程零修改；`external/ai-harness` 僅於 M5 正式通過 `GO` 裁決後，以白名單模式（`--allow external/ai-harness/skills/review-pr.md`）放行單檔 `shadow_only: true` 接線，其餘檔案一律零修改。
-- **L0 / L2 紅線隔離**：`config/nodes.json` 登錄的 21 個 L0 節點與 2 個 L2 深度推理節點（`WF-09`、`AH-10`）嚴禁下放至 Kev/Laya 或進入 Shadow Mode，由 `src/kevh/redline.py` 之 `assert_l1()` 強制攔截並拋出 `RedlineViolation`。
-- **A3 人工覆核尚未完成**：資料集標籤由確定性規則推導產生，不等同人工標註；在完成 `reports/human-audit-sheet.csv`（66 筆）的人工覆核前，不得啟用正式線上決策流量。
-- **Draft Ruling 硬鎖（`finding_c_permitted: false`）**：`ai-harness` 全庫 43 條 ruling（`m08`: 29、`m09`: 14）目前全數為 `draft`（`approved = 0`），來源 `.harness-last-pull` 為 `2026-12-10`（`possibly stale`）且 `gas_docs_path` 為 `SOURCE_UNAVAILABLE`；嚴禁代為核准或輸出 Finding `C`。
-- **統一記憶體量測限制**：Apple Silicon 統一記憶體架構下，CPU process RSS 輪詢（Phase 1：`kev-4b` 13917.9 MB、`kev-0.8b` 3053.2 MB、`laya-multilingual` 1194.8 MB；Phase 2 LoRA：`kev-4b` 15749.8 MB）屬保守下界參考，不等同系統層 Metal 實體記憶體總占用。
+- **唯讀與公開邊界保護**：公開倉庫追蹤檔案嚴禁包含私密業務資料、本機絕對路徑、機密金鑰或私密倉庫專用詞彙，並由 `scripts/check_public_boundary.py`（規則檔 `config/public_boundary.json`）與 `scripts/secret_scan.py` 自動把關；外部對齊倉庫（`workflow`、`rag-harness`、選填 `ai-agent-loop`）於驗收期間維持唯讀保護。
+- **L0 / L2 紅線隔離**：公開 `config/nodes.json` 登錄的 9 個 L0 節點與 1 個 L2 深度推理節點（`WF-09`），以及透過 `config/nodes.local.json` 擴充的本機 L0 / L2 節點，嚴禁下放至 Kev/Laya 或進入 Shadow Mode，由 `src/kevh/redline.py` 之 `assert_l1()` 強制攔截並拋出 `RedlineViolation`。
 - **機密掃描 URL 白名單**：`config/secret_url_allowlist.json` 僅列舉 6 個靜態檔案鍵（5 個既有必要檔案與白名單自身），不使用 `"*"` 通配，亦不放行 `README.md`、`docs/`、`data/`、`reports/`、`tests/`。
+
+## 公開／私密掛載（Local Overlay）
+
+`slam0504/kev-harness` 採用「公開核心 + 本機私密掛載（Local Overlay）」架構，並對齊 `slam0504/ai-agent-loop` 體系。完整規格、搬移分類與 `scripts/overlay_migrate.py` 操作步驟請見 [公開／私密掛載指南](docs/overlay.md)。
+
+### 1. `KEV_HARNESS_PRIVATE_DIR` 與 `.private/` 結構
+
+`src/kevh/overlay.py` 依序依下列規則解析私密目錄：
+
+- **`KEV_HARNESS_PRIVATE_DIR=""`（空字串／純空白）**：強制進入純公開模式，忽略本機 `.private/` 與 `config/*.local.json`。
+- **`KEV_HARNESS_PRIVATE_DIR=<path>`（非空路徑）**：掛載指定的本機私密目錄（支援相對或絕對路徑）。
+- **未設定 `KEV_HARNESS_PRIVATE_DIR`**：若 `<repo_root>/.private/` 存在則自動掛載，否則維持公開模式。
+
+`.private/`（已納入 `.gitignore`）建議採用與專案根目錄對應的目錄結構：
+
+```text
+.private/
+├── MANIFEST.sha256
+├── MIGRATION_LIST.json
+├── config/
+│   ├── nodes.local.json
+│   └── roots.local.json
+├── data/
+│   ├── golden/
+│   └── lora/
+├── docs/
+├── reports/
+├── scripts/spec_checks/
+└── tests/fixtures/
+```
+
+### 2. `config/roots.local.json`、`config/nodes.local.json` 與 `ai-agent-loop` 對齊
+
+`src/kevh/registry.py` 的 `load_roots()` 與 `load_nodes()` 會自動合併 `config/<name>.local.json` 與 `<private_dir>/config/<name>.local.json`（強制公開模式下略過）：
+
+- **`config/roots.json` 與選填別名**：預設保留向後相容的 `workflow`（`workflow`、`workflow-l0-integ`、`workflow-l0-p3`）與 `rag-harness` 相對別名；對齊 `slam0504/ai-agent-loop` 體系時，可在 `config/roots.local.json` 新增選填別名 `ai-agent-loop`、`agent-context-mcp-server` 以及本機私密 repo 別名（皆必須為相對路徑）。範本見 `config/roots.local.json.example`。
+- **`config/nodes.local.json`**：以 `{"schema_version": 1, "nodes": [...]}` 註冊額外 L0 / L1 / L2 節點（不可與 `config/nodes.json` 的 `WF-*` 節點 ID 重複）。範本見 `config/nodes.local.json.example`。
+
+### 3. 公開模式驗收指令
+
+在無任何私密資料或外部倉庫的乾淨環境下，可直接執行公開模式驗收：
+
+```bash
+KEV_HARNESS_PRIVATE_DIR="" bash scripts/run_all.sh --public
+```
 
 ## 使用技術
 
@@ -116,13 +140,13 @@ bash scripts/install_laya.sh
 .venv/bin/pytest tests -q
 ```
 
-執行 3 模型離線冒煙測試（含 `sandbox-exec` 與 `lsof` 網路稽核）：
+執行純公開模式一鍵驗收（不需要外部私密倉庫或私密報告；私密專用步驟會明確印出 `[SKIP] private-only`）：
 
 ```bash
-bash scripts/smoke_test.sh
+KEV_HARNESS_PRIVATE_DIR="" bash scripts/run_all.sh --public
 ```
 
-執行完整 12 步驟一鍵驗收管線（包含唯讀快照、pytest、冒煙測試、Phase 1 / L2 / LoRA / Ruling 報告核對、兩份規格書引用核對、機密掃描與兩次外部專案唯讀比對）：
+執行完整私密掛載模式 12 步驟一鍵驗收管線（需先備妥 `.private/` 或設定 `KEV_HARNESS_PRIVATE_DIR` 與唯讀基準檔）：
 
 ```bash
 bash scripts/run_all.sh --baseline ../workflow-records/kev-harness-p1/ro-baseline-pre-m1-v3.json
@@ -130,23 +154,21 @@ bash scripts/run_all.sh --baseline ../workflow-records/kev-harness-p1/ro-baselin
 
 開發除錯時可用 `bash scripts/run_all.sh --skip-smoke` 暫時略過 3 模型冒煙測試，但該旗標會強制回傳退出碼 `1`，不可作為完整驗收依據。
 
-各項獨立驗證工具指令：
+各項獨立公開驗證工具指令：
 
 ```bash
-.venv/bin/python scripts/verify_benchmark.py reports/phase1-ece-benchmark.json
-.venv/bin/python scripts/verify_l2_baseline.py reports/l2-baseline-benchmark.json
-.venv/bin/python scripts/verify_benchmark.py reports/phase1-lora-benchmark.json --l2-baseline reports/l2-baseline-benchmark.json
-.venv/bin/python scripts/verify_ruling_audit_pack.py reports/ruling-audit-pack.json
+KEV_HARNESS_PRIVATE_DIR="" .venv/bin/python scripts/build_dataset.py --public --check
 .venv/bin/python scripts/verify_specs.py --spec workflow-rag
-.venv/bin/python scripts/verify_specs.py --spec gas-review-pr
-.venv/bin/python scripts/secret_scan.py --root . --exclude "vendor,.models,node_modules,.scratch,.venv,.agent,.remember" --url-allowlist config/secret_url_allowlist.json
+.venv/bin/python scripts/check_public_boundary.py
+.venv/bin/python scripts/secret_scan.py --root . --exclude "vendor,.models,node_modules,.scratch,.venv,.agent,.remember,.private" --url-allowlist config/secret_url_allowlist.json
 ```
 
-A3 人工抽核表生成與覆核匯入指令：
+本機私密檔案備份與 sha256 清點指令（非破壞性）：
 
 ```bash
-.venv/bin/python scripts/build_human_audit_sheet.py --output reports/human-audit-sheet.csv
-.venv/bin/python scripts/import_human_audit.py reports/human-audit-sheet.csv --require-complete --json
+.venv/bin/python scripts/overlay_migrate.py --plan
+.venv/bin/python scripts/overlay_migrate.py --copy
+.venv/bin/python scripts/overlay_migrate.py --verify
 ```
 
 ### 離線稽核與 5 分鐘回滾
@@ -156,7 +178,7 @@ A3 人工抽核表生成與覆核匯入指令：
 
 ```bash
 export KEVH_L1_ENABLED=0
-export KEVH_NODE_AH_06_MODE=l2_only
+export KEVH_NODE_WF_01_MODE=l2_only
 ```
 
 ## 環境變數
@@ -165,8 +187,10 @@ export KEVH_NODE_AH_06_MODE=l2_only
 
 | 名稱 | 必填 | 用途 | 去哪裡拿 |
 | --- | --- | --- | --- |
+| `KEV_HARNESS_PRIVATE_DIR` | 否 | 指定本機私密掛載目錄；設為空字串 `""` 時強制純公開模式；未設定時自動偵測 `.private/` | 依公開／私密模式需求設定 |
 | `KEVH_L1_ENABLED` | 否 | 設為 `0` 時全域一鍵關閉 L1 Shadow 旁路，立即退回純 L2 流程 | 依維運回滾需求自行設定 |
-| `KEVH_NODE_<ID>_MODE` | 否 | 設為 `l2_only` 時將單一節點（如 `KEVH_NODE_AH_06_MODE`）即時退回 L2 | 依 `config/nodes.json` 節點 ID 自行設定 |
+| `KEVH_NODE_<ID>_MODE` | 否 | 設為 `l2_only` 時將單一節點（如 `KEVH_NODE_WF_01_MODE`）即時退回 L2 | 依 `config/nodes.json` 或 `nodes.local.json` 節點 ID 設定 |
+| `KEVH_ROOT_<ALIAS>` | 否 | 覆寫 `config/roots.json` 專案別名路徑（如 `KEVH_ROOT_AI_AGENT_LOOP`） | 依本機目錄規劃自行設定 |
 | `KEVH_VENDOR_DIR` | 否 | 覆寫 `jaredpalmer/kev` 安裝目錄（預設為 `vendor`） | 依本機目錄規劃自行設定 |
 | `KEVH_MODELS_DIR` | 否 | 覆寫 `laya-multilingual` ONNX 權重目錄（預設為 `.models`） | 依本機目錄規劃自行設定 |
 | `KEVH_HF_HOME` | 否 | 覆寫 Hugging Face 本機快取目錄 `HF_HOME` | 依本機快取路徑自行設定 |
@@ -176,19 +200,19 @@ export KEVH_NODE_AH_06_MODE=l2_only
 ## 資料夾結構
 
 ```text
-config/     節點登錄表（nodes.json）、門檻契約（thresholds.json）、機密掃描規則與 URL 白名單
-data/       嚴格隔離的資料集：golden/（凍結 497 筆評測集）與 lora/（train 265 筆、val 135 筆）
-docs/       兩份可施工整合技術規格書（Workflow × RAG-Harness、GAS Review-PR × Kev）
-reports/    環境安裝清單、Phase 1 / L2 / LoRA 實測報告、66 筆人工抽核表與 43 條 Ruling 審核包
-scripts/    安裝、離線冒煙測試、評測、LoRA 訓練、規格與報告核對、機密掃描及 run_all.sh 主入口
-src/        kevh Python 套件（audit、bench、clients、dataset、l2、lora、rulings、shadow、redline、secrets）
-tests/      Phase 1 與 Phase 2 自動化單元與整合測試套件
+config/     公開節點登錄表（nodes.json）、專案別名（roots.json）、local overlay 範本（*.example.local.json）、門檻契約（thresholds.json）、公開邊界與機密掃描規則
+data/       公開資料集目錄 data/public/（5 個 WF-* L1 節點：golden 220 筆、train 120 筆、val 60 筆）
+docs/       系統架構圖、公開整合技術規格書（Workflow × RAG-Harness）與本地掛載指南（overlay.md）
+reports/    環境安裝清單（install-manifest.json）；私密評測報告僅存於 .private/reports/
+scripts/    安裝、資料集建置、overlay 備份驗證、離線冒煙測試、評測、LoRA 訓練、規格與公開邊界檢查、機密掃描及 run_all.sh 主入口
+src/        kevh Python 套件（audit、bench、clients、dataset、l2、lora、overlay、redline、registry、rulings、secrets、shadow）
+tests/      自動化單元、契約與公開邊界測試套件
 ```
 
-相關技術規格書：
+相關技術文件：
 
 - [Workflow × RAG-Harness L1 整合技術規格書](docs/workflow-rag-integration-spec.md)
-- [GAS Review-PR × Kev L1 整合與資料整備技術規格書](docs/gas-review-pr-kev-spec.md)
+- [公開／私密掛載指南（Local Overlay）](docs/overlay.md)
 
 ## 作者與聯絡
 

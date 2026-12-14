@@ -1,0 +1,6 @@
+{
+  "ai-agent-loop": "../ai-agent-loop",
+  "agent-context-mcp-server": "../agent-context-mcp-server",
+  "private-modules": "../external/private-modules",
+  "private-harness": "../external/private-harness"
+}

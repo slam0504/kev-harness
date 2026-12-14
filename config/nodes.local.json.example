@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "PRV-01",
+      "project": "private-harness",
+      "tier": "L1",
+      "primitive": "choice",
+      "threshold": 0.85,
+      "token_class": "system1_input_only",
+      "fallback": "L2_llm"
+    },
+    {
+      "id": "PRV-02",
+      "project": "private-modules",
+      "tier": "L0",
+      "primitive": "deterministic_code",
+      "threshold": null,
+      "token_class": "zero_token",
+      "fallback": "none"
+    },
+    {
+      "id": "PRV-03",
+      "project": "private-harness",
+      "tier": "L2",
+      "primitive": "cot_llm",
+      "threshold": null,
+      "token_class": "system2_full",
+      "fallback": "human_review"
+    }
+  ]
+}
