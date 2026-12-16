@@ -382,6 +382,72 @@ class SlidingWindowAnomalyDetector:
                 f"Shadow log pre-write secret_scan dropped {dropped_secret_count} record(s)."
             )
 
+        # 6. Separate L1/L2 agreement from ground-truth-verified accuracy/ECE and unlabeled rate
+        agreement_flags: list[bool] = []
+        verified_count = 0
+        verified_acc_flags: list[bool] = []
+        verified_ece_records: list[dict[str, Any]] = []
+        for rec in records:
+            l2_label = rec.get("l2_label")
+            pred_label = _resolve_pred_label(rec)
+            if l2_label is not None:
+                raw_agreed = rec.get("agreed")
+                if isinstance(raw_agreed, bool):
+                    agreement_flags.append(raw_agreed)
+                elif pred_label is not None:
+                    agreement_flags.append(pred_label == str(l2_label))
+
+            raw_gt = rec.get("ground_truth")
+            if raw_gt is None:
+                continue
+            verified_count += 1
+            gt_label = str(raw_gt)
+            raw_correct = rec.get("correct")
+            if pred_label is not None:
+                verified_acc_flags.append(pred_label == gt_label)
+            elif raw_correct is not None:
+                verified_acc_flags.append(bool(raw_correct))
+
+            if rec.get("answer_confidence") is not None:
+                if pred_label is not None:
+                    verified_ece_records.append(
+                        {
+                            "answer_confidence": rec["answer_confidence"],
+                            "label": gt_label,
+                            "pred_label": pred_label,
+                        }
+                    )
+                elif raw_correct is not None:
+                    verified_ece_records.append(
+                        {
+                            "answer_confidence": rec["answer_confidence"],
+                            "correct": bool(raw_correct),
+                        }
+                    )
+
+        agreement_rate: float | None = (
+            sum(1 for flag in agreement_flags if flag) / len(agreement_flags)
+            if agreement_flags
+            else None
+        )
+        unlabeled_count = len(records) - verified_count
+        unlabeled_rate: float | None = (
+            unlabeled_count / len(records) if records else None
+        )
+        verified_accuracy: float | None = (
+            sum(1 for flag in verified_acc_flags if flag) / len(verified_acc_flags)
+            if verified_count > 0 and verified_acc_flags
+            else None
+        )
+        verified_ece_value: float | None = None
+        if verified_count > 0 and verified_ece_records:
+            verified_ece_summary = compute_ece_from_records(
+                verified_ece_records,
+                confidence_key="answer_confidence",
+                n_bins=self.n_bins,
+            )
+            verified_ece_value = float(verified_ece_summary["ece"])
+
         rollback_recommended = len(triggers) > 0
         actions = (
             (
@@ -413,6 +479,12 @@ class SlidingWindowAnomalyDetector:
                 "ah05_omission_count": ah05_omission_count,
                 "ah05_omitted_tags": ah05_omissions,
                 "dropped_secret_count": int(dropped_secret_count),
+                "agreement_rate": agreement_rate,
+                "verified_count": verified_count,
+                "unlabeled_count": unlabeled_count,
+                "unlabeled_rate": unlabeled_rate,
+                "verified_accuracy": verified_accuracy,
+                "verified_ece": verified_ece_value,
             },
             recommended_actions=actions,
         )

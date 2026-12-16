@@ -1394,3 +1394,194 @@ def test_score_primitive_uses_argmax_probabilities_not_rounded_expected_score(
     assert report_fallback.agreed is True
     assert report_fallback.correct is True
     assert report_fallback.score == pytest.approx(2.4)
+
+
+def test_wf03_unlabeled_agreement_never_reported_as_verified_correct(tmp_path: Path) -> None:
+    """WF-03 counterexample: L1==L2=='false' without ground_truth must yield correct=None
+    and separate agreement_rate from verified_accuracy/verified_ece, then catch FN/ECE
+    once ground_truth='true' is supplied.
+    """
+    log_path = tmp_path / ".scratch" / "shadow-logs" / "wf03-unlabeled.jsonl"
+    logger = ShadowLogger(log_path=log_path)
+
+    # Part 1: Unlabeled (ground_truth=None) even if raw prediction carries unverified 'correct'
+    det_unlabeled = SlidingWindowAnomalyDetector(
+        window_size=10,
+        ece_max=0.05,
+        high_risk_fn_max=0,
+    )
+    rep_unlabeled = run_shadow_comparison(
+        "WF-03",
+        l2_result={"label": "false"},
+        ground_truth=None,
+        l1_prediction={"pred_label": "false", "answer_confidence": 0.99, "correct": True},
+        logger=logger,
+        detector=det_unlabeled,
+    )
+    assert rep_unlabeled.agreed is True
+    assert rep_unlabeled.correct is None
+    assert rep_unlabeled.ground_truth is None
+    assert rep_unlabeled.label == "false"
+
+    anom_unlabeled = det_unlabeled.evaluate()
+    assert anom_unlabeled.metrics["agreement_rate"] == pytest.approx(1.0)
+    assert anom_unlabeled.metrics["verified_count"] == 0
+    assert anom_unlabeled.metrics["unlabeled_count"] == 1
+    assert anom_unlabeled.metrics["unlabeled_rate"] == pytest.approx(1.0)
+    assert anom_unlabeled.metrics["verified_accuracy"] is None
+    assert anom_unlabeled.metrics["verified_ece"] is None
+    assert anom_unlabeled.metrics["ece"] == pytest.approx(0.01)
+    assert anom_unlabeled.metrics["high_risk_fn_count"] == 0
+    assert anom_unlabeled.rollback_recommended is False
+
+    # Part 2: Supplying ground_truth="true" exposes high-risk FN and calibration failure
+    det_verified = SlidingWindowAnomalyDetector(
+        window_size=10,
+        ece_max=0.05,
+        high_risk_fn_max=0,
+    )
+    rep_verified = run_shadow_comparison(
+        "WF-03",
+        l2_result={"label": "false"},
+        ground_truth="true",
+        l1_prediction={"pred_label": "false", "answer_confidence": 0.99},
+        logger=logger,
+        detector=det_verified,
+    )
+    assert rep_verified.agreed is True
+    assert rep_verified.correct is False
+    assert rep_verified.ground_truth == "true"
+    assert rep_verified.label == "true"
+
+    anom_verified = det_verified.evaluate()
+    assert anom_verified.metrics["agreement_rate"] == pytest.approx(1.0)
+    assert anom_verified.metrics["verified_count"] == 1
+    assert anom_verified.metrics["unlabeled_count"] == 0
+    assert anom_verified.metrics["unlabeled_rate"] == pytest.approx(0.0)
+    assert anom_verified.metrics["verified_accuracy"] == pytest.approx(0.0)
+    assert anom_verified.metrics["verified_ece"] == pytest.approx(0.99)
+    assert anom_verified.metrics["ece"] == pytest.approx(0.99)
+    assert anom_verified.metrics["high_risk_fn_count"] == 1
+    assert anom_verified.rollback_recommended is True
+    assert "ECE_EXCEEDED" in anom_verified.triggers
+    assert "HIGH_RISK_FN_DETECTED" in anom_verified.triggers
+
+    # Logger whitelist serialization check for correct=None and correct=False
+    assert logger.written_count == 2
+    assert logger.dropped_secret_count == 0
+    logged_lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(logged_lines) == 2
+    assert logged_lines[0]["agreed"] is True
+    assert logged_lines[0]["correct"] is None
+    assert logged_lines[0]["ground_truth"] is None
+    assert logged_lines[1]["agreed"] is True
+    assert logged_lines[1]["correct"] is False
+    assert logged_lines[1]["ground_truth"] == "true"
+
+
+def test_detector_mixed_window_splits_agreement_verified_and_unlabeled_metrics() -> None:
+    # 1. Empty window edge case
+    det_empty = SlidingWindowAnomalyDetector(window_size=10)
+    rep_empty = det_empty.evaluate()
+    expected_keys = {
+        "window_size",
+        "sample_count",
+        "round_count",
+        "ece",
+        "ece_max",
+        "abstain_rate",
+        "abstain_rate_max",
+        "consecutive_abstain_breaches",
+        "abstain_consecutive_rounds",
+        "high_risk_fn_count",
+        "high_risk_fn_max",
+        "ah05_omission_count",
+        "ah05_omitted_tags",
+        "dropped_secret_count",
+        "agreement_rate",
+        "verified_count",
+        "unlabeled_count",
+        "unlabeled_rate",
+        "verified_accuracy",
+        "verified_ece",
+    }
+    assert expected_keys.issubset(set(rep_empty.metrics.keys()))
+    assert rep_empty.metrics["sample_count"] == 0
+    assert rep_empty.metrics["agreement_rate"] is None
+    assert rep_empty.metrics["verified_count"] == 0
+    assert rep_empty.metrics["unlabeled_count"] == 0
+    assert rep_empty.metrics["unlabeled_rate"] is None
+    assert rep_empty.metrics["verified_accuracy"] is None
+    assert rep_empty.metrics["verified_ece"] is None
+
+    # 2. Mixed window: 2 verified + 2 unlabeled shadow + 1 l2_only + 1 unverified dict with correct=True
+    det = SlidingWindowAnomalyDetector(window_size=10, ece_max=0.05, high_risk_fn_max=0)
+
+    # Verified #1: L1="true" (0.90), L2="true", GT="true" -> agreed=True, correct=True
+    r1 = run_shadow_comparison(
+        "WF-03",
+        l2_result={"label": "true"},
+        ground_truth="true",
+        l1_prediction={"pred_label": "true", "answer_confidence": 0.90},
+        detector=det,
+    )
+    assert r1.agreed is True and r1.correct is True
+
+    # Verified #2: L1="false" (0.90), L2="true", GT="true" -> agreed=False, correct=False (also high-risk FN)
+    r2 = run_shadow_comparison(
+        "WF-03",
+        l2_result={"label": "true"},
+        ground_truth="true",
+        l1_prediction={"pred_label": "false", "answer_confidence": 0.90},
+        detector=det,
+    )
+    assert r2.agreed is False and r2.correct is False
+
+    # Unlabeled #1: L1="false" (0.95), L2="false", GT=None -> agreed=True, correct=None
+    r3 = run_shadow_comparison(
+        "WF-03",
+        l2_result={"label": "false"},
+        ground_truth=None,
+        l1_prediction={"pred_label": "false", "answer_confidence": 0.95},
+        detector=det,
+    )
+    assert r3.agreed is True and r3.correct is None
+
+    # Unlabeled #2: direct dict without ground_truth even with 'correct': True must NOT enter verified metrics
+    det.add_record(
+        {
+            "node_id": "WF-03",
+            "primitive": "noul",
+            "answer_confidence": 0.95,
+            "l2_label": "true",
+            "pred_label": "false",
+            "abstained": True,
+            "correct": True,
+        }
+    )
+
+    # l2_only record (no L1 prediction, agreed=None) must be excluded from agreement_rate denominator
+    r5 = run_shadow_comparison(
+        "WF-03",
+        l2_result={"label": "false"},
+        ground_truth=None,
+        env={"KEVH_L1_ENABLED": "0"},
+        detector=det,
+    )
+    assert r5.l1_invoked is False
+    assert r5.agreed is None
+
+    anom = det.evaluate()
+    assert anom.metrics["sample_count"] == 5
+    # Comparable L1 vs L2 samples: r1 (True), r2 (False), r3 (True), dict (False) => 2/4 = 0.5
+    assert anom.metrics["agreement_rate"] == pytest.approx(0.5)
+    assert anom.metrics["verified_count"] == 2
+    assert anom.metrics["unlabeled_count"] == 3
+    assert anom.metrics["unlabeled_rate"] == pytest.approx(3 / 5)
+    # Verified accuracy uses ONLY r1 (True) and r2 (False) => 0.5
+    assert anom.metrics["verified_accuracy"] == pytest.approx(0.5)
+    # Verified ECE uses ONLY r1 (conf=0.90, corr=1) and r2 (conf=0.90, corr=0) => |0.90 - 0.50| = 0.40
+    assert anom.metrics["verified_ece"] == pytest.approx(0.40)
+    assert anom.rollback_recommended is True
+    assert "HIGH_RISK_FN_DETECTED" in anom.triggers
+    assert "ECE_EXCEEDED" in anom.triggers

@@ -239,11 +239,8 @@ def run_shadow_comparison(
                 if l1_label is not None
                 else (bool(raw_correct) if raw_correct is not None else None)
             )
-        elif raw_correct is not None:
-            correct = bool(raw_correct)
-        elif l1_label is not None and l2_label is not None:
-            correct = agreed
         else:
+            # Never treat L1/L2 agreement or uncorroborated prediction fields as verified correctness.
             correct = None
 
         conflict_note = sanitize_conflict_note(
