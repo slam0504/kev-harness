@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -29,6 +31,18 @@ DEFAULT_CHECKPOINT_DIR = ".scratch/l2-run"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 
 ExecutorCallable = Callable[[str, Mapping[str, Any]], str]
+
+_OPTIONAL_CHECKPOINT_FIELDS = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "output_tokens",
+    "cli_duration_ms",
+    "model",
+    "requested_model",
+    "effort",
+    "isolated_cwd",
+)
 
 
 @dataclass(frozen=True)
@@ -52,18 +66,82 @@ def build_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str,
     return env
 
 
-def executor_command_for(executor: str) -> list[str]:
-    """Return non-interactive CLI command arguments for the L2 executor.
+def _clean_optional_str(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
 
-    - claude: `claude -p --output-format text` reads prompt from stdin in print mode,
-      avoiding shell ARG_MAX limits and avoiding exposing prompts in process args.
+
+def _is_non_neg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_finite_non_neg_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
+def _compute_percentile(values: Sequence[float], pct: float) -> float:
+    """Compute linear-interpolated percentile (0..100) using stdlib only."""
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return round(ordered[0], 3)
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return round(ordered[lo], 3)
+    weight = rank - lo
+    return round(ordered[lo] * (1.0 - weight) + ordered[hi] * weight, 3)
+
+
+def executor_command_for(
+    executor: str,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+) -> list[str]:
+    """Return non-interactive, isolated CLI command arguments for the L2 executor.
+
+    - claude: `claude -p --safe-mode --tools "" --disable-slash-commands
+      --strict-mcp-config --no-session-persistence --output-format json`
+      reads prompt from stdin in print mode with no tools, no slash commands,
+      no MCP config inheritance, and no cross-sample session persistence.
     - codex: `codex exec -s read-only -` runs non-interactively in read-only sandbox
       mode and reads the prompt from stdin (`-`).
     """
+    clean_model = _clean_optional_str(model)
+    clean_effort = _clean_optional_str(effort)
+
     if executor == "claude":
-        return ["claude", "-p", "--output-format", "text"]
+        cmd = [
+            "claude",
+            "-p",
+            "--safe-mode",
+            "--tools",
+            "",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+        ]
+        if clean_model is not None:
+            cmd.extend(["--model", clean_model])
+        if clean_effort is not None:
+            cmd.extend(["--effort", clean_effort])
+        return cmd
     if executor == "codex":
-        return ["codex", "exec", "-s", "read-only", "-"]
+        cmd = ["codex", "exec", "-s", "read-only"]
+        if clean_model is not None:
+            cmd.extend(["-m", clean_model])
+        cmd.append("-")
+        return cmd
     raise ValueError(
         f"Unsupported executor {executor!r}: expected one of {sorted(VALID_EXECUTORS)!r}."
     )
@@ -219,10 +297,22 @@ def _load_checkpoint(
     expected_source: str,
     expected_nodes_by_id: Mapping[str, str],
     expected_valid_labels_by_id: Mapping[str, Sequence[str]] | None = None,
+    expected_model: str | None = None,
+    expected_effort: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     completed: dict[str, dict[str, Any]] = {}
     if not checkpoint_path.is_file():
         return completed
+
+    clean_expected_model = _clean_optional_str(expected_model)
+    norm_expected_model = (
+        sanitize_text(clean_expected_model) if clean_expected_model is not None else None
+    )
+    clean_expected_effort = _clean_optional_str(expected_effort)
+    norm_expected_effort = (
+        sanitize_text(clean_expected_effort) if clean_expected_effort is not None else None
+    )
+
     for line_no, raw_line in enumerate(
         checkpoint_path.read_text(encoding="utf-8").splitlines(),
         start=1,
@@ -277,6 +367,62 @@ def _load_checkpoint(
                 f"Checkpoint source mismatch for {sample_id!r}: "
                 f"got {ckpt_source!r}, expected {expected_source!r}."
             )
+        for str_field in ("requested_model", "model", "effort"):
+            raw_str_val = item.get(str_field)
+            if raw_str_val is not None and not isinstance(raw_str_val, str):
+                raise ValueError(
+                    f"Checkpoint {str_field} must be string or null for {sample_id!r}, "
+                    f"got {raw_str_val!r}."
+                )
+
+        if "requested_model" in item:
+            ckpt_model_raw = _clean_optional_str(item.get("requested_model"))
+        else:
+            ckpt_model_raw = _clean_optional_str(item.get("model"))
+        ckpt_model = (
+            sanitize_text(ckpt_model_raw) if ckpt_model_raw is not None else None
+        )
+        if ckpt_model != norm_expected_model:
+            raise ValueError(
+                f"Checkpoint model mismatch for {sample_id!r}: "
+                f"got {ckpt_model!r}, expected {norm_expected_model!r}."
+            )
+
+        ckpt_effort_raw = _clean_optional_str(item.get("effort"))
+        ckpt_effort = (
+            sanitize_text(ckpt_effort_raw) if ckpt_effort_raw is not None else None
+        )
+        if ckpt_effort != norm_expected_effort:
+            raise ValueError(
+                f"Checkpoint effort mismatch for {sample_id!r}: "
+                f"got {ckpt_effort!r}, expected {norm_expected_effort!r}."
+            )
+
+        raw_isolated_cwd = item.get("isolated_cwd")
+        if raw_isolated_cwd is not None and not isinstance(raw_isolated_cwd, bool):
+            raise ValueError(
+                f"Checkpoint isolated_cwd must be boolean or null for {sample_id!r}, "
+                f"got {raw_isolated_cwd!r}."
+            )
+
+        for tok_field in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        ):
+            tok_val = item.get(tok_field)
+            if tok_val is not None and not _is_non_neg_int(tok_val):
+                raise ValueError(
+                    f"Checkpoint {tok_field} must be non-negative integer or null "
+                    f"for {sample_id!r}, got {tok_val!r}."
+                )
+        cli_dur = item.get("cli_duration_ms")
+        if cli_dur is not None and not _is_finite_non_neg_number(cli_dur):
+            raise ValueError(
+                f"Checkpoint cli_duration_ms must be finite non-negative number or null "
+                f"for {sample_id!r}, got {cli_dur!r}."
+            )
 
         parse_ok = item.get("parse_ok")
         if not isinstance(parse_ok, bool):
@@ -298,8 +444,86 @@ def _load_checkpoint(
                     f"Checkpoint pred_label {pred_label!r} invalid for {sample_id!r}."
                 )
 
+        for opt_field in _OPTIONAL_CHECKPOINT_FIELDS:
+            item.setdefault(opt_field, None)
+
         completed[sample_id] = item
     return completed
+
+
+class _SubprocessExitError(RuntimeError):
+    """CLI subprocess exited with non-zero status while retaining stdout."""
+
+    def __init__(self, message: str, *, stdout: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
+
+
+def _parse_cli_output_envelope(
+    raw_stdout: str,
+    *,
+    executor: str,
+    requested_model: str | None = None,
+) -> tuple[str, dict[str, Any], str | None]:
+    """Extract response text, token usage, duration, model, and envelope error from CLI JSON.
+
+    Falls back cleanly to raw stdout when output is plain text or direct answer JSON
+    (without a CLI envelope containing ``result`` or ``type == "result"``).
+    """
+    clean_req_model = _clean_optional_str(requested_model)
+    meta: dict[str, Any] = {
+        "input_tokens": None,
+        "cache_creation_input_tokens": None,
+        "cache_read_input_tokens": None,
+        "output_tokens": None,
+        "cli_duration_ms": None,
+        "model": sanitize_text(clean_req_model) if clean_req_model is not None else None,
+    }
+
+    try:
+        payload = json.loads(raw_stdout)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw_stdout, meta, None
+
+    if not isinstance(payload, Mapping) or (
+        "result" not in payload and payload.get("type") != "result"
+    ):
+        return raw_stdout, meta, None
+
+    usage = payload.get("usage")
+    if isinstance(usage, Mapping):
+        for field in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        ):
+            val = usage.get(field)
+            if _is_non_neg_int(val):
+                meta[field] = int(val)
+
+    duration_ms = payload.get("duration_ms")
+    if _is_finite_non_neg_number(duration_ms):
+        meta["cli_duration_ms"] = float(duration_ms)
+
+    model_usage = payload.get("modelUsage")
+    if isinstance(model_usage, Mapping) and model_usage:
+        first_model_key = next(
+            (str(k).strip() for k in model_usage.keys() if str(k).strip()),
+            None,
+        )
+        if first_model_key is not None:
+            meta["model"] = sanitize_text(first_model_key)
+
+    raw_result = payload.get("result")
+    response_text = "" if raw_result is None else str(raw_result)
+    envelope_error_msg: str | None = None
+    if payload.get("is_error") is True:
+        envelope_error_msg = (
+            f"L2 executor {executor!r} reported error: {response_text[:200]}"
+        )
+
+    return response_text, meta, envelope_error_msg
 
 
 def _invoke_cli_subprocess(
@@ -307,26 +531,31 @@ def _invoke_cli_subprocess(
     prompt: str,
     *,
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> str:
-    cmd = executor_command_for(executor)
+    cmd = executor_command_for(executor, model=model, effort=effort)
     env = build_subprocess_env()
     if shutil.which(cmd[0], path=env["PATH"]) is None:
         raise FileNotFoundError(
             f"L2 executor binary {cmd[0]!r} not found in PATH ({env['PATH']})."
         )
-    proc = subprocess.run(
-        cmd,
-        input=prompt,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=timeout_s,
-        check=False,
-    )
+    with tempfile.TemporaryDirectory(prefix="kevh-l2-cwd-") as tmp_cwd:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=tmp_cwd,
+            timeout=timeout_s,
+            check=False,
+        )
     if proc.returncode != 0:
         err_msg = (proc.stderr or proc.stdout or "").strip()[:240]
-        raise RuntimeError(
-            f"L2 executor {executor!r} exited with {proc.returncode}: {err_msg}"
+        raise _SubprocessExitError(
+            f"L2 executor {executor!r} exited with {proc.returncode}: {err_msg}",
+            stdout=proc.stdout or "",
         )
     return proc.stdout
 
@@ -340,11 +569,19 @@ def _execute_single_sample(
     input_sha256: str = "",
     patterns: Sequence[secrets.SecretPattern] | None = None,
     patterns_path: Path | str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> dict[str, Any]:
     sample_id = str(sample["sample_id"])
     node_id = str(sample["node_id"])
     primitive = str(sample["primitive"])
     source = "stub" if stub_fn is not None else "cli"
+    isolated_cwd = source == "cli"
+    clean_model = _clean_optional_str(model)
+    clean_effort = _clean_optional_str(effort)
+    sanitized_model = sanitize_text(clean_model) if clean_model is not None else None
+    sanitized_effort = sanitize_text(clean_effort) if clean_effort is not None else None
+
     question = sample["questions"]["q"]
     valid_labels = question_valid_labels(question)
     prompt = build_l2_prompt(sample)
@@ -362,12 +599,41 @@ def _execute_single_sample(
     started = time.perf_counter()
     raw_response = ""
     exec_error: str | None = None
+    usage_meta: dict[str, Any] = {
+        "input_tokens": None,
+        "cache_creation_input_tokens": None,
+        "cache_read_input_tokens": None,
+        "output_tokens": None,
+        "cli_duration_ms": None,
+        "model": sanitized_model,
+    }
 
     try:
         if stub_fn is not None:
             raw_response = str(stub_fn(prompt, sample))
         else:
-            raw_response = _invoke_cli_subprocess(executor, prompt, timeout_s=timeout_s)
+            raw_stdout = _invoke_cli_subprocess(
+                executor,
+                prompt,
+                timeout_s=timeout_s,
+                model=clean_model,
+                effort=clean_effort,
+            )
+            raw_response, usage_meta, envelope_error_msg = _parse_cli_output_envelope(
+                raw_stdout,
+                executor=executor,
+                requested_model=clean_model,
+            )
+            if envelope_error_msg is not None:
+                exec_error = sanitize_text(envelope_error_msg)[:240]
+    except _SubprocessExitError as exc:
+        if exc.stdout:
+            _, usage_meta, _ = _parse_cli_output_envelope(
+                exc.stdout,
+                executor=executor,
+                requested_model=clean_model,
+            )
+        exec_error = sanitize_text(f"{type(exc).__name__}: {exc}")[:240]
     except (subprocess.TimeoutExpired, RuntimeError, OSError, ValueError) as exc:
         exec_error = sanitize_text(f"{type(exc).__name__}: {exc}")[:240]
 
@@ -386,6 +652,15 @@ def _execute_single_sample(
             "reason": "",
             "error": exec_error,
             "latency_ms": latency_ms,
+            "input_tokens": usage_meta["input_tokens"],
+            "cache_creation_input_tokens": usage_meta["cache_creation_input_tokens"],
+            "cache_read_input_tokens": usage_meta["cache_read_input_tokens"],
+            "output_tokens": usage_meta["output_tokens"],
+            "cli_duration_ms": usage_meta["cli_duration_ms"],
+            "model": usage_meta["model"],
+            "requested_model": sanitized_model,
+            "effort": sanitized_effort,
+            "isolated_cwd": isolated_cwd,
         }
 
     parsed = parse_l2_response(
@@ -405,7 +680,116 @@ def _execute_single_sample(
         "reason": parsed.reason,
         "error": parsed.error,
         "latency_ms": latency_ms,
+        "input_tokens": usage_meta["input_tokens"],
+        "cache_creation_input_tokens": usage_meta["cache_creation_input_tokens"],
+        "cache_read_input_tokens": usage_meta["cache_read_input_tokens"],
+        "output_tokens": usage_meta["output_tokens"],
+        "cli_duration_ms": usage_meta["cli_duration_ms"],
+        "model": usage_meta["model"],
+        "requested_model": sanitized_model,
+        "effort": sanitized_effort,
+        "isolated_cwd": isolated_cwd,
     }
+
+
+def _summarize_execution_outcomes(
+    records: Sequence[Mapping[str, Any]],
+    outcomes_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Aggregate token_usage, latency_summary_ms, and execution_metadata from outcomes."""
+    samples_with_usage = 0
+    sum_input = 0
+    sum_cache_create = 0
+    sum_cache_read = 0
+    sum_output = 0
+    latencies: list[float] = []
+    observed_models: list[str] = []
+    observed_efforts: list[str] = []
+    observed_isolated_raw: list[Any] = []
+
+    for rec in records:
+        outcome = outcomes_by_id[str(rec["sample_id"])]
+        in_tok = outcome.get("input_tokens")
+        cc_tok = outcome.get("cache_creation_input_tokens")
+        cr_tok = outcome.get("cache_read_input_tokens")
+        out_tok = outcome.get("output_tokens")
+
+        has_any_tok = any(_is_non_neg_int(v) for v in (in_tok, cc_tok, cr_tok, out_tok))
+        if has_any_tok:
+            samples_with_usage += 1
+            if _is_non_neg_int(in_tok):
+                sum_input += int(in_tok)
+            if _is_non_neg_int(cc_tok):
+                sum_cache_create += int(cc_tok)
+            if _is_non_neg_int(cr_tok):
+                sum_cache_read += int(cr_tok)
+            if _is_non_neg_int(out_tok):
+                sum_output += int(out_tok)
+
+        lat_val = outcome.get("latency_ms")
+        if _is_finite_non_neg_number(lat_val):
+            latencies.append(float(lat_val))
+
+        m_val = _clean_optional_str(outcome.get("model"))
+        if m_val is not None and m_val not in observed_models:
+            observed_models.append(m_val)
+        e_val = _clean_optional_str(outcome.get("effort"))
+        if e_val is not None and e_val not in observed_efforts:
+            observed_efforts.append(e_val)
+        observed_isolated_raw.append(outcome.get("isolated_cwd"))
+
+    total_input = sum_input + sum_cache_create + sum_cache_read
+    token_usage = {
+        "samples_with_usage": samples_with_usage,
+        "input_tokens": sum_input,
+        "cache_creation_input_tokens": sum_cache_create,
+        "cache_read_input_tokens": sum_cache_read,
+        "total_input_tokens": total_input,
+        "avg_total_input_tokens": (
+            total_input / samples_with_usage if samples_with_usage > 0 else None
+        ),
+        "output_tokens": sum_output,
+        "avg_output_tokens": (
+            sum_output / samples_with_usage if samples_with_usage > 0 else None
+        ),
+    }
+
+    if latencies:
+        latency_summary_ms: dict[str, Any] = {
+            "count": len(latencies),
+            "p50": _compute_percentile(latencies, 50.0),
+            "p95": _compute_percentile(latencies, 95.0),
+            "mean": round(sum(latencies) / len(latencies), 3),
+        }
+    else:
+        latency_summary_ms = {
+            "count": 0,
+            "p50": None,
+            "p95": None,
+            "mean": None,
+        }
+
+    clean_model = _clean_optional_str(model)
+    clean_effort = _clean_optional_str(effort)
+    resolved_model = ", ".join(observed_models) if observed_models else clean_model
+    resolved_effort = ", ".join(observed_efforts) if observed_efforts else clean_effort
+    resolved_isolated: bool | None
+    if observed_isolated_raw and all(val is True for val in observed_isolated_raw):
+        resolved_isolated = True
+    elif observed_isolated_raw and all(val is False for val in observed_isolated_raw):
+        resolved_isolated = False
+    else:
+        resolved_isolated = None
+
+    execution_metadata = {
+        "model": sanitize_text(resolved_model) if resolved_model is not None else None,
+        "effort": sanitize_text(resolved_effort) if resolved_effort is not None else None,
+        "isolated_cwd": resolved_isolated,
+    }
+    return token_usage, latency_summary_ms, execution_metadata
 
 
 def compute_l2_report(
@@ -416,6 +800,8 @@ def compute_l2_report(
     input_display_path: str,
     input_sha256: str,
     secret_scan_passed: bool,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> dict[str, Any]:
     """Compute exact Fraction metrics, 11-node breakdown, and high-risk FN details."""
     if not records:
@@ -499,12 +885,18 @@ def compute_l2_report(
         Fraction(total_fn, total_high_risk_pos) if total_high_risk_pos > 0 else Fraction(0)
     )
     overall_acc_frac = Fraction(total_correct, total_n)
+    token_usage, latency_summary_ms, execution_metadata = _summarize_execution_outcomes(
+        records,
+        outcomes_by_id,
+        model=model,
+        effort=effort,
+    )
 
     return {
         "schema_version": 1,
         "report_type": "l2_baseline",
         "executor": executor,
-        "executor_command": executor_command_for(executor),
+        "executor_command": executor_command_for(executor, model=model, effort=effort),
         "input_path": sanitize_text(input_display_path),
         "input_sha256": input_sha256,
         "secret_scan_passed": bool(secret_scan_passed),
@@ -520,6 +912,9 @@ def compute_l2_report(
         "l2_baseline_fn_rate": float(fn_rate_frac),
         "per_node": per_node,
         "high_risk_fn_details": high_risk_fn_details,
+        "token_usage": token_usage,
+        "latency_summary_ms": latency_summary_ms,
+        "execution_metadata": execution_metadata,
         "disclosures": {
             "a4_l2_baseline": (
                 "Empirical L2 baseline measured on secret-scanned input dataset via non-interactive CLI."
@@ -543,6 +938,9 @@ def run_l2_evaluation(
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS,
     patterns_path: Path | str | None = None,
     stub_fn: ExecutorCallable | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    allow_legacy_cli_resume: bool = False,
 ) -> dict[str, Any]:
     """Run full L2 baseline evaluation with pre-flight secret scan and checkpoint resume."""
     if executor not in VALID_EXECUTORS:
@@ -565,8 +963,14 @@ def run_l2_evaluation(
         and isinstance(rec["questions"].get("q"), Mapping)
     }
 
+    clean_model = _clean_optional_str(model)
+    clean_effort = _clean_optional_str(effort)
+    sanitized_model = sanitize_text(clean_model) if clean_model is not None else None
+    sanitized_effort = sanitize_text(clean_effort) if clean_effort is not None else None
+
     ckpt_dir = Path(checkpoint_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if not ckpt_dir.is_dir():
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
     ckpt_file = _checkpoint_file_path(
         ckpt_dir, executor=executor, input_sha256=loaded.input_sha256
     )
@@ -578,10 +982,24 @@ def run_l2_evaluation(
         expected_source=expected_source,
         expected_nodes_by_id=expected_nodes_by_id,
         expected_valid_labels_by_id=expected_valid_labels_by_id,
+        expected_model=sanitized_model,
+        expected_effort=sanitized_effort,
     )
     pending = [
         rec for rec in loaded.records if str(rec["sample_id"]) not in outcomes_by_id
     ]
+
+    if (
+        expected_source == "cli"
+        and outcomes_by_id
+        and pending
+        and not allow_legacy_cli_resume
+        and any(item.get("isolated_cwd") is not True for item in outcomes_by_id.values())
+    ):
+        raise ValueError(
+            "Cannot resume isolated CLI execution onto legacy/unisolated CLI checkpoint "
+            "entries without allow_legacy_cli_resume=True (use a fresh --checkpoint-dir)."
+        )
 
     if pending:
         with ckpt_file.open("a", encoding="utf-8") as handle:
@@ -595,6 +1013,8 @@ def run_l2_evaluation(
                         timeout_s=timeout_s,
                         input_sha256=loaded.input_sha256,
                         patterns=patterns,
+                        model=model,
+                        effort=effort,
                     )
                     outcomes_by_id[outcome["sample_id"]] = outcome
                     handle.write(json.dumps(outcome, ensure_ascii=False) + "\n")
@@ -607,6 +1027,8 @@ def run_l2_evaluation(
         input_display_path=_display_input_path(Path(input_path)),
         input_sha256=loaded.input_sha256,
         secret_scan_passed=loaded.secret_scan_passed,
+        model=model,
+        effort=effort,
     )
 
 
@@ -615,6 +1037,8 @@ def dry_run_l2_evaluation(
     input_path: Path | str,
     executor: str = "claude",
     patterns_path: Path | str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> dict[str, Any]:
     """Validate input secret scan, sha256, 11-node coverage, and stats pipeline offline."""
     if executor not in VALID_EXECUTORS:
@@ -663,6 +1087,8 @@ def dry_run_l2_evaluation(
         input_display_path=_display_input_path(Path(input_path)),
         input_sha256=loaded.input_sha256,
         secret_scan_passed=loaded.secret_scan_passed,
+        model=model,
+        effort=effort,
     )
     sim_errors = verify_l2_report_dict(
         simulated_report,
@@ -678,7 +1104,7 @@ def dry_run_l2_evaluation(
         "report_type": "l2_baseline_dry_run",
         "dry_run": True,
         "executor": executor,
-        "executor_command": executor_command_for(executor),
+        "executor_command": executor_command_for(executor, model=model, effort=effort),
         "input_path": _display_input_path(Path(input_path)),
         "input_sha256": loaded.input_sha256,
         "secret_scan_passed": loaded.secret_scan_passed,
@@ -705,12 +1131,43 @@ def render_l2_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **High-Risk False Negatives**: `{report.get('fn_count', 0)}`",
         f"- **L2 Baseline FN Rate**: `{report['l2_baseline_fn_rate']:.6f}`",
         f"- **Parse Failures**: `{report.get('parse_failures', 0)}`",
-        "",
-        "## Per-Node Breakdown (11 L1 Nodes)",
-        "",
-        "| Node | Primitive | Count | Accuracy | High-Risk Pos | FN Count | FN Rate | Parse Failures |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
+    exec_meta = report.get("execution_metadata")
+    if isinstance(exec_meta, Mapping):
+        lines.append(
+            f"- **Execution Metadata**: model=`{exec_meta.get('model')}`, "
+            f"effort=`{exec_meta.get('effort')}`, isolated_cwd=`{exec_meta.get('isolated_cwd')}`"
+        )
+    tok = report.get("token_usage")
+    if isinstance(tok, Mapping):
+        lines.extend(
+            [
+                "",
+                "## Token Usage & Latency",
+                "",
+                f"- **Samples with Usage**: `{tok.get('samples_with_usage', 0)}`",
+                f"- **Input / Cache Creation / Cache Read**: "
+                f"`{tok.get('input_tokens', 0)}` / `{tok.get('cache_creation_input_tokens', 0)}` / "
+                f"`{tok.get('cache_read_input_tokens', 0)}` (total=`{tok.get('total_input_tokens', 0)}`, "
+                f"avg=`{tok.get('avg_total_input_tokens')}`)",
+                f"- **Output Tokens**: `{tok.get('output_tokens', 0)}` (avg=`{tok.get('avg_output_tokens')}`)",
+            ]
+        )
+    lat = report.get("latency_summary_ms")
+    if isinstance(lat, Mapping):
+        lines.append(
+            f"- **Latency (ms)**: count=`{lat.get('count', 0)}`, "
+            f"p50=`{lat.get('p50')}`, p95=`{lat.get('p95')}`, mean=`{lat.get('mean')}`"
+        )
+    lines.extend(
+        [
+            "",
+            "## Per-Node Breakdown (11 L1 Nodes)",
+            "",
+            "| Node | Primitive | Count | Accuracy | High-Risk Pos | FN Count | FN Rate | Parse Failures |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
     per_node = report.get("per_node", {})
     for nid in sorted(per_node.keys()):
         entry = per_node[nid]

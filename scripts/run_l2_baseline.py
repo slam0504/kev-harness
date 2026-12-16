@@ -14,7 +14,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from kevh import secrets  # noqa: E402
+from kevh import overlay, secrets  # noqa: E402
 from kevh.l2.runner import (  # noqa: E402
     DEFAULT_CHECKPOINT_DIR,
     DEFAULT_TIMEOUT_SECONDS,
@@ -23,10 +23,71 @@ from kevh.l2.runner import (  # noqa: E402
     run_l2_evaluation,
 )
 
+_DEFAULT_INPUT = "data/golden/all.jsonl"
+_PUBLIC_FALLBACK_INPUT = "data/public/all.jsonl"
+_DEFAULT_OUTPUT_JSON = "reports/l2-baseline-benchmark.json"
+_DEFAULT_OUTPUT_MD = "reports/l2-baseline-benchmark.md"
+_EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "max")
+
 
 def _resolve_path(raw: str) -> Path:
     candidate = Path(raw)
     return candidate if candidate.is_absolute() else (_REPO_ROOT / candidate)
+
+
+def _resolve_input_path(raw: str | None) -> Path:
+    if raw is None:
+        resolved = overlay.resolve_data_path(_DEFAULT_INPUT, repo_root=_REPO_ROOT)
+        if not resolved.is_file() and not overlay.is_private_mode(_REPO_ROOT):
+            public_fallback = (_REPO_ROOT / _PUBLIC_FALLBACK_INPUT).resolve()
+            if public_fallback.is_file():
+                return public_fallback
+        return resolved
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return overlay.resolve_data_path(raw, repo_root=_REPO_ROOT)
+
+
+def _resolve_output_paths(
+    *,
+    input_path: Path,
+    raw_output_json: str | None,
+    raw_output_md: str | None,
+) -> tuple[Path, Path]:
+    pdir = overlay.private_dir(_REPO_ROOT)
+    default_priv = (_REPO_ROOT / overlay.DEFAULT_PRIVATE_DIR_NAME).resolve()
+    input_resolved = input_path.resolve()
+    input_in_private = (
+        (pdir is not None and input_resolved.is_relative_to(pdir))
+        or (default_priv.is_dir() and input_resolved.is_relative_to(default_priv))
+    )
+    in_private_scope = (pdir is not None) or input_in_private
+    private_root = pdir if pdir is not None else (default_priv if input_in_private else None)
+    public_reports_dir = (_REPO_ROOT / "reports").resolve()
+
+    resolved_outputs: list[Path] = []
+    for raw_arg, default_rel in (
+        (raw_output_json, _DEFAULT_OUTPUT_JSON),
+        (raw_output_md, _DEFAULT_OUTPUT_MD),
+    ):
+        if raw_arg is None:
+            base = private_root if (in_private_scope and private_root is not None) else _REPO_ROOT
+            out_path = (base / default_rel).resolve()
+        else:
+            out_path = _resolve_path(raw_arg).resolve()
+
+        if in_private_scope:
+            in_pub_reports = out_path.is_relative_to(public_reports_dir)
+            in_priv_dir = private_root is not None and out_path.is_relative_to(private_root)
+            if in_pub_reports and not in_priv_dir:
+                raise ValueError(
+                    "Refusing to write private L2 baseline output into public reports/ directory: "
+                    f"{out_path.name}"
+                )
+        resolved_outputs.append(out_path)
+
+    return resolved_outputs[0], resolved_outputs[1]
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -36,7 +97,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--input",
-        default="data/golden/all.jsonl",
+        default=None,
         help="Input JSONL dataset path (default: data/golden/all.jsonl).",
     )
     parser.add_argument(
@@ -46,14 +107,31 @@ def _build_parser() -> argparse.ArgumentParser:
         help="L2 CLI executor (default: claude).",
     )
     parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional model override passed to the L2 CLI executor.",
+    )
+    parser.add_argument(
+        "--effort",
+        choices=_EFFORT_CHOICES,
+        default=None,
+        help="Optional reasoning effort passed to the L2 CLI executor.",
+    )
+    parser.add_argument(
         "--output-json",
-        default="reports/l2-baseline-benchmark.json",
-        help="Output path for JSON report (default: reports/l2-baseline-benchmark.json).",
+        default=None,
+        help=(
+            f"Output path for JSON report (default: {_DEFAULT_OUTPUT_JSON}, "
+            f"or <private_dir>/{_DEFAULT_OUTPUT_JSON} in private mode)."
+        ),
     )
     parser.add_argument(
         "--output-md",
-        default="reports/l2-baseline-benchmark.md",
-        help="Output path for Markdown report (default: reports/l2-baseline-benchmark.md).",
+        default=None,
+        help=(
+            f"Output path for Markdown report (default: {_DEFAULT_OUTPUT_MD}, "
+            f"or <private_dir>/{_DEFAULT_OUTPUT_MD} in private mode)."
+        ),
     )
     parser.add_argument(
         "--checkpoint-dir",
@@ -84,12 +162,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    input_path = _resolve_path(args.input)
     if args.dry_run:
         try:
+            input_path = _resolve_input_path(args.input)
             summary = dry_run_l2_evaluation(
                 input_path=input_path,
                 executor=args.executor,
+                model=args.model,
+                effort=args.effort,
             )
         except Exception as exc:
             print(f"[ERROR] L2 dry-run failed: {exc}", file=sys.stderr)
@@ -102,17 +182,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    out_json = _resolve_path(args.output_json)
-    out_md = _resolve_path(args.output_md)
     ckpt_dir = _resolve_path(args.checkpoint_dir)
 
     try:
+        input_path = _resolve_input_path(args.input)
+        out_json, out_md = _resolve_output_paths(
+            input_path=input_path,
+            raw_output_json=args.output_json,
+            raw_output_md=args.output_md,
+        )
         report = run_l2_evaluation(
             input_path=input_path,
             executor=args.executor,
             checkpoint_dir=ckpt_dir,
             batch_size=args.batch_size,
             timeout_s=args.timeout,
+            model=args.model,
+            effort=args.effort,
         )
         json_text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         md_text = render_l2_markdown_report(report)

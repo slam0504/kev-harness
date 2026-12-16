@@ -17,6 +17,7 @@ from kevh import redline, registry
 from kevh.l2 import (
     build_l2_prompt,
     build_subprocess_env,
+    compute_l2_report,
     executor_command_for,
     load_and_validate_l2_input,
     parse_l2_response,
@@ -270,8 +271,51 @@ def test_prompt_and_strict_json_parser_primitives() -> None:
 def test_executor_env_and_cli_commands() -> None:
     env = build_subprocess_env({"PATH": "/usr/bin:/bin"})
     assert env["PATH"].split(":")[0] == "/opt/homebrew/bin"
-    assert executor_command_for("claude") == ["claude", "-p", "--output-format", "text"]
+
+    claude_cmd = executor_command_for("claude")
+    assert claude_cmd == [
+        "claude",
+        "-p",
+        "--safe-mode",
+        "--tools",
+        "",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+    ]
+    assert "--bare" not in claude_cmd
+
+    claude_with_opts = executor_command_for("claude", model=" sonnet ", effort=" high ")
+    assert claude_with_opts == [
+        "claude",
+        "-p",
+        "--safe-mode",
+        "--tools",
+        "",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+        "--model",
+        "sonnet",
+        "--effort",
+        "high",
+    ]
+    assert "--bare" not in claude_with_opts
+
     assert executor_command_for("codex") == ["codex", "exec", "-s", "read-only", "-"]
+    assert executor_command_for("codex", model="gpt-5") == [
+        "codex",
+        "exec",
+        "-s",
+        "read-only",
+        "-m",
+        "gpt-5",
+        "-",
+    ]
     with pytest.raises(ValueError):
         executor_command_for("unknown-cli")
 
@@ -566,7 +610,7 @@ def test_verifier_passes_valid_497_and_rejects_contract_violations(tmp_path: Pat
     report_path = tmp_path / "l2_valid.json"
     report_path.write_text(json.dumps(valid_report, indent=2), encoding="utf-8")
     proc_ok = subprocess.run(
-        [sys.executable, str(_VERIFY_SCRIPT), str(report_path)],
+        [sys.executable, str(_VERIFY_SCRIPT), str(report_path), "--golden", str(input_file)],
         cwd=_REPO_ROOT,
         capture_output=True,
         text=True,
@@ -581,7 +625,7 @@ def test_verifier_passes_valid_497_and_rejects_contract_violations(tmp_path: Pat
     bad_null_path = tmp_path / "bad_null.json"
     bad_null_path.write_text(json.dumps(bad_null), encoding="utf-8")
     proc_null = subprocess.run(
-        [sys.executable, str(_VERIFY_SCRIPT), str(bad_null_path)],
+        [sys.executable, str(_VERIFY_SCRIPT), str(bad_null_path), "--golden", str(input_file)],
         cwd=_REPO_ROOT,
         capture_output=True,
         text=True,
@@ -601,7 +645,7 @@ def test_verifier_passes_valid_497_and_rejects_contract_violations(tmp_path: Pat
     bad_rate_path = tmp_path / "bad_rate.json"
     bad_rate_path.write_text(json.dumps(bad_rate), encoding="utf-8")
     proc_rate = subprocess.run(
-        [sys.executable, str(_VERIFY_SCRIPT), str(bad_rate_path)],
+        [sys.executable, str(_VERIFY_SCRIPT), str(bad_rate_path), "--golden", str(input_file)],
         cwd=_REPO_ROOT,
         capture_output=True,
         text=True,
@@ -789,3 +833,890 @@ def test_verifier_dynamic_expected_n_public_5_wf_and_overlay_11_nodes(
     assert len(overlay_rep["per_node"]) == 11
     assert verify_l2_report_dict(overlay_rep) == []
     assert verify_l2_report_dict(overlay_rep, expected_n=497) == []
+
+
+def test_claude_json_envelope_usage_and_isolated_cwd_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5_claude.jsonl"
+    _write_jsonl(input_file, records)
+    ckpt_dir = tmp_path / "ckpt_claude"
+
+    observed_cwds: list[Path] = []
+    observed_cmds: list[list[str]] = []
+
+    monkeypatch.setattr("shutil.which", lambda name, path=None: f"/opt/homebrew/bin/{name}")
+
+    def _fake_claude_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        observed_cmds.append(list(cmd))
+        cwd_raw = kwargs.get("cwd")
+        assert cwd_raw is not None
+        cwd_path = Path(cwd_raw)
+        assert cwd_path.is_dir()
+        assert cwd_path.resolve() != _REPO_ROOT.resolve()
+        assert list(cwd_path.iterdir()) == []
+        observed_cwds.append(cwd_path)
+
+        prompt_text = kwargs["input"]
+        sid_line = next(line for line in prompt_text.splitlines() if line.startswith("Sample ID: "))
+        sid = sid_line.split("Sample ID: ", 1)[1].strip()
+        rec = next(r for r in records if r["sample_id"] == sid)
+        answer_text = json.dumps({"answer": rec["label"], "reason": "claude envelope"})
+        envelope = {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": 125.5,
+            "result": answer_text,
+            "usage": {
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 20,
+                "cache_read_input_tokens": 30,
+                "output_tokens": 15,
+            },
+            "modelUsage": {
+                "claude-sonnet-4-6": {"inputTokens": 100, "outputTokens": 15},
+            },
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(envelope), stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_claude_run)
+
+    report = run_l2_evaluation(
+        input_path=input_file,
+        executor="claude",
+        checkpoint_dir=ckpt_dir,
+        model="sonnet",
+        effort="medium",
+    )
+    assert len(observed_cmds) == 5
+    assert all("--model" in cmd and "sonnet" in cmd for cmd in observed_cmds)
+    assert all("--effort" in cmd and "medium" in cmd for cmd in observed_cmds)
+    assert all("--bare" not in cmd for cmd in observed_cmds)
+    assert len(set(observed_cwds)) == 5
+    assert all(not cwd_path.exists() for cwd_path in observed_cwds)
+
+    assert report["overall_accuracy"] == 1.0
+    assert report["parse_failures"] == 0
+    assert verify_l2_report_dict(report, expected_n=5) == []
+
+    tok = report["token_usage"]
+    assert tok["samples_with_usage"] == 5
+    assert tok["input_tokens"] == 500
+    assert tok["cache_creation_input_tokens"] == 100
+    assert tok["cache_read_input_tokens"] == 150
+    assert tok["total_input_tokens"] == 750
+    assert tok["avg_total_input_tokens"] == pytest.approx(150.0)
+    assert tok["output_tokens"] == 75
+    assert tok["avg_output_tokens"] == pytest.approx(15.0)
+
+    lat = report["latency_summary_ms"]
+    assert lat["count"] == 5
+    assert lat["p50"] is not None and lat["p50"] >= 0.0
+    assert lat["p95"] is not None and lat["p95"] >= lat["p50"]
+    assert lat["mean"] is not None and lat["mean"] >= 0.0
+
+    meta = report["execution_metadata"]
+    assert meta["model"] == "claude-sonnet-4-6"
+    assert meta["effort"] == "medium"
+    assert meta["isolated_cwd"] is True
+
+    ckpt_file = next(ckpt_dir.glob("*.jsonl"))
+    entries = [json.loads(line) for line in ckpt_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(entries) == 5
+    for entry in entries:
+        assert entry["input_tokens"] == 100
+        assert entry["cache_creation_input_tokens"] == 20
+        assert entry["cache_read_input_tokens"] == 30
+        assert entry["output_tokens"] == 15
+        assert entry["cli_duration_ms"] == 125.5
+        assert entry["model"] == "claude-sonnet-4-6"
+        assert entry["effort"] == "medium"
+        assert entry["isolated_cwd"] is True
+
+
+def test_claude_is_error_envelope_becomes_parse_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5_err.jsonl"
+    _write_jsonl(input_file, records)
+    ckpt_dir = tmp_path / "ckpt_err"
+
+    monkeypatch.setattr("shutil.which", lambda name, path=None: f"/opt/homebrew/bin/{name}")
+
+    def _fake_error_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        prompt_text = kwargs["input"]
+        sid_line = next(line for line in prompt_text.splitlines() if line.startswith("Sample ID: "))
+        sid = sid_line.split("Sample ID: ", 1)[1].strip()
+        rec = next(r for r in records if r["sample_id"] == sid)
+        if sid == records[0]["sample_id"]:
+            err_env = {
+                "type": "result",
+                "is_error": True,
+                "duration_ms": 87.5,
+                "result": "rate limit exceeded",
+                "usage": {
+                    "input_tokens": 11,
+                    "cache_creation_input_tokens": 22,
+                    "cache_read_input_tokens": 33,
+                    "output_tokens": 44,
+                },
+                "modelUsage": {
+                    "z-first": {"inputTokens": 11},
+                    "a-second": {"inputTokens": 1},
+                },
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(err_env), stderr="")
+        ok_env = {
+            "type": "result",
+            "is_error": False,
+            "duration_ms": 12.5,
+            "result": json.dumps({"answer": rec["label"], "reason": "ok"}),
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "modelUsage": {"z-first": {"inputTokens": 10}},
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(ok_env), stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_error_run)
+
+    report = run_l2_evaluation(
+        input_path=input_file,
+        executor="claude",
+        checkpoint_dir=ckpt_dir,
+    )
+    assert report["parse_failures"] == 1
+    assert report["parse_failure_sample_ids"] == [records[0]["sample_id"]]
+    assert report["token_usage"]["samples_with_usage"] == 5
+    assert report["token_usage"]["input_tokens"] == 51
+    assert report["token_usage"]["cache_creation_input_tokens"] == 22
+    assert report["token_usage"]["cache_read_input_tokens"] == 33
+    assert report["token_usage"]["total_input_tokens"] == 106
+    assert report["token_usage"]["output_tokens"] == 64
+    assert report["execution_metadata"]["model"] == "z-first"
+
+    ckpt_file = next(ckpt_dir.glob("*.jsonl"))
+    entries = {
+        item["sample_id"]: item
+        for item in (
+            json.loads(line)
+            for line in ckpt_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+    }
+    err_entry = entries[records[0]["sample_id"]]
+    assert err_entry["parse_ok"] is False
+    assert err_entry["input_tokens"] == 11
+    assert err_entry["cache_creation_input_tokens"] == 22
+    assert err_entry["cache_read_input_tokens"] == 33
+    assert err_entry["output_tokens"] == 44
+    assert err_entry["cli_duration_ms"] == 87.5
+    assert err_entry["model"] == "z-first"
+
+
+def test_claude_nonzero_exit_json_envelope_preserves_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5_nonzero.jsonl"
+    _write_jsonl(input_file, records)
+    ckpt_dir = tmp_path / "ckpt_nonzero"
+
+    monkeypatch.setattr("shutil.which", lambda name, path=None: f"/opt/homebrew/bin/{name}")
+
+    def _fake_nonzero_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        prompt_text = kwargs["input"]
+        sid_line = next(line for line in prompt_text.splitlines() if line.startswith("Sample ID: "))
+        sid = sid_line.split("Sample ID: ", 1)[1].strip()
+        rec = next(r for r in records if r["sample_id"] == sid)
+        if sid == records[0]["sample_id"]:
+            err_env = {
+                "type": "result",
+                "is_error": True,
+                "duration_ms": 50.0,
+                "result": "cli failed",
+                "usage": {
+                    "input_tokens": 7,
+                    "cache_creation_input_tokens": 3,
+                    "cache_read_input_tokens": 2,
+                    "output_tokens": 1,
+                },
+                "modelUsage": {"z-model": {}, "a-model": {}},
+            }
+            return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps(err_env), stderr="exit 1")
+        ok_env = {
+            "type": "result",
+            "is_error": False,
+            "result": json.dumps({"answer": rec["label"], "reason": "ok"}),
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "modelUsage": {"z-model": {}},
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(ok_env), stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_nonzero_run)
+
+    report = run_l2_evaluation(
+        input_path=input_file,
+        executor="claude",
+        checkpoint_dir=ckpt_dir,
+    )
+    assert report["parse_failures"] == 1
+    assert report["token_usage"]["samples_with_usage"] == 5
+    assert report["token_usage"]["input_tokens"] == 47
+    assert report["token_usage"]["cache_creation_input_tokens"] == 3
+    assert report["token_usage"]["cache_read_input_tokens"] == 2
+    assert report["token_usage"]["output_tokens"] == 21
+    assert report["execution_metadata"]["model"] == "z-model"
+    ckpt_file = next(ckpt_dir.glob("*.jsonl"))
+    first_entry = json.loads(ckpt_file.read_text(encoding="utf-8").splitlines()[0])
+    assert first_entry["cli_duration_ms"] == 50.0
+    assert first_entry["model"] == "z-model"
+
+
+def test_legacy_checkpoint_without_token_fields_resumes_cleanly(tmp_path: Path) -> None:
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5_legacy.jsonl"
+    input_sha = _write_jsonl(input_file, records)
+    ckpt_dir = tmp_path / "ckpt_legacy"
+    ckpt_dir.mkdir(parents=True)
+    ckpt_file = ckpt_dir / f"claude-{input_sha[:12]}.jsonl"
+
+    legacy_entries = [
+        {
+            "sample_id": rec["sample_id"],
+            "node_id": rec["node_id"],
+            "primitive": rec["primitive"],
+            "executor": "claude",
+            "input_sha256": input_sha,
+            "source": "stub",
+            "parse_ok": True,
+            "pred_label": rec["label"],
+            "reason": "legacy ok",
+            "error": None,
+            "latency_ms": 10.0,
+        }
+        for rec in records[:3]
+    ]
+    ckpt_file.write_text(
+        "\n".join(json.dumps(item) for item in legacy_entries) + "\n",
+        encoding="utf-8",
+    )
+
+    resumed_ids: list[str] = []
+
+    def _stub(prompt: str, sample: dict[str, Any]) -> str:
+        resumed_ids.append(sample["sample_id"])
+        return json.dumps({"answer": sample["label"], "reason": "resumed"})
+
+    report = run_l2_evaluation(
+        input_path=input_file,
+        executor="claude",
+        checkpoint_dir=ckpt_dir,
+        stub_fn=_stub,
+    )
+    assert resumed_ids == [rec["sample_id"] for rec in records[3:]]
+    assert report["n"] == 5
+    assert report["overall_accuracy"] == 1.0
+    assert report["token_usage"]["samples_with_usage"] == 0
+    assert report["token_usage"]["avg_total_input_tokens"] is None
+    assert report["token_usage"]["avg_output_tokens"] is None
+    assert report["latency_summary_ms"]["count"] == 5
+
+
+def test_run_l2_baseline_overlay_input_default_and_private_output_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli_mod = _load_run_l2_cli_module()
+
+    all_nodes_cfg = json.loads((_REPO_ROOT / "config" / "nodes.json").read_text(encoding="utf-8"))
+    wf_nodes = [n for n in all_nodes_cfg["nodes"] if str(n["id"]).startswith("WF-")]
+    pub_repo = tmp_path / "pub_repo"
+    (pub_repo / "config").mkdir(parents=True)
+    (pub_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": wf_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "secret_patterns.txt").write_text(
+        (_REPO_ROOT / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    priv_dir = tmp_path / "priv_overlay"
+    (priv_dir / "data" / "golden").mkdir(parents=True)
+    priv_golden = priv_dir / "data" / "golden" / "all.jsonl"
+    _write_jsonl(priv_golden, _all_5_wf_l1_samples(5))
+
+    monkeypatch.setattr(cli_mod, "_REPO_ROOT", pub_repo)
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+
+    # 1. Default --input ("data/golden/all.jsonl") resolves to private overlay in --dry-run
+    rc_dry = cli_mod.main(["--dry-run", "--model", "sonnet", "--effort", "high"])
+    cap_dry = capsys.readouterr()
+    assert rc_dry == 0, cap_dry.err
+    assert "DRY-RUN OK" in cap_dry.out
+
+    # 2. Non-dry-run default output routes to <private_dir>/reports/ and leaves public reports/ untouched
+    monkeypatch.setattr("shutil.which", lambda name, path=None: f"/opt/homebrew/bin/{name}")
+    records = _all_5_wf_l1_samples(5)
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        prompt_text = kwargs["input"]
+        sid_line = next(line for line in prompt_text.splitlines() if line.startswith("Sample ID: "))
+        sid = sid_line.split("Sample ID: ", 1)[1].strip()
+        rec = next(r for r in records if r["sample_id"] == sid)
+        env = {
+            "type": "result",
+            "is_error": False,
+            "result": json.dumps({"answer": rec["label"], "reason": "ok"}),
+            "usage": {"input_tokens": 12, "output_tokens": 4},
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(env), stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+
+    rc_priv = cli_mod.main(
+        [
+            "--checkpoint-dir",
+            str(tmp_path / "ckpt_priv"),
+            "--model",
+            "sonnet",
+            "--effort",
+            "high",
+        ]
+    )
+    cap_priv = capsys.readouterr()
+    assert rc_priv == 0, cap_priv.err
+    priv_out_json = priv_dir / "reports" / "l2-baseline-benchmark.json"
+    priv_out_md = priv_dir / "reports" / "l2-baseline-benchmark.md"
+    assert priv_out_json.is_file()
+    assert priv_out_md.is_file()
+    assert not (pub_repo / "reports" / "l2-baseline-benchmark.json").exists()
+    assert not (pub_repo / "reports" / "l2-baseline-benchmark.md").exists()
+
+    # 3. Explicit write into public reports/ while in private mode must be blocked (exit 1)
+    rc_blocked = cli_mod.main(
+        [
+            "--output-json",
+            "reports/l2-baseline-benchmark.json",
+            "--checkpoint-dir",
+            str(tmp_path / "ckpt_priv"),
+        ]
+    )
+    cap_blocked = capsys.readouterr()
+    assert rc_blocked == 1
+    assert "[ERROR]" in cap_blocked.err
+    assert not (pub_repo / "reports" / "l2-baseline-benchmark.json").exists()
+
+
+def test_checkpoint_resume_rejects_model_effort_and_unisolated_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5_ckpt_mismatch.jsonl"
+    input_sha = _write_jsonl(input_file, records)
+
+    def _stub(prompt: str, sample: dict[str, Any]) -> str:
+        return json.dumps({"answer": sample["label"], "reason": "ok"})
+
+    # 1. Model change: old-model -> new-model must be rejected
+    ckpt_model_dir = tmp_path / "ckpt_model"
+    ckpt_model_dir.mkdir(parents=True)
+    (ckpt_model_dir / f"claude-{input_sha[:12]}.jsonl").write_text(
+        json.dumps(
+            {
+                "sample_id": records[0]["sample_id"],
+                "node_id": records[0]["node_id"],
+                "primitive": records[0]["primitive"],
+                "executor": "claude",
+                "input_sha256": input_sha,
+                "source": "stub",
+                "parse_ok": True,
+                "pred_label": records[0]["label"],
+                "reason": "ok",
+                "error": None,
+                "latency_ms": 10.0,
+                "model": "old-model",
+                "effort": "low",
+                "isolated_cwd": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="model mismatch"):
+        run_l2_evaluation(
+            input_path=input_file,
+            executor="claude",
+            checkpoint_dir=ckpt_model_dir,
+            stub_fn=_stub,
+            model="new-model",
+            effort="low",
+        )
+
+    # 2. Model change: legacy None -> new-model must be rejected
+    ckpt_none_model_dir = tmp_path / "ckpt_none_model"
+    ckpt_none_model_dir.mkdir(parents=True)
+    (ckpt_none_model_dir / f"claude-{input_sha[:12]}.jsonl").write_text(
+        json.dumps(
+            {
+                "sample_id": records[0]["sample_id"],
+                "node_id": records[0]["node_id"],
+                "primitive": records[0]["primitive"],
+                "executor": "claude",
+                "input_sha256": input_sha,
+                "source": "stub",
+                "parse_ok": True,
+                "pred_label": records[0]["label"],
+                "reason": "ok",
+                "error": None,
+                "latency_ms": 10.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="model mismatch"):
+        run_l2_evaluation(
+            input_path=input_file,
+            executor="claude",
+            checkpoint_dir=ckpt_none_model_dir,
+            stub_fn=_stub,
+            model="new-model",
+        )
+
+    # 3. Effort change: low -> high must be rejected
+    with pytest.raises(ValueError, match="effort mismatch"):
+        run_l2_evaluation(
+            input_path=input_file,
+            executor="claude",
+            checkpoint_dir=ckpt_model_dir,
+            stub_fn=_stub,
+            model="old-model",
+            effort="high",
+        )
+
+    # 4. CLI mode resuming partial unisolated legacy CLI checkpoint (missing isolated_cwd=True) must be rejected
+    monkeypatch.setattr("shutil.which", lambda name, path=None: f"/opt/homebrew/bin/{name}")
+    unisolated_cli_calls: list[list[str]] = []
+
+    def _unexpected_unisolated_cli(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        unisolated_cli_calls.append(list(cmd))
+        raise AssertionError("CLI subprocess must not run when legacy CLI resume is blocked")
+
+    monkeypatch.setattr("subprocess.run", _unexpected_unisolated_cli)
+    ckpt_unisolated_cli = tmp_path / "ckpt_unisolated_cli"
+    ckpt_unisolated_cli.mkdir(parents=True)
+    (ckpt_unisolated_cli / f"claude-{input_sha[:12]}.jsonl").write_text(
+        json.dumps(
+            {
+                "sample_id": records[0]["sample_id"],
+                "node_id": records[0]["node_id"],
+                "primitive": records[0]["primitive"],
+                "executor": "claude",
+                "input_sha256": input_sha,
+                "source": "cli",
+                "parse_ok": True,
+                "pred_label": records[0]["label"],
+                "reason": "legacy cli",
+                "error": None,
+                "latency_ms": 10.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="legacy/unisolated CLI checkpoint"):
+        run_l2_evaluation(
+            input_path=input_file,
+            executor="claude",
+            checkpoint_dir=ckpt_unisolated_cli,
+        )
+    assert unisolated_cli_calls == []
+
+    # 5. CLI mode resuming valid isolated checkpoint where requested_model=None and auto-detected model exists
+
+    def _fake_cli_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        prompt_text = kwargs["input"]
+        sid_line = next(line for line in prompt_text.splitlines() if line.startswith("Sample ID: "))
+        sid = sid_line.split("Sample ID: ", 1)[1].strip()
+        rec = next(r for r in records if r["sample_id"] == sid)
+        env = {
+            "type": "result",
+            "is_error": False,
+            "result": json.dumps({"answer": rec["label"], "reason": "ok"}),
+            "usage": {"input_tokens": 5, "output_tokens": 3},
+            "modelUsage": {"claude-sonnet-4-6": {}},
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(env), stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_cli_run)
+    ckpt_valid_cli = tmp_path / "ckpt_valid_cli"
+    ckpt_valid_cli.mkdir(parents=True)
+    (ckpt_valid_cli / f"claude-{input_sha[:12]}.jsonl").write_text(
+        json.dumps(
+            {
+                "sample_id": records[0]["sample_id"],
+                "node_id": records[0]["node_id"],
+                "primitive": records[0]["primitive"],
+                "executor": "claude",
+                "input_sha256": input_sha,
+                "source": "cli",
+                "parse_ok": True,
+                "pred_label": records[0]["label"],
+                "reason": "cached cli",
+                "error": None,
+                "latency_ms": 10.0,
+                "requested_model": None,
+                "model": "claude-sonnet-4-6",
+                "effort": None,
+                "isolated_cwd": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    resumed_report = run_l2_evaluation(
+        input_path=input_file,
+        executor="claude",
+        checkpoint_dir=ckpt_valid_cli,
+    )
+    assert resumed_report["n"] == 5
+    assert resumed_report["execution_metadata"]["isolated_cwd"] is True
+    assert resumed_report["execution_metadata"]["model"] == "claude-sonnet-4-6"
+
+
+def test_compute_l2_report_mixed_unknown_and_true_isolated_cwd_is_none() -> None:
+    records = _all_5_wf_l1_samples(5)
+    outcomes: dict[str, dict[str, Any]] = {}
+    for idx, rec in enumerate(records):
+        sid = rec["sample_id"]
+        outcome: dict[str, Any] = {
+            "sample_id": sid,
+            "node_id": rec["node_id"],
+            "primitive": rec["primitive"],
+            "executor": "claude",
+            "parse_ok": True,
+            "pred_label": rec["label"],
+            "reason": "ok",
+            "latency_ms": 10.0,
+            "model": "model-b" if idx < 2 else "model-a",
+            "effort": "low" if idx < 2 else "high",
+        }
+        if idx >= 2:
+            outcome["isolated_cwd"] = True
+        outcomes[sid] = outcome
+
+    mixed_unknown_report = compute_l2_report(
+        records,
+        outcomes,
+        executor="claude",
+        input_display_path="syn5.jsonl",
+        input_sha256="a" * 64,
+        secret_scan_passed=True,
+        model="model-override",
+        effort="medium",
+    )
+    meta = mixed_unknown_report["execution_metadata"]
+    assert meta["isolated_cwd"] is None
+    assert meta["model"] == "model-b, model-a"
+    assert meta["effort"] == "low, high"
+
+    # Explicit False + True mix must also yield None
+    outcomes[records[0]["sample_id"]]["isolated_cwd"] = False
+    outcomes[records[1]["sample_id"]]["isolated_cwd"] = False
+    mixed_bool_report = compute_l2_report(
+        records,
+        outcomes,
+        executor="claude",
+        input_display_path="syn5.jsonl",
+        input_sha256="a" * 64,
+        secret_scan_passed=True,
+    )
+    assert mixed_bool_report["execution_metadata"]["isolated_cwd"] is None
+
+    # All False yields False
+    for sid in outcomes:
+        outcomes[sid]["isolated_cwd"] = False
+    all_false_report = compute_l2_report(
+        records,
+        outcomes,
+        executor="claude",
+        input_display_path="syn5.jsonl",
+        input_sha256="a" * 64,
+        secret_scan_passed=True,
+    )
+    assert all_false_report["execution_metadata"]["isolated_cwd"] is False
+
+
+def test_run_l2_baseline_forced_public_mode_default_input_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli_mod = _load_run_l2_cli_module()
+
+    all_nodes_cfg = json.loads((_REPO_ROOT / "config" / "nodes.json").read_text(encoding="utf-8"))
+    wf_nodes = [n for n in all_nodes_cfg["nodes"] if str(n["id"]).startswith("WF-")]
+    pub_repo = tmp_path / "pub_repo_fallback"
+    (pub_repo / "config").mkdir(parents=True)
+    (pub_repo / "config" / "nodes.json").write_text(
+        json.dumps({"schema_version": 1, "nodes": wf_nodes}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (pub_repo / "config" / "secret_patterns.txt").write_text(
+        (_REPO_ROOT / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (pub_repo / "data" / "public").mkdir(parents=True)
+    _write_jsonl(pub_repo / "data" / "public" / "all.jsonl", _all_5_wf_l1_samples(5))
+
+    monkeypatch.setattr(cli_mod, "_REPO_ROOT", pub_repo)
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+
+    # Forced public mode without --input falls back to data/public/all.jsonl
+    rc_pub = cli_mod.main(["--dry-run"])
+    cap_pub = capsys.readouterr()
+    assert rc_pub == 0, cap_pub.err
+    assert "DRY-RUN OK" in cap_pub.out
+
+    # Private mode without private data/golden/all.jsonl must fail-closed (no fallback to public)
+    priv_dir = tmp_path / "empty_priv"
+    priv_dir.mkdir(parents=True)
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(priv_dir))
+    rc_priv = cli_mod.main(["--dry-run"])
+    cap_priv = capsys.readouterr()
+    assert rc_priv == 1
+    assert "[ERROR]" in cap_priv.err
+
+
+def test_load_checkpoint_reads_legacy_cli_entries_and_normalizes_optional_fields(
+    tmp_path: Path,
+) -> None:
+    from kevh.dataset.schema import question_valid_labels
+    from kevh.l2.runner import _load_checkpoint
+
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5_legacy_cli_load.jsonl"
+    input_sha = _write_jsonl(input_file, records)
+    ckpt_file = tmp_path / f"claude-{input_sha[:12]}.jsonl"
+
+    legacy_cli_entries = [
+        {
+            "sample_id": rec["sample_id"],
+            "node_id": rec["node_id"],
+            "primitive": rec["primitive"],
+            "executor": "claude",
+            "input_sha256": input_sha,
+            "source": "cli",
+            "parse_ok": True,
+            "pred_label": rec["label"],
+            "reason": "legacy cli entry",
+            "error": None,
+            "latency_ms": 15.0,
+        }
+        for rec in records
+    ]
+    ckpt_file.write_text(
+        "\n".join(json.dumps(item) for item in legacy_cli_entries) + "\n",
+        encoding="utf-8",
+    )
+
+    expected_nodes = {rec["sample_id"]: rec["node_id"] for rec in records}
+    expected_labels = {
+        rec["sample_id"]: question_valid_labels(rec["questions"]["q"])
+        for rec in records
+    }
+
+    loaded = _load_checkpoint(
+        ckpt_file,
+        expected_input_sha256=input_sha,
+        expected_executor="claude",
+        expected_source="cli",
+        expected_nodes_by_id=expected_nodes,
+        expected_valid_labels_by_id=expected_labels,
+    )
+    assert set(loaded.keys()) == set(expected_nodes.keys())
+    optional_fields = (
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+        "cli_duration_ms",
+        "model",
+        "requested_model",
+        "effort",
+        "isolated_cwd",
+    )
+    for item in loaded.values():
+        for opt_k in optional_fields:
+            assert opt_k in item
+            assert item[opt_k] is None
+
+    # Explicit model or effort mismatch against legacy None must still raise
+    with pytest.raises(ValueError, match="model mismatch"):
+        _load_checkpoint(
+            ckpt_file,
+            expected_input_sha256=input_sha,
+            expected_executor="claude",
+            expected_source="cli",
+            expected_nodes_by_id=expected_nodes,
+            expected_model="new-model",
+        )
+    with pytest.raises(ValueError, match="effort mismatch"):
+        _load_checkpoint(
+            ckpt_file,
+            expected_input_sha256=input_sha,
+            expected_executor="claude",
+            expected_source="cli",
+            expected_nodes_by_id=expected_nodes,
+            expected_effort="high",
+        )
+
+    # Non-boolean / non-null isolated_cwd must raise ValueError
+    for bad_isolated in ("yes", 1):
+        bad_entry = dict(legacy_cli_entries[0], isolated_cwd=bad_isolated)
+        bad_ckpt = tmp_path / f"bad_isolated_{bad_isolated}.jsonl"
+        bad_ckpt.write_text(json.dumps(bad_entry) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="isolated_cwd"):
+            _load_checkpoint(
+                bad_ckpt,
+                expected_input_sha256=input_sha,
+                expected_executor="claude",
+                expected_source="cli",
+                expected_nodes_by_id=expected_nodes,
+            )
+
+
+def test_completed_legacy_cli_checkpoint_recomputes_report_with_unknown_isolated_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5_legacy_cli_done.jsonl"
+    input_sha = _write_jsonl(input_file, records)
+    ckpt_dir = tmp_path / "ckpt_legacy_cli_done"
+    ckpt_dir.mkdir(parents=True)
+    ckpt_file = ckpt_dir / f"claude-{input_sha[:12]}.jsonl"
+
+    legacy_cli_entries = [
+        {
+            "sample_id": rec["sample_id"],
+            "node_id": rec["node_id"],
+            "primitive": rec["primitive"],
+            "executor": "claude",
+            "input_sha256": input_sha,
+            "source": "cli",
+            "parse_ok": True,
+            "pred_label": rec["label"],
+            "reason": "completed legacy cli",
+            "error": None,
+            "latency_ms": 20.0,
+        }
+        for rec in records
+    ]
+    ckpt_file.write_text(
+        "\n".join(json.dumps(item) for item in legacy_cli_entries) + "\n",
+        encoding="utf-8",
+    )
+
+    def _forbidden_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Completed legacy CLI checkpoint must not invoke external CLI")
+
+    monkeypatch.setattr("subprocess.run", _forbidden_subprocess)
+
+    report = run_l2_evaluation(
+        input_path=input_file,
+        executor="claude",
+        checkpoint_dir=ckpt_dir,
+    )
+    assert report["n"] == 5
+    assert report["overall_accuracy"] == 1.0
+    assert report["parse_failures"] == 0
+    assert report["token_usage"]["samples_with_usage"] == 0
+    assert report["execution_metadata"]["isolated_cwd"] is None
+    assert report["execution_metadata"]["model"] is None
+    assert report["execution_metadata"]["effort"] is None
+    assert verify_l2_report_dict(report, expected_n=5) == []
+
+
+def test_partial_legacy_cli_checkpoint_blocks_by_default_and_allows_explicit_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records = _all_5_wf_l1_samples(5)
+    input_file = tmp_path / "syn5_legacy_cli_partial.jsonl"
+    input_sha = _write_jsonl(input_file, records)
+    ckpt_dir = tmp_path / "ckpt_legacy_cli_partial"
+    ckpt_dir.mkdir(parents=True)
+    ckpt_file = ckpt_dir / f"claude-{input_sha[:12]}.jsonl"
+
+    legacy_partial = [
+        {
+            "sample_id": rec["sample_id"],
+            "node_id": rec["node_id"],
+            "primitive": rec["primitive"],
+            "executor": "claude",
+            "input_sha256": input_sha,
+            "source": "cli",
+            "parse_ok": True,
+            "pred_label": rec["label"],
+            "reason": "partial legacy cli",
+            "error": None,
+            "latency_ms": 18.0,
+        }
+        for rec in records[:2]
+    ]
+    initial_ckpt_text = "\n".join(json.dumps(item) for item in legacy_partial) + "\n"
+    ckpt_file.write_text(initial_ckpt_text, encoding="utf-8")
+
+    monkeypatch.setattr("shutil.which", lambda name, path=None: f"/opt/homebrew/bin/{name}")
+    executed_ids: list[str] = []
+
+    def _fake_cli_resume(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        prompt_text = kwargs["input"]
+        sid_line = next(line for line in prompt_text.splitlines() if line.startswith("Sample ID: "))
+        sid = sid_line.split("Sample ID: ", 1)[1].strip()
+        executed_ids.append(sid)
+        rec = next(r for r in records if r["sample_id"] == sid)
+        env = {
+            "type": "result",
+            "is_error": False,
+            "duration_ms": 30.0,
+            "result": json.dumps({"answer": rec["label"], "reason": "resumed isolated cli"}),
+            "usage": {"input_tokens": 20, "output_tokens": 6},
+            "modelUsage": {"claude-sonnet-4-6": {}},
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(env), stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_cli_resume)
+
+    # Default allow_legacy_cli_resume=False must refuse before calling subprocess
+    with pytest.raises(ValueError, match="allow_legacy_cli_resume=True"):
+        run_l2_evaluation(
+            input_path=input_file,
+            executor="claude",
+            checkpoint_dir=ckpt_dir,
+        )
+    assert executed_ids == []
+    assert ckpt_file.read_text(encoding="utf-8") == initial_ckpt_text
+
+    # Explicit allow_legacy_cli_resume=True resumes remaining samples and keeps isolated_cwd=None
+    report = run_l2_evaluation(
+        input_path=input_file,
+        executor="claude",
+        checkpoint_dir=ckpt_dir,
+        allow_legacy_cli_resume=True,
+    )
+    assert executed_ids == [rec["sample_id"] for rec in records[2:]]
+    assert report["n"] == 5
+    assert report["overall_accuracy"] == 1.0
+    assert report["token_usage"]["samples_with_usage"] == 3
+    assert report["token_usage"]["input_tokens"] == 60
+    assert report["token_usage"]["output_tokens"] == 18
+    assert report["execution_metadata"]["isolated_cwd"] is None
+    assert len(ckpt_file.read_text(encoding="utf-8").splitlines()) == 5
