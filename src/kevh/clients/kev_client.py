@@ -98,14 +98,35 @@ class NormalizedAnswer:
         return data
 
 
+def _require_finite_float(val: Any, field_name: str) -> float:
+    """Require a non-boolean numeric value that converts to a finite float."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise KevResponseError(f"Field {field_name!r} must be numeric, got {type(val).__name__}.")
+    try:
+        fv = float(val)
+    except OverflowError as exc:
+        raise KevResponseError(f"Field {field_name!r} overflowed float range.") from exc
+    if not math.isfinite(fv):
+        raise KevResponseError(f"Field {field_name!r} must be finite, got {val!r}.")
+    return fv
+
+
+def _require_unit_prob(val: Any, field_name: str) -> float:
+    """Require a finite numeric probability/confidence value within [0.0, 1.0]."""
+    fv = _require_finite_float(val, field_name)
+    if not (0.0 <= fv <= 1.0):
+        raise KevResponseError(f"Field {field_name!r} must be within [0.0, 1.0], got {fv!r}.")
+    return fv
+
+
 def _normalize_probs(values: Sequence[float]) -> list[float]:
     if not values:
         raise KevResponseError("Probability distribution cannot be empty.")
-    clamped = [max(0.0, float(v)) for v in values]
-    total = sum(clamped)
-    if total <= 0.0:
-        return [1.0 / len(clamped)] * len(clamped)
-    return [v / total for v in clamped]
+    validated = [_require_unit_prob(v, "probabilities") for v in values]
+    total = sum(validated)
+    if not math.isfinite(total) or total <= 0.0:
+        raise KevResponseError("Probability distribution sum must be positive.")
+    return [v / total for v in validated]
 
 
 def compute_answer_confidence(probs: Sequence[float]) -> float:
@@ -154,20 +175,30 @@ def normalize_answer(question_id: str, raw: Mapping[str, Any]) -> NormalizedAnsw
     if qtype not in _VALID_QUESTION_TYPES:
         raise KevResponseError(f"Unsupported answer type for {question_id!r}: {qtype!r}")
 
+    raw_conf = (
+        _require_unit_prob(raw["confidence"], "confidence")
+        if raw.get("confidence") is not None
+        else None
+    )
+
     if qtype == "noul":
-        if "noul" not in raw or not isinstance(raw["noul"], (int, float)):
+        if "noul" not in raw:
             raise KevResponseError(f"Missing numeric 'noul' field for {question_id!r}.")
-        p_true = max(0.0, min(1.0, float(raw["noul"])))
+        p_true = _require_unit_prob(raw["noul"], "noul")
         p_false = round(1.0 - p_true, 6)
         probs_map = {"false": p_false, "true": round(p_true, 6)}
         probs_seq = [p_false, p_true]
-        raw_conf = float(raw["confidence"]) if isinstance(raw.get("confidence"), (int, float)) else None
+        ans_conf = (
+            round(_require_unit_prob(raw["answer_confidence"], "answer_confidence"), 6)
+            if raw.get("answer_confidence") is not None
+            else compute_answer_confidence(probs_seq)
+        )
         return NormalizedAnswer(
             question_id=question_id,
             type="noul",
             noul=round(p_true, 6),
             probabilities=probs_map,
-            answer_confidence=compute_answer_confidence(probs_seq),
+            answer_confidence=ans_conf,
             entropy_confidence=compute_entropy_confidence(probs_seq),
             raw_confidence=raw_conf,
         )
@@ -175,20 +206,26 @@ def normalize_answer(question_id: str, raw: Mapping[str, Any]) -> NormalizedAnsw
     raw_probs = raw.get("probabilities")
     if not isinstance(raw_probs, Mapping) or not raw_probs:
         raise KevResponseError(f"Missing non-empty 'probabilities' map for {question_id!r}.")
-    probs_map = {str(k): float(v) for k, v in raw_probs.items()}
+    probs_map = {
+        str(k): _require_unit_prob(v, f"probabilities[{k!r}]")
+        for k, v in raw_probs.items()
+    }
     probs_seq = list(probs_map.values())
-    raw_conf = float(raw["confidence"]) if isinstance(raw.get("confidence"), (int, float)) else None
+    ent_conf = compute_entropy_confidence(probs_seq)
     ans_conf = (
-        float(raw["answer_confidence"])
-        if isinstance(raw.get("answer_confidence"), (int, float))
+        _require_unit_prob(raw["answer_confidence"], "answer_confidence")
+        if raw.get("answer_confidence") is not None
         else compute_answer_confidence(probs_seq)
     )
-    ent_conf = compute_entropy_confidence(probs_seq)
 
     if qtype == "choice":
         choice_val = raw.get("choice")
         if not isinstance(choice_val, str) or not choice_val:
             raise KevResponseError(f"Missing 'choice' label for {question_id!r}.")
+        if choice_val not in probs_map:
+            raise KevResponseError(
+                f"Choice {choice_val!r} for {question_id!r} not in probabilities keys."
+            )
         return NormalizedAnswer(
             question_id=question_id,
             type="choice",
@@ -200,15 +237,19 @@ def normalize_answer(question_id: str, raw: Mapping[str, Any]) -> NormalizedAnsw
         )
 
     # qtype == "score"
-    score_val = raw.get("score")
-    if not isinstance(score_val, (int, float)):
+    if "score" not in raw:
         raise KevResponseError(f"Missing numeric 'score' field for {question_id!r}.")
+    score_val = _require_finite_float(raw.get("score"), "score")
+    if score_val < 0.0:
+        raise KevResponseError(
+            f"Field 'score' for {question_id!r} must be >= 0.0, got {score_val!r}."
+        )
     raw_legend = raw.get("legend")
     legend = {str(k): str(v) for k, v in raw_legend.items()} if isinstance(raw_legend, Mapping) else None
     return NormalizedAnswer(
         question_id=question_id,
         type="score",
-        score=round(float(score_val), 6),
+        score=round(score_val, 6),
         legend=legend,
         probabilities=probs_map,
         answer_confidence=round(ans_conf, 6),

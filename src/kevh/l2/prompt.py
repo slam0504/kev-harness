@@ -9,7 +9,24 @@ from typing import Any, Mapping, Sequence
 
 from kevh.dataset.schema import question_valid_labels, sanitize_text
 
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_OPEN_FENCE_RE = re.compile(r"(`{3,})(?:json)?\s*", re.IGNORECASE)
+_PROSE_BRACKET_TAG_RE = re.compile(
+    r"\[(?!(?:true|false|null)\])[A-Za-z][A-Za-z0-9_ .-]{0,31}\]"
+)
+_ALLOWED_RESPONSE_KEYS = frozenset({"answer", "reason"})
+
+
+class _DuplicateKeyError(ValueError):
+    """Raised when a JSON object contains duplicate keys."""
+
+
+def _reject_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKeyError(f"Duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
 
 _REVIEW_PR_L2_SYSTEM_PREAMBLE = (
     "You are an L2 deep-reasoning evaluator aligned with `review-pr` rules.\n"
@@ -85,36 +102,107 @@ def build_l2_prompt(sample: Mapping[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+def _extract_strict_json_object(raw_text: str) -> tuple[dict[str, Any] | None, str | None]:
     stripped = raw_text.strip()
     if not stripped:
-        return None
+        return None, "invalid_json"
 
-    candidates: list[str] = [stripped]
-    for match in _CODE_FENCE_RE.finditer(stripped):
-        inner = match.group(1).strip()
-        if inner:
-            candidates.append(inner)
+    decoder = json.JSONDecoder(object_pairs_hook=_reject_duplicate_keys_hook)
+    objects: list[dict[str, Any]] = []
+    idx = 0
+    length = len(stripped)
 
-    for candidate in candidates:
-        try:
-            loaded = json.loads(candidate)
-        except json.JSONDecodeError:
-            loaded = None
-        if isinstance(loaded, dict):
-            return loaded
+    while idx < length:
+        if stripped.startswith("```", idx):
+            m_open = _OPEN_FENCE_RE.match(stripped, idx)
+            if m_open is None:
+                return None, "invalid_json"
+            fence_ticks = m_open.group(1)
+            cur = m_open.end()
+            if cur >= length or stripped[cur] != "{":
+                return None, "invalid_json"
+            try:
+                obj, end_idx = decoder.raw_decode(stripped, cur)
+            except _DuplicateKeyError:
+                return None, "duplicate_json_key"
+            except json.JSONDecodeError:
+                return None, "invalid_json"
+            if not isinstance(obj, dict):
+                return None, "invalid_json"
 
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(stripped):
-        if ch != "{":
+            ws_end = end_idx
+            while ws_end < length and stripped[ws_end].isspace():
+                ws_end += 1
+
+            if ws_end < length and stripped[ws_end] == "{":
+                try:
+                    second_obj, _ = decoder.raw_decode(stripped, ws_end)
+                except _DuplicateKeyError:
+                    return None, "duplicate_json_key"
+                except json.JSONDecodeError:
+                    return None, "invalid_json"
+                if isinstance(second_obj, dict):
+                    return None, "ambiguous_multiple_json"
+                return None, "invalid_json"
+
+            if not stripped.startswith(fence_ticks, ws_end):
+                return None, "invalid_json"
+            close_end = ws_end + len(fence_ticks)
+            if (
+                close_end < length
+                and not stripped[close_end].isspace()
+                and stripped[close_end] not in "{["
+            ):
+                return None, "invalid_json"
+
+            objects.append(obj)
+            if len(objects) > 1:
+                return None, "ambiguous_multiple_json"
+            idx = close_end
             continue
-        try:
-            obj, _end = decoder.raw_decode(stripped[idx:])
-        except json.JSONDecodeError:
+
+        ch = stripped[idx]
+        if ch == "[":
+            try:
+                decoder.raw_decode(stripped, idx)
+            except _DuplicateKeyError:
+                return None, "duplicate_json_key"
+            except json.JSONDecodeError:
+                m_tag = _PROSE_BRACKET_TAG_RE.match(stripped, idx)
+                if m_tag is not None:
+                    idx = m_tag.end()
+                    continue
+                return None, "invalid_json"
+            return None, "invalid_json"
+
+        if ch in ("}", "]"):
+            return None, "invalid_json"
+
+        if ch == "{":
+            try:
+                obj, end_idx = decoder.raw_decode(stripped, idx)
+            except _DuplicateKeyError:
+                return None, "duplicate_json_key"
+            except json.JSONDecodeError:
+                return None, "invalid_json"
+            if not isinstance(obj, dict):
+                return None, "invalid_json"
+            objects.append(obj)
+            if len(objects) > 1:
+                return None, "ambiguous_multiple_json"
+            idx = end_idx
             continue
-        if isinstance(obj, dict):
-            return obj
-    return None
+
+        idx += 1
+
+    if not objects:
+        return None, "invalid_json"
+    return objects[0], None
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    payload, error = _extract_strict_json_object(raw_text)
+    return payload if error is None else None
 
 
 def _normalize_answer(
@@ -168,20 +256,34 @@ def parse_l2_response(
     if not isinstance(raw_text, str) or not raw_text.strip():
         return ParsedL2Response(ok=False, answer=None, reason="", error="empty_response")
 
-    payload = _extract_json_object(raw_text)
+    payload, extract_error = _extract_strict_json_object(raw_text)
     if payload is None:
-        return ParsedL2Response(ok=False, answer=None, reason="", error="invalid_json")
+        return ParsedL2Response(
+            ok=False,
+            answer=None,
+            reason="",
+            error=extract_error or "invalid_json",
+        )
 
     if "answer" not in payload:
         return ParsedL2Response(ok=False, answer=None, reason="", error="missing_answer")
+
+    if set(payload.keys()) - _ALLOWED_RESPONSE_KEYS:
+        return ParsedL2Response(ok=False, answer=None, reason="", error="unexpected_json_keys")
+
+    if "reason" not in payload:
+        clean_reason = ""
+    else:
+        raw_reason = payload["reason"]
+        if not isinstance(raw_reason, str):
+            return ParsedL2Response(ok=False, answer=None, reason="", error="invalid_reason_type")
+        clean_reason = sanitize_text(raw_reason.strip())[:240]
 
     normalized = _normalize_answer(
         payload.get("answer"),
         primitive=primitive,
         valid_labels=valid_labels,
     )
-    raw_reason = payload.get("reason", "")
-    clean_reason = sanitize_text(str(raw_reason).strip())[:240]
 
     if normalized is None:
         return ParsedL2Response(

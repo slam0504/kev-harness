@@ -1282,3 +1282,179 @@ def test_serve_kev_resolve_kev_temperature_and_export(
     )
     assert e2e_hf.returncode == 0, e2e_hf.stderr
     assert "KEV_TEMPERATURE=<UNSET>" in cap_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "bad_noul",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -0.5,
+        -1e-3,
+        True,
+        False,
+        1.2,
+        1.01,
+        "0.5",
+        10**400,
+    ],
+)
+def test_normalize_answer_rejects_invalid_noul_values(bad_noul: Any) -> None:
+    with pytest.raises(KevResponseError):
+        normalize_answer("wf12", {"type": "noul", "noul": bad_noul})
+
+
+@pytest.mark.parametrize(
+    "bad_conf",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -0.1,
+        1.2,
+        True,
+        False,
+        "high",
+        [],
+        10**400,
+    ],
+)
+def test_normalize_answer_rejects_invalid_confidence_fields(bad_conf: Any) -> None:
+    with pytest.raises(KevResponseError):
+        normalize_answer("wf12", {"type": "noul", "noul": 0.5, "confidence": bad_conf})
+    with pytest.raises(KevResponseError):
+        normalize_answer("wf12", {"type": "noul", "noul": 0.9, "answer_confidence": bad_conf})
+    with pytest.raises(KevResponseError):
+        normalize_answer(
+            "wf01",
+            {
+                "type": "choice",
+                "choice": "simple",
+                "probabilities": {"simple": 0.8, "complex": 0.2},
+                "confidence": bad_conf,
+            },
+        )
+    with pytest.raises(KevResponseError):
+        normalize_answer(
+            "wf01",
+            {
+                "type": "choice",
+                "choice": "simple",
+                "probabilities": {"simple": 0.8, "complex": 0.2},
+                "answer_confidence": bad_conf,
+            },
+        )
+    with pytest.raises(KevResponseError):
+        normalize_answer(
+            "ah05",
+            {
+                "type": "score",
+                "score": 1.0,
+                "probabilities": {"0": 0.2, "1": 0.8},
+                "confidence": bad_conf,
+            },
+        )
+    with pytest.raises(KevResponseError):
+        normalize_answer(
+            "ah05",
+            {
+                "type": "score",
+                "score": 1.0,
+                "probabilities": {"0": 0.2, "1": 0.8},
+                "answer_confidence": bad_conf,
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_prob",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -0.5,
+        1.2,
+        True,
+        False,
+        "0.5",
+        10**400,
+    ],
+)
+def test_normalize_answer_and_confidence_helpers_reject_invalid_probabilities(bad_prob: Any) -> None:
+    with pytest.raises(KevResponseError):
+        compute_answer_confidence([bad_prob, 0.5])
+    with pytest.raises(KevResponseError):
+        compute_entropy_confidence([bad_prob, 0.5])
+    with pytest.raises(KevResponseError):
+        normalize_answer(
+            "wf01",
+            {
+                "type": "choice",
+                "choice": "simple",
+                "probabilities": {"simple": bad_prob, "complex": 0.5},
+            },
+        )
+    with pytest.raises(KevResponseError):
+        normalize_answer(
+            "ah05",
+            {
+                "type": "score",
+                "score": 1.0,
+                "probabilities": {"0": bad_prob, "1": 0.5},
+            },
+        )
+
+
+def test_normalize_answer_rejects_zero_sum_unknown_choice_and_bad_score() -> None:
+    with pytest.raises(KevResponseError):
+        compute_answer_confidence([])
+    with pytest.raises(KevResponseError):
+        compute_answer_confidence([0.0, 0.0])
+    with pytest.raises(KevResponseError):
+        compute_entropy_confidence([0.0, 0.0])
+
+    with pytest.raises(KevResponseError):
+        normalize_answer(
+            "wf01",
+            {
+                "type": "choice",
+                "choice": "simple",
+                "probabilities": {"simple": 0.0, "complex": 0.0},
+            },
+        )
+    with pytest.raises(KevResponseError):
+        normalize_answer(
+            "wf01",
+            {
+                "type": "choice",
+                "choice": "unknown_label",
+                "probabilities": {"simple": 0.8, "complex": 0.2},
+            },
+        )
+
+    for bad_score in (float("nan"), float("inf"), float("-inf"), -0.5, True, False, "1.0", 10**400):
+        with pytest.raises(KevResponseError):
+            normalize_answer(
+                "ah05",
+                {
+                    "type": "score",
+                    "score": bad_score,
+                    "probabilities": {"0": 0.9, "1": 0.1},
+                },
+            )
+
+
+def test_normalize_answer_noul_respects_explicit_answer_confidence() -> None:
+    explicit = normalize_answer(
+        "wf12",
+        {"type": "noul", "noul": 0.9, "answer_confidence": 0.77, "confidence": 0.81},
+    ).to_dict()
+    assert explicit["answer_confidence"] == pytest.approx(0.77)
+    assert explicit["raw_confidence"] == pytest.approx(0.81)
+
+    fallback = normalize_answer(
+        "wf12",
+        {"type": "noul", "noul": 0.9, "answer_confidence": None},
+    ).to_dict()
+    assert fallback["answer_confidence"] == pytest.approx(0.9)
