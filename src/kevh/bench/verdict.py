@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from decimal import Decimal
 from fractions import Fraction
+import hashlib
 import json
 import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from kevh import registry
+from kevh import overlay, registry
 from kevh.bench.ece import exact_ece_fraction_from_bins
 from kevh.l2.verifier import verify_l2_report_dict
 
@@ -248,18 +249,27 @@ def _resolve_candidate_path(path: Path | str, root_path: Path) -> Path:
     cand = Path(path)
     if cand.is_absolute():
         return cand
-    if (root_path / cand).is_file():
-        return root_path / cand
+    direct = root_path / cand
+    if direct.is_file():
+        return direct
+    raw = cand.as_posix()
+    if not raw.startswith(("~", "/", "\\")) and ".." not in cand.parts:
+        try:
+            resolved = overlay.resolve_data_path(cand, repo_root=root_path)
+            if resolved.is_file():
+                return resolved
+        except ValueError:
+            pass
     if cand.is_file():
         return cand
-    return root_path / cand
+    return direct
 
 
-def _resolve_golden_expected_n(
+def _resolve_golden_dataset(
     root_path: Path,
     golden_path: Path | str | None,
-) -> int:
-    """Resolve expected sample count from an explicit golden file or repo dataset defaults.
+) -> tuple[int, str | None]:
+    """Resolve expected sample count and SHA-256 from an explicit golden file or repo defaults.
 
     Fails closed: raises `FileNotFoundError` if no dataset file exists, or `ValueError` if
     the resolved dataset contains no non-empty JSONL lines.
@@ -273,18 +283,17 @@ def _resolve_golden_expected_n(
             raise ValueError(
                 f"Golden dataset contains no non-empty JSONL lines: {golden_file.name}"
             )
-        return line_count
+        return line_count, hashlib.sha256(golden_file.read_bytes()).hexdigest()
 
-    for rel_parts in (("data", "golden", "all.jsonl"), ("data", "public", "all.jsonl")):
-        candidate_golden = root_path.joinpath(*rel_parts)
+    for rel_str in ("data/golden/all.jsonl", "data/public/all.jsonl"):
+        candidate_golden = overlay.resolve_data_path(rel_str, repo_root=root_path)
         if candidate_golden.is_file():
             line_count = _count_nonempty_jsonl_lines(candidate_golden)
             if line_count <= 0:
-                rel_display = "/".join(rel_parts)
                 raise ValueError(
-                    f"Golden dataset contains no non-empty JSONL lines: {rel_display}"
+                    f"Golden dataset contains no non-empty JSONL lines: {rel_str}"
                 )
-            return line_count
+            return line_count, hashlib.sha256(candidate_golden.read_bytes()).hexdigest()
 
     raise FileNotFoundError(
         "Cannot resolve expected_n for empirical L2 baseline verification: "
@@ -327,7 +336,9 @@ def probe_l2_baseline(
             Path(repo_root).resolve() if repo_root is not None else registry.find_repo_root()
         )
         if l2_report_path is None:
-            report_file = root_path / "reports" / "l2-baseline-benchmark.json"
+            report_file = overlay.resolve_data_path(
+                "reports/l2-baseline-benchmark.json", repo_root=root_path
+            )
         else:
             report_file = _resolve_candidate_path(l2_report_path, root_path)
 
@@ -336,11 +347,27 @@ def probe_l2_baseline(
                 f"Empirical L2 baseline report not found: {report_file.name}"
             )
 
-        resolved_expected_n = (
-            expected_n
-            if expected_n is not None
-            else _resolve_golden_expected_n(root_path, golden_path)
-        )
+        expected_input_sha256: str | None = None
+        if golden_path is not None:
+            golden_count, expected_input_sha256 = _resolve_golden_dataset(root_path, golden_path)
+            if expected_n is not None and expected_n != golden_count:
+                raise ValueError(
+                    f"expected_n ({expected_n}) does not match golden dataset row count ({golden_count})."
+                )
+            resolved_expected_n = golden_count
+        else:
+            try:
+                golden_count, expected_input_sha256 = _resolve_golden_dataset(root_path, None)
+            except FileNotFoundError:
+                if expected_n is None:
+                    raise
+                resolved_expected_n = expected_n
+            else:
+                if expected_n is not None and expected_n != golden_count:
+                    raise ValueError(
+                        f"expected_n ({expected_n}) does not match golden dataset row count ({golden_count})."
+                    )
+                resolved_expected_n = golden_count
 
         raw_text = report_file.read_text(encoding="utf-8")
         try:
@@ -357,6 +384,7 @@ def probe_l2_baseline(
         errors = verify_l2_report_dict(
             payload,
             expected_n=resolved_expected_n,
+            expected_input_sha256=expected_input_sha256,
             raw_text=raw_text,
         )
         if errors:

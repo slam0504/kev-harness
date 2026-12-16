@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from decimal import Decimal
 from fractions import Fraction
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -1410,6 +1411,7 @@ def _build_valid_l2_report(
     executor: str = "claude",
     secret_scan_passed: bool = True,
     dry_run: bool = False,
+    input_sha256: str = "a" * 64,
 ) -> dict:
     l1_nodes = registry.l1_nodes()
     base_cnt = n // len(l1_nodes)
@@ -1462,7 +1464,7 @@ def _build_valid_l2_report(
         "executor": executor,
         "executor_command": ["claude", "-p", "--output-format", "text"],
         "input_path": "data/golden/all.jsonl",
-        "input_sha256": "a" * 64,
+        "input_sha256": input_sha256,
         "secret_scan_passed": secret_scan_passed,
         "secret_scan_findings_count": 0,
         "n": n,
@@ -1607,8 +1609,12 @@ def test_m3_probe_l2_baseline_empirical_and_fail_loud(tmp_path: Path) -> None:
     assert legacy["empirical_golden_l2_available"] is False
 
     # 2. Valid empirical L2 baseline report -> exact bit-for-bit l2_baseline_fn_rate
-    _write_dummy_jsonl(tmp_path / "data" / "golden" / "all.jsonl", 497)
-    l2_rep = _build_valid_l2_report(fn_count=17, high_risk_positive_count=239)
+    golden_sha = _write_dummy_jsonl(tmp_path / "data" / "golden" / "all.jsonl", 497)
+    l2_rep = _build_valid_l2_report(
+        fn_count=17,
+        high_risk_positive_count=239,
+        input_sha256=golden_sha,
+    )
     l2_file = tmp_path / "l2-baseline-benchmark.json"
     l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1648,12 +1654,17 @@ def test_m3_probe_l2_baseline_empirical_and_fail_loud(tmp_path: Path) -> None:
         probe_l2_baseline(repo_root=tmp_path, l2_report_path=unsafe_file)
 
     # 8. Dynamic expected_n=None matches real dataset row count; explicit expected_n works without dataset files; n<=0 fails
-    short_rep = _build_valid_l2_report(n=100, high_risk_positive_count=50, fn_count=2)
+    repo_100 = tmp_path / "repo_100"
+    pub_100_sha = _write_dummy_jsonl(repo_100 / "data" / "public" / "all.jsonl", 100)
+    short_rep = _build_valid_l2_report(
+        n=100,
+        high_risk_positive_count=50,
+        fn_count=2,
+        input_sha256=pub_100_sha,
+    )
     short_file = tmp_path / "short-l2.json"
     short_file.write_text(json.dumps(short_rep), encoding="utf-8")
 
-    repo_100 = tmp_path / "repo_100"
-    _write_dummy_jsonl(repo_100 / "data" / "public" / "all.jsonl", 100)
     short_probe = probe_l2_baseline(repo_root=repo_100, l2_report_path=short_file)
     assert short_probe["n"] == 100
     assert short_probe["empirical_golden_l2_available"] is True
@@ -1679,13 +1690,14 @@ def test_m3_probe_l2_baseline_empirical_and_fail_loud(tmp_path: Path) -> None:
         probe_l2_baseline(repo_root=tmp_path, l2_report_path=empty_file)
 
 
-def _write_dummy_jsonl(path: Path, count: int, *, include_blank_lines: bool = False) -> None:
+def _write_dummy_jsonl(path: Path, count: int, *, include_blank_lines: bool = False) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [json.dumps({"sample_id": f"S-{idx:03d}"}) for idx in range(count)]
     if include_blank_lines:
         lines.insert(0, "")
         lines.append("   ")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_m3_b1_probe_l2_baseline_dynamic_golden_count(
@@ -1696,7 +1708,7 @@ def test_m3_b1_probe_l2_baseline_dynamic_golden_count(
 
     # 1. Negative test: repo has 497 golden rows; self-consistent n=11 report MUST be rejected even with expected_n=None
     repo_497 = tmp_path / "repo_497"
-    _write_dummy_jsonl(repo_497 / "data" / "golden" / "all.jsonl", 497)
+    sha_497 = _write_dummy_jsonl(repo_497 / "data" / "golden" / "all.jsonl", 497)
     partial_11 = _build_valid_l2_report(n=11, high_risk_positive_count=5, fn_count=1)
     partial_11_file = tmp_path / "partial-11.json"
     partial_11_file.write_text(json.dumps(partial_11), encoding="utf-8")
@@ -1705,7 +1717,12 @@ def test_m3_b1_probe_l2_baseline_dynamic_golden_count(
         probe_l2_baseline(repo_root=repo_497, l2_report_path=partial_11_file, expected_n=None)
 
     # Matching 497-sample report passes with expected_n=None
-    full_497 = _build_valid_l2_report(n=497, high_risk_positive_count=200, fn_count=12)
+    full_497 = _build_valid_l2_report(
+        n=497,
+        high_risk_positive_count=200,
+        fn_count=12,
+        input_sha256=sha_497,
+    )
     full_497_file = tmp_path / "full-497.json"
     full_497_file.write_text(json.dumps(full_497), encoding="utf-8")
     res_497 = probe_l2_baseline(repo_root=repo_497, l2_report_path=full_497_file, expected_n=None)
@@ -1714,15 +1731,20 @@ def test_m3_b1_probe_l2_baseline_dynamic_golden_count(
 
     # Priority: data/golden/all.jsonl (497) takes precedence over data/public/all.jsonl (20)
     _write_dummy_jsonl(repo_497 / "data" / "public" / "all.jsonl", 20)
-    rep_20_11nodes = _build_valid_l2_report(n=20, high_risk_positive_count=10, fn_count=1)
+    explicit_golden = tmp_path / "custom-golden-20.jsonl"
+    explicit_sha = _write_dummy_jsonl(explicit_golden, 20, include_blank_lines=True)
+    rep_20_11nodes = _build_valid_l2_report(
+        n=20,
+        high_risk_positive_count=10,
+        fn_count=1,
+        input_sha256=explicit_sha,
+    )
     rep_20_11nodes_file = tmp_path / "rep-20-11nodes.json"
     rep_20_11nodes_file.write_text(json.dumps(rep_20_11nodes), encoding="utf-8")
     with pytest.raises(ValueError, match="497"):
         probe_l2_baseline(repo_root=repo_497, l2_report_path=rep_20_11nodes_file, expected_n=None)
 
     # Explicit golden_path override (20 rows) rejects n=11 and accepts n=20
-    explicit_golden = tmp_path / "custom-golden-20.jsonl"
-    _write_dummy_jsonl(explicit_golden, 20, include_blank_lines=True)
     with pytest.raises(ValueError, match="20"):
         probe_l2_baseline(
             repo_root=repo_497,
@@ -1769,7 +1791,11 @@ def test_m3_b1_probe_l2_baseline_dynamic_golden_count(
         (REPO_ROOT / "config" / "secret_patterns.txt").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    _write_dummy_jsonl(pub_repo / "data" / "public" / "all.jsonl", 20, include_blank_lines=True)
+    pub_20_sha = _write_dummy_jsonl(
+        pub_repo / "data" / "public" / "all.jsonl",
+        20,
+        include_blank_lines=True,
+    )
 
     monkeypatch.setenv("KEVH_REPO_ROOT", str(pub_repo))
     monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
@@ -1780,7 +1806,12 @@ def test_m3_b1_probe_l2_baseline_dynamic_golden_count(
     with pytest.raises(ValueError, match="20"):
         probe_l2_baseline(repo_root=pub_repo, l2_report_path=pub_partial_file, expected_n=None)
 
-    pub_full_20 = _build_valid_l2_report(n=20, high_risk_positive_count=10, fn_count=1)
+    pub_full_20 = _build_valid_l2_report(
+        n=20,
+        high_risk_positive_count=10,
+        fn_count=1,
+        input_sha256=pub_20_sha,
+    )
     pub_full_file = tmp_path / "pub-full-20.json"
     pub_full_file.write_text(json.dumps(pub_full_20), encoding="utf-8")
     pub_res = probe_l2_baseline(repo_root=pub_repo, l2_report_path=pub_full_file, expected_n=None)
@@ -2480,11 +2511,12 @@ def test_public_and_overlay_probe_l2_baseline_and_threshold_locks(
 
     # Public empirical L2 report with 5 WF-* nodes and n=220 (and n=20)
     for sample_n in (20, 220):
-        _write_dummy_jsonl(pub_repo / "data" / "public" / "all.jsonl", sample_n)
+        pub_sha = _write_dummy_jsonl(pub_repo / "data" / "public" / "all.jsonl", sample_n)
         l2_pub = _build_valid_l2_report(
             n=sample_n,
             high_risk_positive_count=sample_n // 2,
             fn_count=1,
+            input_sha256=pub_sha,
         )
         l2_pub_file = tmp_path / f"l2-pub-{sample_n}.json"
         l2_pub_file.write_text(json.dumps(l2_pub, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2530,8 +2562,13 @@ def test_public_and_overlay_probe_l2_baseline_and_threshold_locks(
     assert overlay_probe["empirical_golden_l2_available"] is False
     assert overlay_probe["l2_baseline_fn_rate"] is None
 
-    _write_dummy_jsonl(pub_repo / "data" / "golden" / "all.jsonl", 497)
-    l2_497 = _build_valid_l2_report(n=497, high_risk_positive_count=200, fn_count=12)
+    gold_497_sha = _write_dummy_jsonl(pub_repo / "data" / "golden" / "all.jsonl", 497)
+    l2_497 = _build_valid_l2_report(
+        n=497,
+        high_risk_positive_count=200,
+        fn_count=12,
+        input_sha256=gold_497_sha,
+    )
     l2_497_file = tmp_path / "l2-overlay-497.json"
     l2_497_file.write_text(json.dumps(l2_497, ensure_ascii=False, indent=2), encoding="utf-8")
     assert probe_l2_baseline(repo_root=pub_repo, l2_report_path=l2_497_file)["n"] == 497

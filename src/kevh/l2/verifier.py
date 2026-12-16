@@ -53,6 +53,7 @@ def verify_l2_report_dict(
     expected_n: int | None = None,
     expected_l1_nodes: Sequence[str] | None = None,
     expected_input_sha256: str | None = None,
+    golden_sha256: str | None = None,
     raw_text: str | None = None,
     patterns_path: Path | str | None = None,
 ) -> list[str]:
@@ -103,14 +104,33 @@ def verify_l2_report_dict(
         )
 
     # 3. input_sha256
+    effective_expected_sha: str | None = None
+    if expected_input_sha256 is not None and golden_sha256 is not None:
+        if expected_input_sha256 != golden_sha256:
+            errors.append(
+                "Conflicting expected SHA-256 digests: "
+                f"expected_input_sha256 ({expected_input_sha256!r}) != golden_sha256 ({golden_sha256!r})."
+            )
+    for param_name, param_val in (
+        ("expected_input_sha256", expected_input_sha256),
+        ("golden_sha256", golden_sha256),
+    ):
+        if param_val is not None:
+            if not isinstance(param_val, str) or not _SHA256_RE.fullmatch(param_val):
+                errors.append(
+                    f"'{param_name}' must be a 64-char lowercase hex SHA-256 string, got {param_val!r}."
+                )
+            elif effective_expected_sha is None:
+                effective_expected_sha = param_val
+
     input_sha256 = report.get("input_sha256")
     if not isinstance(input_sha256, str) or not _SHA256_RE.fullmatch(input_sha256):
         errors.append(
             f"'input_sha256' must be a 64-char lowercase hex SHA-256 string, got {input_sha256!r}."
         )
-    elif expected_input_sha256 is not None and input_sha256 != expected_input_sha256:
+    elif effective_expected_sha is not None and input_sha256 != effective_expected_sha:
         errors.append(
-            f"'input_sha256' ({input_sha256}) != expected input SHA-256 ({expected_input_sha256})."
+            f"'input_sha256' ({input_sha256}) != expected input SHA-256 ({effective_expected_sha})."
         )
 
     # 4. n > 0 and (when expected_n is provided) n == expected_n
@@ -131,6 +151,33 @@ def verify_l2_report_dict(
         and int(n_val) != expected_n
     ):
         errors.append(f"'n' must equal {expected_n}, got {n_val!r}.")
+
+    # 4b. Completion & zero-parse-failure checks
+    if "evaluated_count" in report:
+        eval_cnt = report.get("evaluated_count")
+        if not _is_non_neg_int(eval_cnt) or int(eval_cnt) <= 0:
+            errors.append(
+                f"'evaluated_count' must be a positive integer, got {eval_cnt!r}."
+            )
+        elif _is_non_neg_int(n_val) and int(n_val) > 0 and int(eval_cnt) != int(n_val):
+            errors.append(
+                f"'evaluated_count' ({eval_cnt}) != report 'n' ({n_val})."
+            )
+
+    if "parse_failures" in report:
+        pf = report.get("parse_failures")
+        if isinstance(pf, bool) or not isinstance(pf, int) or pf != 0:
+            errors.append(
+                f"'parse_failures' must be 0 for a valid empirical L2 baseline, got {pf!r}."
+            )
+
+    if "parse_failure_sample_ids" in report:
+        pf_ids = report.get("parse_failure_sample_ids")
+        if not isinstance(pf_ids, list) or len(pf_ids) != 0:
+            errors.append(
+                "'parse_failure_sample_ids' must be an empty list for a valid empirical L2 baseline, "
+                f"got {pf_ids!r}."
+            )
 
     # 5. l2_baseline_fn_rate non-null and in [0, 1]
     raw_fn_rate = report.get("l2_baseline_fn_rate")
@@ -197,6 +244,15 @@ def verify_l2_report_dict(
             ):
                 if req_key not in entry:
                     errors.append(f"'per_node[{nid!r}]' missing required field {req_key!r}.")
+                    per_node_valid = False
+
+            if "parse_failures" in entry:
+                node_pf = entry.get("parse_failures")
+                if isinstance(node_pf, bool) or not isinstance(node_pf, int) or node_pf != 0:
+                    errors.append(
+                        f"'per_node[{nid!r}].parse_failures' must be 0 for a valid empirical L2 baseline, "
+                        f"got {node_pf!r}."
+                    )
                     per_node_valid = False
 
             cnt = entry.get("count")
@@ -279,6 +335,17 @@ def verify_l2_report_dict(
                     errors.append(
                         f"'high_risk_fn_details[{idx}]' missing required field {req_k!r}."
                     )
+            if item.get("parse_failed") is True:
+                errors.append(
+                    f"'high_risk_fn_details[{idx}]' has parse_failed=True; "
+                    "parse/timeout failures cannot support GO."
+                )
+            pred_label = item.get("pred_label")
+            if not isinstance(pred_label, str) or not pred_label.strip():
+                errors.append(
+                    f"'high_risk_fn_details[{idx}].pred_label' must be a non-empty string, "
+                    f"got {pred_label!r}."
+                )
             item_nid = item.get("node_id")
             if isinstance(item_nid, str):
                 detail_node_counts[item_nid] += 1
