@@ -19,7 +19,7 @@ import sys
 import time
 from typing import Any, Mapping, Sequence
 
-from kevh import redline, registry, secrets
+from kevh import overlay, redline, registry, secrets
 from kevh.bench.abstain import (
     DEFAULT_ABSTAIN_THRESHOLDS,
     DEFAULT_OPERATING_THRESHOLD,
@@ -1670,6 +1670,67 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _normalize_overlay_l2_source_info(
+    a4_info: Mapping[str, Any],
+    *,
+    root: Path,
+    l2_baseline_path: Path | str | None,
+) -> dict[str, Any]:
+    """Normalize empirical L2 source_path/source_ref to an overlay-resolvable logical relative path."""
+    if "source_path" not in a4_info:
+        return dict(a4_info)
+
+    root_resolved = root.resolve()
+    if l2_baseline_path is None:
+        resolved = overlay.resolve_data_path(
+            "reports/l2-baseline-benchmark.json", repo_root=root_resolved
+        ).resolve()
+    else:
+        cand = Path(l2_baseline_path).expanduser()
+        if cand.is_absolute():
+            resolved = cand.resolve()
+        elif (root_resolved / cand).is_file():
+            resolved = (root_resolved / cand).resolve()
+        elif ".." not in cand.parts:
+            try:
+                ov_cand = overlay.resolve_data_path(cand.as_posix(), repo_root=root_resolved)
+            except ValueError:
+                ov_cand = None
+            if ov_cand is not None and (ov_cand.is_file() or not cand.is_file()):
+                resolved = ov_cand.resolve()
+            elif cand.is_file():
+                resolved = cand.resolve()
+            else:
+                resolved = (root_resolved / cand).resolve()
+        elif cand.is_file():
+            resolved = cand.resolve()
+        else:
+            resolved = (root_resolved / cand).resolve()
+
+    logical_path: str | None = None
+    pdir = overlay.private_dir(root_resolved)
+    if pdir is not None:
+        pdir_resolved = pdir.resolve()
+        if resolved.is_relative_to(pdir_resolved):
+            rel = resolved.relative_to(pdir_resolved).as_posix()
+            if rel and rel != "." and not _is_forbidden_local_path(rel):
+                logical_path = rel
+    if logical_path is None and resolved.is_relative_to(root_resolved):
+        rel = resolved.relative_to(root_resolved).as_posix()
+        if rel and rel != "." and not _is_forbidden_local_path(rel):
+            logical_path = rel
+
+    out = dict(a4_info)
+    if logical_path:
+        old_path = str(out.get("source_path", ""))
+        out["source_path"] = logical_path
+        out["source_ref"] = logical_path
+        note_val = out.get("note")
+        if isinstance(note_val, str) and old_path and old_path != logical_path and old_path in note_val:
+            out["note"] = note_val.replace(old_path, logical_path, 1)
+    return out
+
+
 def run_offline_benchmark(
     *,
     repo_root: Path | str | None = None,
@@ -1701,8 +1762,20 @@ def run_offline_benchmark(
     l1_list = registry.l1_nodes(all_nodes)
     nodes_by_id = {str(n["id"]): n for n in l1_list}
 
-    val_path = root / "data" / "lora" / "val.jsonl"
-    golden_path = root / "data" / "golden" / "all.jsonl"
+    val_path = overlay.resolve_data_path("data/lora/val.jsonl", repo_root=root)
+    if (
+        not val_path.is_file()
+        and not overlay.is_private_mode(root)
+        and (root / "data" / "public" / "val.jsonl").is_file()
+    ):
+        val_path = root / "data" / "public" / "val.jsonl"
+    golden_path = overlay.resolve_data_path("data/golden/all.jsonl", repo_root=root)
+    if (
+        not golden_path.is_file()
+        and not overlay.is_private_mode(root)
+        and (root / "data" / "public" / "all.jsonl").is_file()
+    ):
+        golden_path = root / "data" / "public" / "all.jsonl"
     samples_val = load_jsonl_samples(val_path, expected_split="val")
     samples_golden = load_jsonl_samples(golden_path, expected_split="golden")
 
@@ -1715,11 +1788,16 @@ def run_offline_benchmark(
                 f"Single-model mode only supports {list(SINGLE_MODEL_ALLOWED)!r}, got {model!r}."
             )
         safe_checkpoint_id = _normalize_checkpoint_id(checkpoint_id, checkpoint_run, root)
-        a4_info = probe_l2_baseline(
-            repo_root=root,
-            l2_report_path=l2_baseline_path,
-            require_empirical=True,
-            expected_n=len(samples_golden),
+        a4_info = _normalize_overlay_l2_source_info(
+            probe_l2_baseline(
+                repo_root=root,
+                l2_report_path=l2_baseline_path,
+                require_empirical=True,
+                expected_n=len(samples_golden),
+                golden_path=golden_path,
+            ),
+            root=root,
+            l2_baseline_path=l2_baseline_path,
         )
         l2_baseline_fn_rate = a4_info["l2_baseline_fn_rate"]
 
@@ -1873,7 +1951,11 @@ def run_offline_benchmark(
     effective_require_sandbox = bool(require_sandbox) if require_sandbox is not None else False
     enforcement = probe_offline_enforcement(root / ".scratch", require_sandbox=effective_require_sandbox)
     a4_info = (
-        probe_l2_baseline(repo_root=root, l2_report_path=l2_baseline_path)
+        _normalize_overlay_l2_source_info(
+            probe_l2_baseline(repo_root=root, l2_report_path=l2_baseline_path, golden_path=golden_path),
+            root=root,
+            l2_baseline_path=l2_baseline_path,
+        )
         if l2_baseline_path is not None
         else probe_l2_baseline(repo_root=root)
     )

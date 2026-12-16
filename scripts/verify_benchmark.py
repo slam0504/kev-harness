@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -507,6 +508,7 @@ def verify_report_dict(
     raw_text: str | None = None,
     l2_baseline_path: Path | str | None = None,
     repo_root: Path | str | None = None,
+    expected_golden_sha256: str | None = None,
 ) -> list[str]:
     """Validate report integrity (3-model default or single_model LoRA mode) and return violation messages."""
     errors: list[str] = []
@@ -842,12 +844,29 @@ def verify_report_dict(
                 errors.append(
                     f"Single-model 'l2_baseline_source.path' escapes repository root: {l2_src_path_str!r}."
                 )
-            elif not candidate_l2.is_file():
-                errors.append(
-                    f"Single-model 'l2_baseline_source.path' file not found for L2 cross-verification: {l2_src_path_str!r}."
-                )
-            else:
+            elif candidate_l2.is_file():
                 resolved_l2_file = candidate_l2
+            else:
+                try:
+                    overlay_l2 = overlay.resolve_data_path(l2_src_path_str, repo_root=base_root)
+                except ValueError:
+                    overlay_l2 = None
+                if overlay_l2 is not None and overlay_l2.is_file():
+                    resolved_l2_file = overlay_l2
+                else:
+                    if "/" not in l2_src_path_str:
+                        try:
+                            fallback_l2 = overlay.resolve_data_path(
+                                f"reports/{l2_src_path_str}", repo_root=base_root
+                            )
+                        except ValueError:
+                            fallback_l2 = None
+                        if fallback_l2 is not None and fallback_l2.is_file():
+                            resolved_l2_file = fallback_l2
+                    if resolved_l2_file is None:
+                        errors.append(
+                            f"Single-model 'l2_baseline_source.path' file not found for L2 cross-verification: {l2_src_path_str!r}."
+                        )
         else:
             errors.append(
                 "Single-model verification requires an existing empirical L2 baseline report "
@@ -867,8 +886,18 @@ def verify_report_dict(
                     l2_payload,
                     expected_n=expected_golden_count,
                     expected_l1_nodes=expected_l1_nodes,
+                    expected_input_sha256=expected_golden_sha256,
                     raw_text=l2_raw_text,
                 )
+                if (
+                    expected_golden_sha256 is not None
+                    and l2_src_sha is not None
+                    and l2_src_sha != expected_golden_sha256
+                ):
+                    errors.append(
+                        f"Single-model 'l2_baseline_source.input_sha256' ({l2_src_sha}) != "
+                        f"actual golden dataset SHA-256 ({expected_golden_sha256})."
+                    )
                 if l2_errs:
                     errors.append(
                         f"Empirical L2 baseline report failed Contract 3 verification: {'; '.join(l2_errs)}"
@@ -1419,6 +1448,20 @@ def verify_report_dict(
     return errors
 
 
+def _resolve_read_cli_path(raw: str) -> Path:
+    cand = Path(raw).expanduser()
+    if cand.is_file():
+        return cand.resolve()
+    if not cand.is_absolute() and ".." not in cand.parts:
+        try:
+            ov = overlay.resolve_data_path(cand.as_posix(), repo_root=_REPO_ROOT)
+        except ValueError:
+            ov = None
+        if ov is not None and ov.is_file():
+            return ov
+    return cand if cand.is_absolute() else (_REPO_ROOT / cand)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="verify_benchmark.py",
@@ -1456,21 +1499,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
-    report_path = Path(args.report_json)
+    report_path = _resolve_read_cli_path(args.report_json)
     if not report_path.is_file():
         print(f"[ERROR] Report file not found: {report_path}", file=sys.stderr)
         return 2
 
     thresholds_path = (
-        Path(args.thresholds)
+        _resolve_read_cli_path(args.thresholds)
         if args.thresholds is not None
         else (_REPO_ROOT / "config" / "thresholds.json")
     )
-    golden_path = (
-        Path(args.golden)
-        if args.golden is not None
-        else overlay.resolve_data_path("data/golden/all.jsonl", repo_root=_REPO_ROOT)
-    )
+    if args.golden is not None:
+        golden_path = _resolve_read_cli_path(args.golden)
+    else:
+        golden_path = overlay.resolve_data_path("data/golden/all.jsonl", repo_root=_REPO_ROOT)
+        if (
+            not golden_path.is_file()
+            and not overlay.is_private_mode(_REPO_ROOT)
+            and (_REPO_ROOT / "data" / "public" / "all.jsonl").is_file()
+        ):
+            golden_path = _REPO_ROOT / "data" / "public" / "all.jsonl"
 
     try:
         raw_text = report_path.read_text(encoding="utf-8")
@@ -1479,6 +1527,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("Report JSON root must be an object.")
         expected_thresholds = registry.load_thresholds(thresholds_path)
         expected_golden_count = _count_jsonl_lines(golden_path)
+        actual_golden_sha256 = hashlib.sha256(golden_path.read_bytes()).hexdigest()
         expected_l1_nodes = [str(n["id"]) for n in registry.l1_nodes()]
     except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"[ERROR] Cannot load inputs: {exc}", file=sys.stderr)
@@ -1486,7 +1535,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     l2_baseline_arg: Path | None = None
     if args.l2_baseline is not None:
-        l2_baseline_arg = Path(args.l2_baseline)
+        l2_baseline_arg = _resolve_read_cli_path(args.l2_baseline)
         if not l2_baseline_arg.is_file():
             print(f"[ERROR] L2 baseline file not found: {l2_baseline_arg}", file=sys.stderr)
             return 2
@@ -1499,6 +1548,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw_text=raw_text,
         l2_baseline_path=l2_baseline_arg,
         repo_root=_REPO_ROOT,
+        expected_golden_sha256=actual_golden_sha256,
     )
 
     if args.as_json:

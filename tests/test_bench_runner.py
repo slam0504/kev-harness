@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -93,6 +94,8 @@ def _write_valid_l2_file(
     hrp: int = 200,
     n: int = 497,
     l1_nodes: list[dict[str, Any]] | None = None,
+    golden_path: Path | None = None,
+    input_sha256: str | None = None,
 ) -> dict[str, Any]:
     l1_nodes = registry.l1_nodes() if l1_nodes is None else l1_nodes
     base_cnt = n // len(l1_nodes)
@@ -137,13 +140,22 @@ def _write_valid_l2_file(
                     "source_ref": "synthetic",
                 }
             )
+    resolved_sha = (
+        input_sha256
+        if input_sha256 is not None
+        else (
+            hashlib.sha256(golden_path.read_bytes()).hexdigest()
+            if golden_path is not None
+            else "b" * 64
+        )
+    )
     rep = {
         "schema_version": 1,
         "report_type": "l2_baseline",
         "executor": "claude",
         "executor_command": ["claude", "-p", "--output-format", "text"],
         "input_path": "data/golden/all.jsonl",
-        "input_sha256": "b" * 64,
+        "input_sha256": resolved_sha,
         "secret_scan_passed": True,
         "secret_scan_findings_count": 0,
         "n": n,
@@ -336,7 +348,13 @@ def test_run_offline_benchmark_single_model_go_and_nogo(
 ) -> None:
     pub_repo = _setup_synthetic_bench_repo(tmp_path, monkeypatch)
     l2_file = tmp_path / "l2-baseline-benchmark.json"
-    l2_rep = _write_valid_l2_file(l2_file, fn_count=20, hrp=100, n=220)  # 0.20
+    l2_rep = _write_valid_l2_file(
+        l2_file,
+        fn_count=20,
+        hrp=100,
+        n=220,
+        golden_path=pub_repo / "data" / "golden" / "all.jsonl",
+    )  # 0.20
 
     captured_calls: list[dict[str, Any]] = []
 
@@ -588,7 +606,13 @@ def test_single_model_runner_rejects_degraded_or_unavailable_sandbox(
 ) -> None:
     pub_repo = _setup_synthetic_bench_repo(tmp_path, monkeypatch)
     l2_file = tmp_path / "l2-baseline-benchmark.json"
-    _write_valid_l2_file(l2_file, fn_count=20, hrp=100, n=220)
+    _write_valid_l2_file(
+        l2_file,
+        fn_count=20,
+        hrp=100,
+        n=220,
+        golden_path=pub_repo / "data" / "golden" / "all.jsonl",
+    )
 
     kev_called = False
 
@@ -674,7 +698,12 @@ def test_m3_b3_non_terminating_fn_boundary_2_over_239_consistency_and_guard(
         golden_samples=_make_wf_samples("golden", 497, target_hrp=239),
     )
     l2_file = tmp_path / "l2-baseline-2-239.json"
-    l2_rep = _write_valid_l2_file(l2_file, fn_count=2, hrp=239)
+    l2_rep = _write_valid_l2_file(
+        l2_file,
+        fn_count=2,
+        hrp=239,
+        golden_path=pub_repo / "data" / "golden" / "all.jsonl",
+    )
     assert l2_rep["l2_baseline_fn_rate"] == 0.008368200836820083
 
     def _stub_run_kev(
@@ -801,7 +830,13 @@ def test_m3_b4_rejects_pii_and_secrets_before_any_report_write(
 ) -> None:
     pub_repo = _setup_synthetic_bench_repo(tmp_path, monkeypatch)
     l2_file = tmp_path / "l2-baseline-benchmark.json"
-    _write_valid_l2_file(l2_file, fn_count=20, hrp=100, n=220)
+    _write_valid_l2_file(
+        l2_file,
+        fn_count=20,
+        hrp=100,
+        n=220,
+        golden_path=pub_repo / "data" / "golden" / "all.jsonl",
+    )
 
     bad_email = "checkpoints/analyst" + "@example.com"
     bad_url = "https" + "://example.com/checkpoints/lora"
@@ -1065,7 +1100,14 @@ def test_run_offline_benchmark_public_5_wf_nodes_20_samples(
     monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
 
     l2_file = tmp_path / "l2-pub-20.json"
-    _write_valid_l2_file(l2_file, fn_count=2, hrp=10, n=20, l1_nodes=wf_l1)
+    _write_valid_l2_file(
+        l2_file,
+        fn_count=2,
+        hrp=10,
+        n=20,
+        l1_nodes=wf_l1,
+        golden_path=pub_repo / "data" / "golden" / "all.jsonl",
+    )
 
     def _stub_run_kev(
         model_size: str,
@@ -1135,3 +1177,107 @@ def test_run_offline_benchmark_public_5_wf_nodes_20_samples(
         l2_baseline_path=l2_file,
     )
     assert errs == [], errs
+
+
+def test_run_offline_benchmark_rejects_mismatched_l2_golden_sha256_and_uses_overlay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    # 1. Negative test: forged L2 input_sha256 rejected before model startup
+    pub_repo = _setup_synthetic_bench_repo(tmp_path, monkeypatch)
+    bad_l2 = tmp_path / "bad-sha-l2.json"
+    _write_valid_l2_file(bad_l2, fn_count=20, hrp=100, n=220, input_sha256="b" * 64)
+
+    monkeypatch.setattr(runner_mod, "_resolve_asset_dir", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(
+        runner_mod,
+        "probe_offline_enforcement",
+        lambda *args, **kwargs: {
+            "mode": "sandbox_exec_and_lsof_audit",
+            "sandbox_exec_bin": "/usr/bin/sandbox-exec",
+            "lsof_bin": "/usr/sbin/lsof",
+            "strict_sb_path": tmp_path / "strict.sb",
+            "loopback_sb_path": tmp_path / "loopback.sb",
+            "sandbox_strict_laya": True,
+            "sandbox_loopback_kev": True,
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "run_kev_model",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("run_kev_model must not run when L2 SHA-256 mismatches golden")
+        ),
+    )
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        run_offline_benchmark(
+            repo_root=pub_repo,
+            report_mode="single_model",
+            model="kev-4b",
+            checkpoint_id="lora/kev-4b-r16-v1",
+            checkpoint_run=".scratch/lora-r16-v1",
+            l2_baseline_path=bad_l2,
+        )
+
+    # 2. Public fallback (data/public/val.jsonl + data/public/all.jsonl) and overlay resolution
+    fb_repo = tmp_path / "fallback_repo"
+    (fb_repo / "config").mkdir(parents=True)
+    (fb_repo / "data" / "public").mkdir(parents=True)
+    for cfg_name in ("nodes.json", "roots.json", "thresholds.json", "secret_patterns.txt"):
+        shutil.copy2(REPO_ROOT / "config" / cfg_name, fb_repo / "config" / cfg_name)
+    val_rows = _make_wf_samples("val", 10)
+    golden_rows = _make_wf_samples("golden", 20)
+    (fb_repo / "data" / "public" / "val.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in val_rows) + "\n",
+        encoding="utf-8",
+    )
+    pub_golden = fb_repo / "data" / "public" / "all.jsonl"
+    pub_golden.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in golden_rows) + "\n",
+        encoding="utf-8",
+    )
+    pub_l2 = tmp_path / "pub-l2.json"
+    _write_valid_l2_file(
+        pub_l2,
+        fn_count=2,
+        hrp=10,
+        n=20,
+        golden_path=pub_golden,
+    )
+    monkeypatch.setenv("KEVH_REPO_ROOT", str(fb_repo))
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    monkeypatch.setattr(
+        runner_mod,
+        "run_kev_model",
+        lambda model_size, sv, sg, **kw: {
+            "model": f"kev-{model_size}",
+            "backend": "kev-mlx-http",
+            "isolation_mode": "one_question_per_request",
+            "server_meta": {"run": ".scratch/pub-lora", "backend": "mlx", "device": "mps"},
+            "offline_proof": {
+                "enforcement": "sandbox_exec_loopback_and_lsof",
+                "sandbox_profile": "loopback_only",
+                "sandbox_enforced": True,
+                "lsof_checks_passed": 2,
+                "lsof_checks": [],
+                "outbound_sockets_detected": 0,
+            },
+            "val_records": _make_sample_records(list(sv), confidence=0.95, accuracy_ratio=0.95),
+            "golden_records": _make_sample_records(list(sg), confidence=0.95, accuracy_ratio=0.95),
+            "memory": {"peak_rss_mb": 300.0},
+        },
+    )
+    fb_report = run_offline_benchmark(
+        repo_root=fb_repo,
+        report_mode="single_model",
+        model="kev-4b",
+        checkpoint_id="lora/pub-fallback-v1",
+        checkpoint_run=".scratch/pub-lora",
+        l2_baseline_path=pub_l2,
+    )
+    assert fb_report["dataset"]["val_count"] == 10
+    assert fb_report["dataset"]["golden_count"] == 20
+    assert fb_report["l2_baseline_source"]["input_sha256"] == hashlib.sha256(pub_golden.read_bytes()).hexdigest()

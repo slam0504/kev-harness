@@ -1927,7 +1927,15 @@ def test_m3_single_model_verdict_contract5_and_threshold_lock() -> None:
 
 
 def test_m3_verify_benchmark_single_model_go_and_nogo_and_l2_crosscheck(tmp_path: Path) -> None:
-    l2_rep = _build_valid_l2_report(fn_count=12, high_risk_positive_count=200)
+    golden_file = tmp_path / "golden_497.jsonl"
+    _write_dummy_jsonl(golden_file, 497)
+    golden_sha = hashlib.sha256(golden_file.read_bytes()).hexdigest()
+
+    l2_rep = _build_valid_l2_report(
+        fn_count=12,
+        high_risk_positive_count=200,
+        input_sha256=golden_sha,
+    )
     l2_file = tmp_path / "l2-baseline-benchmark.json"
     l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1939,11 +1947,10 @@ def test_m3_verify_benchmark_single_model_go_and_nogo_and_l2_crosscheck(tmp_path
         l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
         verdict="GO",
         models_as_list=False,
+        l2_input_sha256=golden_sha,
     )
     rep_go_file = tmp_path / "single-go.json"
     rep_go_file.write_text(json.dumps(rep_go, ensure_ascii=False, indent=2), encoding="utf-8")
-    golden_file = tmp_path / "golden_497.jsonl"
-    _write_dummy_jsonl(golden_file, 497)
     proc_go = subprocess.run(
         [
             sys.executable,
@@ -1960,6 +1967,43 @@ def test_m3_verify_benchmark_single_model_go_and_nogo_and_l2_crosscheck(tmp_path
     )
     assert proc_go.returncode == 0, proc_go.stderr
 
+    # 1b. Regression: two reports both forging "0"*64 mutually agree, but MUST fail CLI against real golden SHA-256
+    forged_sha = "0" * 64
+    forged_l2 = _build_valid_l2_report(
+        fn_count=12,
+        high_risk_positive_count=200,
+        input_sha256=forged_sha,
+    )
+    forged_l2_file = tmp_path / "forged-l2.json"
+    forged_l2_file.write_text(json.dumps(forged_l2, ensure_ascii=False, indent=2), encoding="utf-8")
+    forged_rep = _build_synthetic_single_model_report(
+        ece_cal=0.04,
+        abstain_rate=0.20,
+        fn_rate=0.03,
+        l2_baseline_fn_rate=forged_l2["l2_baseline_fn_rate"],
+        verdict="GO",
+        models_as_list=False,
+        l2_input_sha256=forged_sha,
+    )
+    forged_rep_file = tmp_path / "forged-single-go.json"
+    forged_rep_file.write_text(json.dumps(forged_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    proc_forged = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_SCRIPT),
+            str(forged_rep_file),
+            "--l2-baseline",
+            str(forged_l2_file),
+            "--golden",
+            str(golden_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_forged.returncode == 1
+    assert "SHA-256" in proc_forged.stderr
+
     # 2. Valid single-model GO with models as 1-element list also passes
     rep_go_list = _build_synthetic_single_model_report(
         ece_cal=0.04,
@@ -1968,6 +2012,7 @@ def test_m3_verify_benchmark_single_model_go_and_nogo_and_l2_crosscheck(tmp_path
         l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
         verdict="GO",
         models_as_list=True,
+        l2_input_sha256=golden_sha,
     )
     errs_list = verify_report_dict(
         rep_go_list,
@@ -1985,6 +2030,7 @@ def test_m3_verify_benchmark_single_model_go_and_nogo_and_l2_crosscheck(tmp_path
         fn_rate=0.03,
         l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
         verdict="NO-GO",
+        l2_input_sha256=golden_sha,
     )
     errs_nogo = verify_report_dict(
         rep_nogo,
@@ -2401,7 +2447,11 @@ def test_m3_b3_single_model_non_terminating_rational_fn_and_abstain_boundaries(t
 
 
 def test_m3_b4_single_model_verifier_blocks_checkpoint_id_email_and_secrets(tmp_path: Path) -> None:
-    l2_rep = _build_valid_l2_report(fn_count=12, high_risk_positive_count=200)
+    golden_file = tmp_path / "golden_497.jsonl"
+    _write_dummy_jsonl(golden_file, 497)
+    golden_sha = hashlib.sha256(golden_file.read_bytes()).hexdigest()
+
+    l2_rep = _build_valid_l2_report(fn_count=12, high_risk_positive_count=200, input_sha256=golden_sha)
     l2_file = tmp_path / "l2-baseline-benchmark.json"
     l2_file.write_text(json.dumps(l2_rep, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -2416,6 +2466,7 @@ def test_m3_b4_single_model_verifier_blocks_checkpoint_id_email_and_secrets(tmp_
         l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
         verdict="NO-GO",
         checkpoint_id="checkpoints/kev-4b-lora-r16",
+        l2_input_sha256=golden_sha,
     )
     assert (
         verify_report_dict(
@@ -2437,6 +2488,7 @@ def test_m3_b4_single_model_verifier_blocks_checkpoint_id_email_and_secrets(tmp_
         l2_baseline_fn_rate=l2_rep["l2_baseline_fn_rate"],
         verdict="NO-GO",
         checkpoint_id=bad_ckpt,
+        l2_input_sha256=golden_sha,
     )
     errs = verify_report_dict(
         bad_rep,
@@ -2451,8 +2503,6 @@ def test_m3_b4_single_model_verifier_blocks_checkpoint_id_email_and_secrets(tmp_
     # CLI execution on serialized bad_rep also rejects with exit 1 and SEC003
     report_file = tmp_path / "bad_single_report.json"
     report_file.write_text(json.dumps(bad_rep, ensure_ascii=False, indent=2), encoding="utf-8")
-    golden_file = tmp_path / "golden_497.jsonl"
-    _write_dummy_jsonl(golden_file, 497)
     proc = subprocess.run(
         [
             sys.executable,

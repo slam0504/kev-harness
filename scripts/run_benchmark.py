@@ -14,7 +14,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from kevh import secrets  # noqa: E402
+from kevh import overlay, secrets  # noqa: E402
 from kevh.bench.runner import render_markdown_report, run_offline_benchmark  # noqa: E402
 
 
@@ -95,7 +95,38 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail closed if macOS sandbox-exec strict/loopback enforcement is unavailable.",
     )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting existing report files (by default, refuses to overwrite historical reports).",
+    )
     return parser
+
+
+def _find_private_root_from_input(raw_path: str | None, repo_root: Path) -> Path | None:
+    if not raw_path or not raw_path.strip():
+        return None
+    cand = Path(raw_path.strip()).expanduser()
+    repo_resolved = repo_root.resolve()
+    repo_private = (repo_resolved / ".private").resolve()
+    resolved = (cand if cand.is_absolute() else (repo_resolved / cand)).resolve()
+    if resolved == repo_private or resolved.is_relative_to(repo_private):
+        return repo_private
+    if cand.exists():
+        cwd_resolved = cand.resolve()
+        if cwd_resolved == repo_private or cwd_resolved.is_relative_to(repo_private):
+            return repo_private
+        if ".private" in cwd_resolved.parts:
+            idx = cwd_resolved.parts.index(".private")
+            return Path(*cwd_resolved.parts[: idx + 1]).resolve()
+    for check_path in (cand, resolved):
+        if ".private" in check_path.parts:
+            idx = check_path.parts.index(".private")
+            priv_cand = Path(*check_path.parts[: idx + 1])
+            if not priv_cand.is_absolute():
+                priv_cand = repo_resolved / priv_cand
+            return priv_cand.resolve()
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -140,18 +171,69 @@ def main(argv: Sequence[str] | None = None) -> int:
         "reports/phase1-lora-benchmark.md" if is_single else "reports/phase1-ece-benchmark.md"
     )
 
-    out_json = Path(args.out_json if args.out_json is not None else default_json)
+    pdir = overlay.private_dir(_REPO_ROOT)
+    input_priv_root = _find_private_root_from_input(
+        args.l2_baseline, _REPO_ROOT
+    ) or _find_private_root_from_input(args.checkpoint_run, _REPO_ROOT)
+    detected_priv_root = pdir if pdir is not None else input_priv_root
+    private_scope_active = detected_priv_root is not None
+    default_base = detected_priv_root if detected_priv_root is not None else _REPO_ROOT
+
+    out_json = (
+        Path(args.out_json).expanduser()
+        if args.out_json is not None
+        else (default_base / default_json)
+    )
     if not out_json.is_absolute():
         out_json = _REPO_ROOT / out_json
-    out_md = Path(args.out_md if args.out_md is not None else default_md)
+    out_md = (
+        Path(args.out_md).expanduser()
+        if args.out_md is not None
+        else (default_base / default_md)
+    )
     if not out_md.is_absolute():
         out_md = _REPO_ROOT / out_md
 
     rollback_out: Path | None = None
     if args.rollback_record:
-        rollback_out = Path(args.rollback_record)
+        rollback_out = Path(args.rollback_record).expanduser()
         if not rollback_out.is_absolute():
             rollback_out = _REPO_ROOT / rollback_out
+
+    if private_scope_active:
+        assert detected_priv_root is not None
+        public_reports_dir = (_REPO_ROOT / "reports").resolve()
+        priv_root_resolved = detected_priv_root.resolve()
+        for label, target_path in (
+            ("--out-json", out_json),
+            ("--out-md", out_md),
+            ("--rollback-record", rollback_out),
+        ):
+            if target_path is None:
+                continue
+            resolved_target = target_path.resolve()
+            if resolved_target.is_relative_to(public_reports_dir) and not resolved_target.is_relative_to(
+                priv_root_resolved
+            ):
+                print(
+                    f"[ERROR] Private mode forbids writing {label} to public reports/: {target_path}",
+                    file=sys.stderr,
+                )
+                return 1
+
+    if not args.overwrite:
+        for label, target_path in (
+            ("--out-json", out_json),
+            ("--out-md", out_md),
+            ("--rollback-record", rollback_out),
+        ):
+            if target_path is not None and (target_path.exists() or target_path.is_symlink()):
+                print(
+                    f"[ERROR] Refusing to overwrite existing report file ({label}={target_path}); "
+                    "specify a new output path (e.g. under .scratch/) or pass --overwrite.",
+                    file=sys.stderr,
+                )
+                return 1
 
     try:
         run_kwargs: dict[str, object] = {
