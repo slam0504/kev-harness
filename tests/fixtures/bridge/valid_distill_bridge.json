@@ -1,0 +1,122 @@
+{
+  "schema_version": "distill-bridge/1",
+  "bridge_metadata": {
+    "exported_at": "2026-12-28T05:00:00Z",
+    "source_repo": "mcts-dual-system",
+    "shadow_only": true,
+    "kevh_guard_enforced": true,
+    "record_count": 10
+  },
+  "records": [
+    {
+      "sample_id": "bridge-wf01-g1-01",
+      "group_id": "grp-alpha",
+      "node_id": "WF-01",
+      "task_type": "triage_route",
+      "input_prompt": "Classify workflow change request A covering template formatting.",
+      "target_action": "route_l1_fast_check",
+      "target_probability": 0.91,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-alpha-01"
+    },
+    {
+      "sample_id": "bridge-wf01-g1-02",
+      "group_id": "grp-alpha",
+      "node_id": "WF-01",
+      "task_type": "triage_route",
+      "input_prompt": "Classify workflow change request B adding helper script test.",
+      "target_action": "route_l1_unit_verify",
+      "target_probability": 0.87,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-alpha-01"
+    },
+    {
+      "sample_id": "bridge-wf03-g2-01",
+      "group_id": "grp-beta",
+      "node_id": "WF-03",
+      "task_type": "doc_budget_check",
+      "input_prompt": "Evaluate line count budget for reference manual section one.",
+      "target_action": "accept_within_budget",
+      "target_probability": 0.94,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-beta-01"
+    },
+    {
+      "sample_id": "bridge-wf03-g2-02",
+      "group_id": "grp-beta",
+      "node_id": "WF-03",
+      "task_type": "doc_budget_check",
+      "input_prompt": "Evaluate line count budget for reference manual section two.",
+      "target_action": "split_into_appendix",
+      "target_probability": 0.88,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-beta-02"
+    },
+    {
+      "sample_id": "bridge-wf08-g3-01",
+      "group_id": "grp-gamma",
+      "node_id": "WF-08",
+      "task_type": "neutrality_audit",
+      "input_prompt": "Inspect workflow prompt for vendor-specific command assumptions.",
+      "target_action": "rewrite_agent_neutral",
+      "target_probability": 0.86,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-gamma-01"
+    },
+    {
+      "sample_id": "bridge-wf08-g3-02",
+      "group_id": "grp-gamma",
+      "node_id": "WF-08",
+      "task_type": "neutrality_audit",
+      "input_prompt": "Inspect workflow prompt using standard portable POSIX shell syntax.",
+      "target_action": "confirm_agent_neutral",
+      "target_probability": 0.95,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-gamma-01"
+    },
+    {
+      "sample_id": "bridge-wf12-g4-01",
+      "group_id": "grp-delta",
+      "node_id": "WF-12",
+      "task_type": "plan_step_sizing",
+      "input_prompt": "Assess milestone step scope covering a single parser helper module.",
+      "target_action": "keep_single_step",
+      "target_probability": 0.89,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-delta-01"
+    },
+    {
+      "sample_id": "bridge-wf12-g4-02",
+      "group_id": "grp-delta",
+      "node_id": "WF-12",
+      "task_type": "plan_step_sizing",
+      "input_prompt": "Assess milestone step touching five unrelated subsystems simultaneously.",
+      "target_action": "decompose_into_substeps",
+      "target_probability": 0.92,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-delta-02"
+    },
+    {
+      "sample_id": "bridge-wf15-g5-01",
+      "group_id": "grp-epsilon",
+      "node_id": "WF-15",
+      "task_type": "retry_recovery",
+      "input_prompt": "Select recovery action after first deterministic fixture mismatch.",
+      "target_action": "inspect_diff_and_patch",
+      "target_probability": 0.9,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-epsilon-01"
+    },
+    {
+      "sample_id": "bridge-wf15-g5-02",
+      "group_id": "grp-epsilon",
+      "node_id": "WF-15",
+      "task_type": "retry_recovery",
+      "input_prompt": "Select recovery action after repeated circuit-breaker threshold breach.",
+      "target_action": "escalate_to_replan",
+      "target_probability": 0.93,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-epsilon-01"
+    }
+  ]
+}
