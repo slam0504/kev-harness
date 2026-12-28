@@ -1,0 +1,51 @@
+{
+  "description": "Deliberately overlapping train/eval fixture to verify zero-leakage guard rejects all overlap axes.",
+  "train": [
+    {
+      "sample_id": "leak-dup-sample-01",
+      "group_id": "grp-shared-leak",
+      "node_id": "WF-01",
+      "task_type": "triage_route",
+      "input_prompt": "Repeated prompt across train and eval splits.",
+      "target_action": "route_l1_fast_check",
+      "target_probability": 0.91,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-shared-leak"
+    },
+    {
+      "sample_id": "train-unique-02",
+      "group_id": "grp-train-only",
+      "node_id": "WF-03",
+      "task_type": "doc_budget_check",
+      "input_prompt": "Train-only budget evaluation scenario.",
+      "target_action": "accept_within_budget",
+      "target_probability": 0.89,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-train-only"
+    }
+  ],
+  "eval": [
+    {
+      "sample_id": "leak-dup-sample-01",
+      "group_id": "grp-shared-leak",
+      "node_id": "WF-01",
+      "task_type": "triage_route",
+      "input_prompt": "Repeated prompt across train and eval splits.",
+      "target_action": "route_l1_fast_check",
+      "target_probability": 0.91,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-shared-leak"
+    },
+    {
+      "sample_id": "eval-unique-02",
+      "group_id": "grp-eval-only",
+      "node_id": "WF-08",
+      "task_type": "neutrality_audit",
+      "input_prompt": "Eval-only neutrality inspection scenario.",
+      "target_action": "confirm_agent_neutral",
+      "target_probability": 0.93,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-eval-only"
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": "distill-bridge/1",
+  "bridge_metadata": {
+    "exported_at": "2026-12-28T05:00:00Z",
+    "source_repo": "mcts-dual-system",
+    "shadow_only": true,
+    "kevh_guard_enforced": false,
+    "record_count": 2
+  },
+  "records": [
+    {
+      "sample_id": "bridge-bad-l0-01",
+      "group_id": "grp-nonl1-alpha",
+      "node_id": "WF-02",
+      "task_type": "l0_gate_attempt",
+      "input_prompt": "Attempt to delegate L0 deterministic gate decision.",
+      "target_action": "forbidden_delegate",
+      "target_probability": 0.5,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-nonl1-01"
+    },
+    {
+      "sample_id": "bridge-ok-l1-02",
+      "group_id": "grp-nonl1-beta",
+      "node_id": "WF-01",
+      "task_type": "triage_route",
+      "input_prompt": "Classify clean L1 workflow triage candidate.",
+      "target_action": "route_l1_fast_check",
+      "target_probability": 0.9,
+      "shadow_only": true,
+      "source_trajectory_id": "traj-nonl1-02"
+    }
+  ]
+}
