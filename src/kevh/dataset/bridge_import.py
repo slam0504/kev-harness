@@ -63,7 +63,16 @@ _FORBIDDEN_PUBLIC_TOP_LEVEL_DIRS: frozenset[str] = frozenset(
         "public_sample",
         ".git",
         ".venv",
+        ".pytest_cache",
     }
+)
+
+_ZERO_LEAKAGE_REQUIRED_FIELDS: tuple[str, ...] = (
+    "sample_id",
+    "group_id",
+    "source_trajectory_id",
+    "input_prompt",
+    "target_action",
 )
 
 _TOKEN_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -338,14 +347,72 @@ def _normalize_prompt_action(record: Mapping[str, Any]) -> tuple[str, str] | Non
     return (norm_prompt, norm_action)
 
 
+def _validate_split_records_for_leakage(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    split_name: str,
+) -> list[str]:
+    if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
+        return [f"{split_name}:not_a_sequence"]
+
+    issues: list[str] = []
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, Mapping):
+            issues.append(f"{split_name}[{idx}]:not_a_mapping")
+            continue
+        missing = [
+            field
+            for field in _ZERO_LEAKAGE_REQUIRED_FIELDS
+            if not isinstance(rec.get(field), str) or not rec.get(field).strip()
+        ]
+        if missing:
+            issues.append(f"{split_name}[{idx}]:missing({','.join(missing)})")
+    return issues
+
+
 def verify_split_zero_leakage(
     train_records: Sequence[Mapping[str, Any]],
     eval_records: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Verify non-empty train/eval splits with zero overlap on 4 leakage axes."""
-    train_count = len(train_records)
-    eval_count = len(eval_records)
+    missing_issues = _validate_split_records_for_leakage(
+        train_records, split_name="train"
+    ) + _validate_split_records_for_leakage(eval_records, split_name="eval")
+
+    train_count = (
+        len(train_records)
+        if isinstance(train_records, Sequence)
+        and not isinstance(train_records, (str, bytes))
+        else 0
+    )
+    eval_count = (
+        len(eval_records)
+        if isinstance(eval_records, Sequence)
+        and not isinstance(eval_records, (str, bytes))
+        else 0
+    )
     non_empty = train_count > 0 and eval_count > 0
+
+    if missing_issues:
+        preview = "; ".join(missing_issues[:5])
+        if len(missing_issues) > 5:
+            preview += f"; +{len(missing_issues) - 5} more"
+        return {
+            "split_zero_leakage": False,
+            "ok": False,
+            "train_count": train_count,
+            "eval_count": eval_count,
+            "non_empty": non_empty,
+            "sample_id_overlap_count": 0,
+            "sample_id_overlaps": [],
+            "group_id_overlap_count": 0,
+            "group_id_overlaps": [],
+            "source_trajectory_id_overlap_count": 0,
+            "source_trajectory_id_overlaps": [],
+            "prompt_action_overlap_count": 0,
+            "prompt_action_overlaps": [],
+            "reason": f"missing_required_fields ({preview})",
+        }
 
     train_sample_ids: set[str] = set()
     eval_sample_ids: set[str] = set()
@@ -679,6 +746,35 @@ def _resolve_repo_root(repo_root: Path | str | None = None) -> Path:
     return registry.find_repo_root()
 
 
+def _validate_private_root_location(pdir_real: Path, repo_real: Path) -> None:
+    """Reject repo root, ancestors of repo root, public directories, and non-private repo paths."""
+    if pdir_real == repo_real or repo_real.is_relative_to(pdir_real):
+        raise PrivateIsolationError(
+            "Private overlay directory must not be the repository root or its ancestor."
+        )
+    if _is_forbidden_tmp_posix(pdir_real.as_posix()):
+        raise PrivateIsolationError(
+            "Resolved private overlay directory escapes into /tmp or /private/tmp."
+        )
+    if pdir_real.is_relative_to(repo_real):
+        rel_pdir = pdir_real.relative_to(repo_real)
+        if any(part in _FORBIDDEN_PUBLIC_TOP_LEVEL_DIRS for part in rel_pdir.parts):
+            raise PrivateIsolationError(
+                f"Private overlay directory must not reside in a public repository directory: {rel_pdir.as_posix()!r}"
+            )
+        is_default_private = rel_pdir.parts == (overlay.DEFAULT_PRIVATE_DIR_NAME,)
+        is_scratch_private = (
+            len(rel_pdir.parts) >= 2
+            and rel_pdir.parts[0] == ".scratch"
+            and rel_pdir.parts[-1] == overlay.DEFAULT_PRIVATE_DIR_NAME
+        )
+        if not (is_default_private or is_scratch_private):
+            raise PrivateIsolationError(
+                "Private overlay directory inside repository root must be .private or "
+                f".scratch/.../.private, got {rel_pdir.as_posix()!r}"
+            )
+
+
 def _require_safe_private_dir(base_root: Path) -> Path:
     """Resolve active private overlay dir and fail closed on forced-public/missing/tmp/symlink."""
     if overlay.is_forced_public_mode():
@@ -726,10 +822,8 @@ def _require_safe_private_dir(base_root: Path) -> Path:
             "Private overlay directory must not reside inside /tmp or /private/tmp."
         )
     pdir_real = Path(os.path.realpath(str(pdir)))
-    if _is_forbidden_tmp_posix(pdir_real.as_posix()):
-        raise PrivateIsolationError(
-            "Resolved private overlay directory escapes into /tmp or /private/tmp."
-        )
+    repo_real = Path(os.path.realpath(str(base_root)))
+    _validate_private_root_location(pdir_real, repo_real)
     return pdir_real
 
 
@@ -780,15 +874,18 @@ def resolve_private_output_dir(
         rel_inside = resolved_target.relative_to(pdir_real)
     else:
         rel_path = overlay._validate_relative_path(candidate)
+        top_segment = rel_path.parts[0]
+        if top_segment in _FORBIDDEN_PUBLIC_TOP_LEVEL_DIRS:
+            raise PrivateIsolationError(
+                f"Relative output_dir targets forbidden public directory: {raw!r}"
+            )
         repo_lex_target = Path(os.path.abspath(str(repo_real / rel_path)))
         if repo_lex_target.is_relative_to(pdir_real) and repo_lex_target != pdir_real:
             _assert_no_symlinks_under(repo_real, repo_real / rel_path, label="output_dir")
             rel_inside = repo_lex_target.relative_to(pdir_real)
         else:
-            top_segment = rel_path.parts[0]
             if (
-                top_segment in _FORBIDDEN_PUBLIC_TOP_LEVEL_DIRS
-                or top_segment == overlay.DEFAULT_PRIVATE_DIR_NAME
+                top_segment == overlay.DEFAULT_PRIVATE_DIR_NAME
                 or os.path.lexists(str(repo_real / top_segment))
                 or os.path.lexists(str(repo_real / rel_path))
             ):
@@ -813,11 +910,27 @@ def resolve_private_output_dir(
         raise PrivateIsolationError("Resolved output_dir escapes into temporary root.")
     if final_real == pdir_real or not final_real.is_relative_to(pdir_real):
         raise PrivateIsolationError("Resolved output_dir escapes private directory.")
-    if final_real == repo_real or (
-        final_real.is_relative_to(repo_real)
-        and not final_real.is_relative_to(pdir_real)
-    ):
-        raise PrivateIsolationError("Resolved output_dir targets public repository tree.")
+    if final_real == repo_real or repo_real.is_relative_to(final_real):
+        raise PrivateIsolationError("Resolved output_dir targets repository root.")
+    if final_real.is_relative_to(repo_real):
+        rel_final = final_real.relative_to(repo_real)
+        if any(part in _FORBIDDEN_PUBLIC_TOP_LEVEL_DIRS for part in rel_final.parts):
+            raise PrivateIsolationError(
+                f"Resolved output_dir targets public repository directory: {rel_final.as_posix()!r}"
+            )
+        is_inside_default_private = (
+            len(rel_final.parts) >= 2
+            and rel_final.parts[0] == overlay.DEFAULT_PRIVATE_DIR_NAME
+        )
+        is_inside_scratch_private = (
+            len(rel_final.parts) >= 3
+            and rel_final.parts[0] == ".scratch"
+            and overlay.DEFAULT_PRIVATE_DIR_NAME in rel_final.parts[1:-1]
+        )
+        if not (is_inside_default_private or is_inside_scratch_private):
+            raise PrivateIsolationError(
+                "Resolved output_dir inside repository root must stay under .private or .scratch/.../.private."
+            )
     return final_real
 
 

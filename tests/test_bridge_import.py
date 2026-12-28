@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -69,12 +70,29 @@ def _run_bridge_cli(
     )
 
 
-def _snapshot_tree(root: Path) -> list[tuple[str, int, int]]:
-    entries: list[tuple[str, int, int]] = []
+def _snapshot_tree(root: Path) -> list[tuple[str, int, int, str]]:
+    entries: list[tuple[str, int, int, str]] = []
     for path in sorted(root.rglob("*")):
         st = path.lstat()
-        entries.append((str(path.relative_to(root)), st.st_size, st.st_mtime_ns))
+        digest = (
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            if path.is_file() and not path.is_symlink()
+            else ""
+        )
+        entries.append((str(path.relative_to(root)), st.st_size, st.st_mtime_ns, digest))
     return entries
+
+
+def _snapshot_repo_readonly_state(repo_root: Path) -> tuple[str, list[str]]:
+    proc = subprocess.run(
+        ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    top_entries = sorted(p.name for p in repo_root.iterdir())
+    return proc.stdout, top_entries
 
 
 def _locate_mcts_root(repo_root: Path) -> Path:
@@ -295,6 +313,51 @@ def test_verify_split_zero_leakage_catches_prompt_action_overlap() -> None:
     assert report["prompt_action_overlap_count"] == 1
 
 
+def test_verify_split_zero_leakage_missing_required_fields_fails_closed() -> None:
+    empty_records_report = bridge_import.verify_split_zero_leakage([{}], [{}])
+    assert empty_records_report["split_zero_leakage"] is False
+    assert empty_records_report["ok"] is False
+    assert "missing_required_fields" in empty_records_report["reason"]
+
+    partial_train = [
+        {
+            "sample_id": "t-1",
+            "group_id": "g-train",
+            "source_trajectory_id": "traj-train",
+            "input_prompt": "Valid prompt",
+            # missing target_action
+        }
+    ]
+    valid_eval = [
+        {
+            "sample_id": "e-1",
+            "group_id": "g-eval",
+            "source_trajectory_id": "traj-eval",
+            "input_prompt": "Eval prompt",
+            "target_action": "eval_action",
+        }
+    ]
+    partial_report = bridge_import.verify_split_zero_leakage(partial_train, valid_eval)
+    assert partial_report["split_zero_leakage"] is False
+    assert partial_report["ok"] is False
+    assert "missing_required_fields" in partial_report["reason"]
+    assert "target_action" in partial_report["reason"]
+
+    whitespace_eval = [
+        {
+            "sample_id": "e-1",
+            "group_id": "   ",
+            "source_trajectory_id": "traj-eval",
+            "input_prompt": "Eval prompt",
+            "target_action": "eval_action",
+        }
+    ]
+    ws_report = bridge_import.verify_split_zero_leakage(valid_eval, whitespace_eval)
+    assert ws_report["split_zero_leakage"] is False
+    assert ws_report["ok"] is False
+    assert "missing_required_fields" in ws_report["reason"]
+
+
 # ---------------------------------------------------------------------------
 # 3. Empty / single-group fail-closed behavior (zero writes)
 # ---------------------------------------------------------------------------
@@ -508,6 +571,60 @@ def test_private_isolation_blocks_forced_public_public_paths_tmp_and_symlinks(
     assert not list(escape_target.iterdir())
 
 
+def test_private_dir_env_rejects_repo_root_and_public_dirs(
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    valid_path = _FIXTURES_DIR / "valid_distill_bridge.json"
+    src_before = _snapshot_tree(repo_root / "src")
+    repo_before = _snapshot_repo_readonly_state(repo_root)
+
+    forbidden_private_roots = [
+        repo_root,
+        repo_root / "src",
+        repo_root / "tests",
+        repo_root / "data",
+        repo_root / "docs",
+        repo_root / "config",
+        repo_root / "scripts",
+        repo_root / "reports",
+        repo_root.parent,
+    ]
+
+    for bad_root in forbidden_private_roots:
+        monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", str(bad_root))
+        probe_target = bad_root / "m13_probe_never_written"
+
+        with pytest.raises(bridge_import.PrivateIsolationError):
+            bridge_import.resolve_private_output_dir(probe_target, repo_root=repo_root)
+        with pytest.raises(bridge_import.PrivateIsolationError):
+            bridge_import.resolve_private_output_dir(
+                "m13_rel_probe_never_written",
+                repo_root=repo_root,
+            )
+        assert not probe_target.exists()
+        assert not (repo_root / "m13_rel_probe_never_written").exists()
+
+        cli_abs = _run_bridge_cli(
+            ["--input", str(valid_path), "--output-dir", str(probe_target)],
+            repo_root=repo_root,
+            env_overrides={"KEV_HARNESS_PRIVATE_DIR": str(bad_root)},
+        )
+        assert cli_abs.returncode == 1
+        assert not probe_target.exists()
+
+        cli_rel = _run_bridge_cli(
+            ["--input", str(valid_path), "--output-dir", "m13_rel_probe_never_written"],
+            repo_root=repo_root,
+            env_overrides={"KEV_HARNESS_PRIVATE_DIR": str(bad_root)},
+        )
+        assert cli_rel.returncode == 1
+        assert not (repo_root / "m13_rel_probe_never_written").exists()
+
+    assert _snapshot_tree(repo_root / "src") == src_before
+    assert _snapshot_repo_readonly_state(repo_root) == repo_before
+
+
 # ---------------------------------------------------------------------------
 # 6. --status --json (read-only, zero path leaks, platform check)
 # ---------------------------------------------------------------------------
@@ -518,14 +635,14 @@ def test_status_json_readonly_no_path_leak_and_platform_check(
     scratch_sandbox: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    before = _snapshot_tree(scratch_sandbox)
+    repo_before = _snapshot_repo_readonly_state(repo_root)
     proc = _run_bridge_cli(
         ["--status", "--json"],
         repo_root=repo_root,
         env_overrides={"KEV_HARNESS_PRIVATE_DIR": ""},
     )
-    after = _snapshot_tree(scratch_sandbox)
-    assert before == after
+    repo_after = _snapshot_repo_readonly_state(repo_root)
+    assert repo_before == repo_after
     assert proc.returncode == 0, proc.stderr
 
     payload = json.loads(proc.stdout)
@@ -555,7 +672,7 @@ def test_status_json_readonly_no_path_leak_and_platform_check(
     assert "Darwin/arm64" in sim_status["platform"]["reason"]
 
 
-def test_status_json_verifies_valid_and_leaky_split_dirs(
+def test_status_json_verifies_valid_leaky_and_missing_field_split_dirs(
     repo_root: Path,
     scratch_sandbox: Path,
 ) -> None:
@@ -577,11 +694,15 @@ def test_status_json_verifies_valid_and_leaky_split_dirs(
     )
     assert imp.returncode == 0, imp.stderr
 
+    valid_before = _snapshot_tree(valid_split_dir)
+    repo_before_valid = _snapshot_repo_readonly_state(repo_root)
     ok_status = _run_bridge_cli(
         ["--status", "--json", "--split-dir", str(valid_split_dir)],
         repo_root=repo_root,
         env_overrides={"KEV_HARNESS_PRIVATE_DIR": str(private_root)},
     )
+    assert _snapshot_tree(valid_split_dir) == valid_before
+    assert _snapshot_repo_readonly_state(repo_root) == repo_before_valid
     assert ok_status.returncode == 0, ok_status.stderr
     ok_payload = json.loads(ok_status.stdout)
     assert ok_payload["private_dir_available"] is True
@@ -599,19 +720,45 @@ def test_status_json_verifies_valid_and_leaky_split_dirs(
         "\n".join(json.dumps(r) for r in fixture["eval"]) + "\n", encoding="utf-8"
     )
 
-    before = _snapshot_tree(leaky_dir)
+    leaky_before = _snapshot_tree(leaky_dir)
+    repo_before_leaky = _snapshot_repo_readonly_state(repo_root)
     bad_status = _run_bridge_cli(
         ["--status", "--json", "--split-dir", str(leaky_dir)],
         repo_root=repo_root,
         env_overrides={"KEV_HARNESS_PRIVATE_DIR": ""},
     )
-    after = _snapshot_tree(leaky_dir)
-    assert before == after
+    assert _snapshot_tree(leaky_dir) == leaky_before
+    assert _snapshot_repo_readonly_state(repo_root) == repo_before_leaky
     assert bad_status.returncode == 1
     bad_payload = json.loads(bad_status.stdout)
     assert bad_payload["split_status"]["checked"] is True
     assert bad_payload["split_status"]["split_zero_leakage"] is False
     assert ("/" + "Users/") not in bad_status.stdout
+
+    # Build missing-required-fields split dir (must fail-closed with exit 1)
+    missing_dir = scratch_sandbox / "missing_fields_split"
+    missing_dir.mkdir()
+    (missing_dir / "train.jsonl").write_text("{}\n", encoding="utf-8")
+    (missing_dir / "eval.jsonl").write_text(
+        json.dumps({"sample_id": "only-id"}) + "\n", encoding="utf-8"
+    )
+
+    missing_before = _snapshot_tree(missing_dir)
+    repo_before_missing = _snapshot_repo_readonly_state(repo_root)
+    missing_status = _run_bridge_cli(
+        ["--status", "--json", "--split-dir", str(missing_dir)],
+        repo_root=repo_root,
+        env_overrides={"KEV_HARNESS_PRIVATE_DIR": ""},
+    )
+    assert _snapshot_tree(missing_dir) == missing_before
+    assert _snapshot_repo_readonly_state(repo_root) == repo_before_missing
+    assert missing_status.returncode == 1
+    missing_payload = json.loads(missing_status.stdout)
+    assert missing_payload["split_status"]["checked"] is True
+    assert missing_payload["split_status"]["split_zero_leakage"] is False
+    assert missing_payload["split_status"]["ok"] is False
+    assert "missing_required_fields" in missing_payload["split_status"]["reason"]
+    assert ("/" + "Users/") not in missing_status.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -619,10 +766,38 @@ def test_status_json_verifies_valid_and_leaky_split_dirs(
 # ---------------------------------------------------------------------------
 
 
+def _require_apple_silicon_or_skip() -> dict[str, object]:
+    info = bridge_import.check_platform_support()
+    if not info["supported"]:
+        pytest.skip(f"kev-harness requires macOS Apple Silicon: {info['reason']}")
+    return info
+
+
+def test_cross_repo_integration_skips_explicitly_on_unsupported_platform(
+    repo_root: Path,
+    scratch_sandbox: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+
+    with pytest.raises(pytest.skip.Exception) as exc_info:
+        test_cross_repo_m12_export_kevh_to_m13_bridge_import(
+            repo_root=repo_root,
+            scratch_sandbox=scratch_sandbox,
+        )
+
+    skip_msg = str(exc_info.value)
+    assert "kev-harness requires macOS Apple Silicon" in skip_msg
+    assert "Linux/x86_64" in skip_msg
+    assert "Darwin/arm64" in skip_msg
+
+
 def test_cross_repo_m12_export_kevh_to_m13_bridge_import(
     repo_root: Path,
     scratch_sandbox: Path,
 ) -> None:
+    _require_apple_silicon_or_skip()
     mcts_root = _locate_mcts_root(repo_root)
     private_root = scratch_sandbox / ".private"
     private_root.mkdir()
