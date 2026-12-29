@@ -8,6 +8,8 @@ from collections import defaultdict
 import hashlib
 import json
 from pathlib import Path
+import re
+import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -25,6 +27,19 @@ from kevh.dataset.sources import load_source_docs  # noqa: E402
 
 PUBLIC_WF_MODULES = (wf_01, wf_03, wf_08, wf_12, wf_15)
 PUBLIC_WF_IDS: tuple[str, ...] = tuple(m.NODE_ID for m in PUBLIC_WF_MODULES)
+SOURCE_PIN_FILENAME = "source_pin.json"
+EXPECTED_PUBLIC_WORKFLOW_ALIAS = "workflow"
+_COMMIT_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_PIN_SOURCE_REF_RE = re.compile(r"^@([A-Za-z0-9_-]+)/([A-Za-z0-9_./\u4e00-\u9fff-]+)$")
+_UNIX_ABS_PATH_RE = re.compile(r"(/(?:Users|home|private|var|tmp|opt|Volumes)/[^\s'\":;,)}\]]+)")
+_WIN_ABS_PATH_RE = re.compile(r"([A-Za-z]:\\(?:Users|Temp|Windows)\\[^\s'\":;,)}\]]+)")
+_UNSET = object()
+_DRIFT_SPLIT_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("all", "all.jsonl", "golden"),
+    ("train", "train.jsonl", "train"),
+    ("val", "val.jsonl", "val"),
+)
 
 # Split-disjoint components, artifacts, and sentence styles so synthetic units stay well below
 # the 0.72 / 0.80 Jaccard similarity gates both intra-split and cross-split.
@@ -117,7 +132,7 @@ def _parse_jsonl(path: Path) -> list[dict[str, Any]]:
             continue
         obj = json.loads(stripped)
         if not isinstance(obj, dict):
-            raise ValueError(f"{path}:{line_no} is not a JSON object.")
+            raise ValueError(f"{path.name}:{line_no} is not a JSON object.")
         rows.append(obj)
     return rows
 
@@ -132,7 +147,7 @@ def _load_public_wf_nodes(base_root: Path) -> dict[str, dict[str, Any]]:
     }
     missing = [nid for nid in PUBLIC_WF_IDS if nid not in wf_nodes]
     if missing:
-        raise ValueError(f"Missing public WF L1 node(s) in {nodes_path}: {', '.join(missing)}")
+        raise ValueError(f"Missing public WF L1 node(s) in config/nodes.json: {', '.join(missing)}")
     return wf_nodes
 
 
@@ -699,12 +714,921 @@ def build_public_dataset(
     }
 
 
+_SAFE_PIN_SCAN_ERROR = "source_pin.json failed public boundary / secret scan."
+_SAFE_OUTPUT_BLOCKED_ERROR = "Output blocked: failed public boundary / secret scan."
+
+
+def _contains_local_path(text: str) -> bool:
+    return ("/" + "Users/") in text or ("\\" + "Users\\") in text or "~/" in text
+
+
+def _is_output_public_clean(
+    text: str,
+    *,
+    forbidden_terms: Sequence[str],
+    secret_patterns: Sequence[secrets.SecretPattern],
+) -> bool:
+    return (not _contains_local_path(text)) and wf_01.is_public_clean(
+        text,
+        forbidden_terms=forbidden_terms,
+        secret_patterns=secret_patterns,
+    )
+
+
+def _blocked_public_output_summary(mode: str) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "mode": mode,
+        "ok": False,
+        "public_clean": False,
+        "errors": [_SAFE_OUTPUT_BLOCKED_ERROR],
+        "files_modified": [],
+    }
+
+
+def _emit_gated_public_output(
+    *,
+    result: Mapping[str, Any],
+    mode: str,
+    as_json: bool,
+    stdout_lines: Sequence[str],
+    stderr_lines: Sequence[str],
+    forbidden_terms: Sequence[str],
+    secret_patterns: Sequence[secrets.SecretPattern],
+) -> bool:
+    """Single-point output gate for public check/drift CLI modes. Returns False when blocked."""
+    serialized_json = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
+    rendered_text = "\n".join((*stdout_lines, *stderr_lines))
+    clean = _is_output_public_clean(
+        serialized_json,
+        forbidden_terms=forbidden_terms,
+        secret_patterns=secret_patterns,
+    ) and _is_output_public_clean(
+        rendered_text,
+        forbidden_terms=forbidden_terms,
+        secret_patterns=secret_patterns,
+    )
+    if not clean:
+        if as_json:
+            print(
+                json.dumps(
+                    _blocked_public_output_summary(mode),
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"[ERROR] {_SAFE_OUTPUT_BLOCKED_ERROR}", file=sys.stderr)
+        return False
+    if as_json:
+        print(serialized_json)
+    else:
+        for line in stdout_lines:
+            print(line)
+        for line in stderr_lines:
+            print(line, file=sys.stderr)
+    return True
+
+
+def _display_public_dir(target_dir: Path, *, base_root: Path) -> str:
+    resolved_target = target_dir.resolve()
+    resolved_base = base_root.resolve()
+    try:
+        rel = resolved_target.relative_to(resolved_base)
+        return rel.as_posix() or "."
+    except ValueError:
+        return resolved_target.name or "<redacted-dir>"
+
+
+def _redact_local_paths(text: str, *, extra_paths: Sequence[Path | None] = ()) -> str:
+    out = text
+    candidates: list[str] = []
+    for raw_path in extra_paths:
+        if raw_path is None:
+            continue
+        for item in (str(raw_path.resolve()), str(raw_path)):
+            if len(item) > 1 and item.startswith(("/", "\\")) and item not in candidates:
+                candidates.append(item)
+            elif len(item) > 3 and len(item) >= 2 and item[1:2] == ":" and item not in candidates:
+                candidates.append(item)
+    for prefix in sorted(candidates, key=len, reverse=True):
+        out = out.replace(prefix, "<redacted-path>")
+    out = _UNIX_ABS_PATH_RE.sub("<redacted-path>", out)
+    out = _WIN_ABS_PATH_RE.sub("<redacted-path>", out)
+    out = out.replace("~/", "<home>/")
+    return out
+
+
+def _redact_result(value: Any, *, extra_paths: Sequence[Path | None] = ()) -> Any:
+    if isinstance(value, str):
+        return _redact_local_paths(value, extra_paths=extra_paths)
+    if isinstance(value, list):
+        return [_redact_result(item, extra_paths=extra_paths) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _redact_result(v, extra_paths=extra_paths) for k, v in value.items()}
+    return value
+
+
+def _validate_git_rel_path(rel_path: str) -> str:
+    if (
+        not isinstance(rel_path, str)
+        or not rel_path
+        or "\x00" in rel_path
+        or rel_path.startswith(("/", "-"))
+        or "\\" in rel_path
+        or "//" in rel_path
+    ):
+        raise ValueError(f"Invalid relative source path: {rel_path!r}")
+    parts = rel_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Relative source path contains forbidden segment: {rel_path!r}")
+    return rel_path
+
+
+def validate_source_pin(
+    pin_data: Any,
+    *,
+    required_source_refs: Sequence[str] = (),
+    forbidden_terms: Sequence[str] = (),
+    secret_patterns: Sequence[secrets.SecretPattern] = (),
+) -> list[str]:
+    """Pure validation guard for data/public/source_pin.json (no I/O, subprocess, or env)."""
+    if not isinstance(pin_data, Mapping):
+        return ["source_pin.json must be a JSON object."]
+
+    try:
+        serialized = json.dumps(pin_data, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return [_SAFE_PIN_SCAN_ERROR]
+    if not _is_output_public_clean(
+        serialized,
+        forbidden_terms=forbidden_terms,
+        secret_patterns=secret_patterns,
+    ):
+        return [_SAFE_PIN_SCAN_ERROR]
+
+    errors: list[str] = []
+    schema_version = pin_data.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
+        errors.append("source_pin.json schema_version must be integer 1.")
+    if pin_data.get("mode") != "public":
+        errors.append("source_pin.json mode must be 'public'.")
+    if pin_data.get("provenance_mode") != "sanitized":
+        errors.append("source_pin.json provenance_mode must be 'sanitized'.")
+
+    workflow_commit = pin_data.get("workflow_commit")
+    if not isinstance(workflow_commit, str) or not _COMMIT_HEX40_RE.match(workflow_commit):
+        errors.append("source_pin.json workflow_commit must be a 40-char lowercase hex git SHA.")
+
+    sources = pin_data.get("sources")
+    if not isinstance(sources, Mapping) or not sources:
+        errors.append("source_pin.json sources must be a non-empty object mapping source_ref to sha256.")
+    else:
+        for ref, digest in sorted(sources.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(ref, str):
+                errors.append("source_pin.json source key must be a string.")
+                continue
+            match = _PIN_SOURCE_REF_RE.match(ref)
+            if match is None:
+                errors.append("source_pin.json contains invalid source_ref format.")
+                continue
+            alias, rel_path = match.group(1), match.group(2)
+            if alias != EXPECTED_PUBLIC_WORKFLOW_ALIAS:
+                errors.append("source_pin.json contains unsupported source alias.")
+            try:
+                _validate_git_rel_path(rel_path)
+            except ValueError:
+                errors.append("source_pin.json contains invalid relative source path.")
+            if not isinstance(digest, str) or not _SHA256_HEX64_RE.match(digest):
+                errors.append("source_pin.json contains invalid sha256 digest.")
+
+        for req_ref in sorted(set(required_source_refs)):
+            if req_ref not in sources:
+                errors.append("source_pin.json is missing a required source_ref.")
+
+    return errors
+
+
+def verify_pinned_source_hashes(
+    pin_sources: Mapping[str, str],
+    sanitized_hashes: Mapping[str, str],
+    *,
+    disk_source_hashes: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Pure guard verifying pinned sanitized source hashes against git-pinned and on-disk records."""
+    errors: list[str] = []
+    for ref, expected_sha in sorted(pin_sources.items()):
+        actual_sha = sanitized_hashes.get(ref)
+        if actual_sha is None:
+            errors.append(f"Missing pinned source content for {ref}.")
+        elif actual_sha != expected_sha:
+            errors.append(
+                f"Sanitized source_sha256 mismatch for {ref}: pin={expected_sha[:12]} != git={actual_sha[:12]}."
+            )
+    if disk_source_hashes is not None:
+        for ref, disk_sha in sorted(disk_source_hashes.items()):
+            pin_sha = pin_sources.get(ref)
+            if pin_sha is None:
+                errors.append(f"On-disk dataset references unpinned source_ref: {ref}.")
+            elif disk_sha != pin_sha:
+                errors.append(
+                    f"On-disk source_sha256 mismatch with source_pin for {ref}: "
+                    f"disk={disk_sha[:12]} != pin={pin_sha[:12]}."
+                )
+    return errors
+
+
+def compute_upstream_drift_report(
+    *,
+    disk_rows_by_split: Mapping[str, Sequence[Mapping[str, Any]]],
+    head_rows_by_split: Mapping[str, Sequence[Mapping[str, Any]]],
+    pinned_workflow_commit: str | None = None,
+    upstream_head_commit: str | None = None,
+    leakage_ok: bool = True,
+    public_clean: bool = True,
+) -> dict[str, Any]:
+    """Pure diff builder comparing disk public splits against upstream HEAD rows by sample_id."""
+    splits_summary: dict[str, Any] = {}
+    drift_detected = False
+
+    for split_key, filename, _split_name in _DRIFT_SPLIT_SPECS:
+        disk_by_id = {str(row["sample_id"]): row for row in disk_rows_by_split.get(split_key, ())}
+        head_by_id = {str(row["sample_id"]): row for row in head_rows_by_split.get(split_key, ())}
+        only_in_disk = sorted(set(disk_by_id) - set(head_by_id))
+        only_in_head = sorted(set(head_by_id) - set(disk_by_id))
+        common_ids = sorted(set(disk_by_id) & set(head_by_id))
+
+        content_diff_count = 0
+        state_diff_count = 0
+        sha_diff_count = 0
+        label_changes: list[dict[str, Any]] = []
+
+        for sample_id in common_ids:
+            disk_row = disk_by_id[sample_id]
+            head_row = head_by_id[sample_id]
+            if disk_row != head_row:
+                content_diff_count += 1
+            state_changed = disk_row.get("state") != head_row.get("state")
+            sha_changed = disk_row.get("source_sha256") != head_row.get("source_sha256")
+            if state_changed:
+                state_diff_count += 1
+            if sha_changed:
+                sha_diff_count += 1
+            disk_label = str(disk_row.get("expected_label", disk_row.get("label", "")))
+            head_label = str(head_row.get("expected_label", head_row.get("label", "")))
+            if disk_label != head_label:
+                label_changes.append(
+                    {
+                        "sample_id": sample_id,
+                        "node_id": str(disk_row.get("node_id", head_row.get("node_id", ""))),
+                        "source_ref": str(disk_row.get("source_ref", head_row.get("source_ref", ""))),
+                        "disk_expected_label": disk_label,
+                        "head_expected_label": head_label,
+                        "disk_rule_id": str(disk_row.get("rule_id", "")),
+                        "head_rule_id": str(head_row.get("rule_id", "")),
+                        "state_changed": state_changed,
+                        "source_sha256_changed": sha_changed,
+                        "review_action": "human_review_required",
+                    }
+                )
+
+        split_drifted = bool(
+            only_in_disk
+            or only_in_head
+            or content_diff_count
+            or state_diff_count
+            or sha_diff_count
+            or label_changes
+        )
+        if split_drifted:
+            drift_detected = True
+
+        splits_summary[split_key] = {
+            "file": filename,
+            "disk_count": len(disk_by_id),
+            "head_count": len(head_by_id),
+            "only_in_disk": only_in_disk,
+            "only_in_head": only_in_head,
+            "content_diff_count": content_diff_count,
+            "state_diff_count": state_diff_count,
+            "source_sha256_diff_count": sha_diff_count,
+            "expected_label_diff_count": len(label_changes),
+            "label_changes": label_changes,
+        }
+
+    return {
+        "schema_version": 1,
+        "mode": "public-upstream-drift",
+        "ok": (not drift_detected) and bool(leakage_ok) and bool(public_clean),
+        "drift_detected": drift_detected,
+        "review_required": drift_detected,
+        "leakage_ok": bool(leakage_ok),
+        "public_clean": bool(public_clean),
+        "pinned_workflow_commit": pinned_workflow_commit,
+        "upstream_head_commit": upstream_head_commit,
+        "files_modified": [],
+        "splits": splits_summary,
+    }
+
+
+def _resolve_workflow_root(
+    base_root: Path,
+    root_overrides: Mapping[str, Path] | None = None,
+) -> Path:
+    if root_overrides is not None and EXPECTED_PUBLIC_WORKFLOW_ALIAS in root_overrides:
+        return Path(root_overrides[EXPECTED_PUBLIC_WORKFLOW_ALIAS]).expanduser().resolve()
+    return registry.resolve_root(EXPECTED_PUBLIC_WORKFLOW_ALIAS, repo_root=base_root)
+
+
+def _verify_git_commit_available(git_root: Path, commit: str) -> str | None:
+    if not git_root.is_dir():
+        return "Pinned workflow source repository is unavailable."
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(git_root), "--no-optional-locks", "cat-file", "-t", commit],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return "Unable to execute git to verify pinned workflow commit."
+    if proc.returncode != 0 or proc.stdout.strip() != "commit":
+        return f"Pinned workflow_commit not found in git history: {commit}"
+    return None
+
+
+def _resolve_git_head_commit(git_root: Path) -> str | None:
+    """Resolve and lock HEAD^{commit} only when git_root itself is a git repository root."""
+    if not git_root.is_dir():
+        return None
+    resolved_root = git_root.resolve()
+    try:
+        top_proc = subprocess.run(
+            ["git", "-C", str(resolved_root), "--no-optional-locks", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if top_proc.returncode == 0 and Path(top_proc.stdout.strip()).resolve() == resolved_root:
+            is_repo_root = True
+        else:
+            bare_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(resolved_root),
+                    "--no-optional-locks",
+                    "rev-parse",
+                    "--is-bare-repository",
+                    "--absolute-git-dir",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            bare_lines = bare_proc.stdout.splitlines()
+            is_repo_root = (
+                bare_proc.returncode == 0
+                and len(bare_lines) >= 2
+                and bare_lines[0].strip() == "true"
+                and Path(bare_lines[1].strip()).resolve() == resolved_root
+            )
+        if not is_repo_root:
+            return None
+        proc = subprocess.run(
+            ["git", "-C", str(resolved_root), "--no-optional-locks", "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    head = proc.stdout.strip()
+    if proc.returncode == 0 and _COMMIT_HEX40_RE.match(head):
+        return head
+    return None
+
+
+def _read_git_head_commit(git_root: Path) -> str:
+    return _resolve_git_head_commit(git_root) or "unknown"
+
+
+def _read_pinned_git_blob(git_root: Path, commit: str, rel_path: str) -> tuple[str, str]:
+    clean_rel = _validate_git_rel_path(rel_path)
+    proc = subprocess.run(
+        ["git", "-C", str(git_root), "--no-optional-locks", "show", f"{commit}:{clean_rel}"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise FileNotFoundError(f"Pinned source missing at {commit[:12]}:{clean_rel}")
+    raw_bytes = proc.stdout
+    return raw_bytes.decode("utf-8", errors="replace"), hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _collect_disk_source_hashes(
+    disk_rows_by_file: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> tuple[dict[str, str], list[str]]:
+    hashes: dict[str, str] = {}
+    errors: list[str] = []
+    for _split_key, filename, _split_name in _DRIFT_SPLIT_SPECS:
+        for row in disk_rows_by_file.get(filename, ()):
+            ref = str(row.get("source_ref", ""))
+            sha = str(row.get("source_sha256", ""))
+            if ref in hashes and hashes[ref] != sha:
+                errors.append(f"Inconsistent on-disk source_sha256 for {ref}.")
+            else:
+                hashes[ref] = sha
+    return hashes, errors
+
+
+def _extract_public_samples_from_git_commit(
+    *,
+    workflow_root: Path,
+    workflow_commit: str,
+    l1_nodes_by_id: Mapping[str, Mapping[str, Any]],
+    forbidden_terms: Sequence[str],
+    secret_patterns: Sequence[secrets.SecretPattern],
+    error_context: str = "pinned source",
+) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], list[str]]:
+    errors: list[str] = []
+    commit_err = _verify_git_commit_available(workflow_root, workflow_commit)
+    if commit_err is not None:
+        return [], {}, {}, [commit_err]
+
+    all_samples: list[dict[str, Any]] = []
+    node_provenance: dict[str, str] = {}
+    sanitized_hashes: dict[str, str] = {}
+    loaded_raw_docs: dict[str, tuple[str, str]] = {}
+
+    for module in PUBLIC_WF_MODULES:
+        node_id = module.NODE_ID
+        node_meta = l1_nodes_by_id[node_id]
+        raw_docs: list[SourceDoc] = []
+        for alias, rel_path, split in module.SOURCE_SPECS:
+            if alias != EXPECTED_PUBLIC_WORKFLOW_ALIAS:
+                errors.append(f"{node_id}: unsupported non-workflow alias {alias!r} in {error_context} mode.")
+                continue
+            ref = f"@{alias}/{rel_path}"
+            if ref not in loaded_raw_docs:
+                try:
+                    loaded_raw_docs[ref] = _read_pinned_git_blob(workflow_root, workflow_commit, rel_path)
+                except (FileNotFoundError, ValueError) as exc:
+                    errors.append(_redact_local_paths(str(exc), extra_paths=(workflow_root,)))
+                    continue
+                except OSError:
+                    errors.append(f"{node_id}: unable to read {error_context} blob at {workflow_commit[:12]}.")
+                    continue
+            raw_text, raw_sha = loaded_raw_docs[ref]
+            raw_doc = SourceDoc(
+                alias=alias,
+                rel_path=rel_path,
+                source_ref=ref,
+                source_sha256=raw_sha,
+                split=split,
+                text=raw_text,
+                lines=tuple(raw_text.splitlines()),
+            )
+            san_doc = wf_01.sanitize_public_doc(
+                raw_doc,
+                forbidden_terms=forbidden_terms,
+                secret_patterns=secret_patterns,
+            )
+            sanitized_hashes[ref] = san_doc.source_sha256
+            raw_docs.append(raw_doc)
+
+        if len(raw_docs) != len(module.SOURCE_SPECS):
+            continue
+        candidate_samples = module.extract(
+            raw_docs,
+            node_meta=node_meta,
+            secret_patterns=secret_patterns,
+            public_mode=True,
+        )
+        tagged = [_tag_public_sample(s, "sanitized") for s in candidate_samples]
+        if not tagged or not all(
+            _is_sample_public_valid(
+                s,
+                l1_nodes_by_id=l1_nodes_by_id,
+                forbidden_terms=forbidden_terms,
+                secret_patterns=secret_patterns,
+            )
+            for s in tagged
+        ):
+            errors.append(f"{node_id}: {error_context} extraction failed public validation.")
+            continue
+        node_provenance[node_id] = "sanitized"
+        all_samples.extend(tagged)
+
+    return all_samples, node_provenance, sanitized_hashes, errors
+
+
+def _extract_public_samples_from_pinned_commit(
+    *,
+    base_root: Path,
+    workflow_root: Path,
+    workflow_commit: str,
+    pin_sources: Mapping[str, str],
+    l1_nodes_by_id: Mapping[str, Mapping[str, Any]],
+    forbidden_terms: Sequence[str],
+    secret_patterns: Sequence[secrets.SecretPattern],
+    disk_source_hashes: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+    del base_root
+    all_samples, node_provenance, sanitized_hashes, errors = _extract_public_samples_from_git_commit(
+        workflow_root=workflow_root,
+        workflow_commit=workflow_commit,
+        l1_nodes_by_id=l1_nodes_by_id,
+        forbidden_terms=forbidden_terms,
+        secret_patterns=secret_patterns,
+        error_context="pinned source",
+    )
+    if errors and not all_samples and not sanitized_hashes:
+        return [], {}, errors
+
+    # Also verify any extra pinned source_ref declared in source_pin.json exists and matches.
+    for ref in sorted(pin_sources):
+        if ref in sanitized_hashes:
+            continue
+        match = _PIN_SOURCE_REF_RE.match(ref)
+        if match is None:
+            continue
+        alias, rel_path = match.group(1), match.group(2)
+        if alias != EXPECTED_PUBLIC_WORKFLOW_ALIAS:
+            continue
+        try:
+            raw_text, raw_sha = _read_pinned_git_blob(workflow_root, workflow_commit, rel_path)
+        except (FileNotFoundError, ValueError) as exc:
+            errors.append(_redact_local_paths(str(exc), extra_paths=(workflow_root,)))
+            continue
+        except OSError:
+            errors.append(f"Unable to read pinned source blob for {ref} at {workflow_commit[:12]}.")
+            continue
+        raw_doc = SourceDoc(
+            alias=alias,
+            rel_path=rel_path,
+            source_ref=ref,
+            source_sha256=raw_sha,
+            split="golden",
+            text=raw_text,
+            lines=tuple(raw_text.splitlines()),
+        )
+        san_doc = wf_01.sanitize_public_doc(
+            raw_doc,
+            forbidden_terms=forbidden_terms,
+            secret_patterns=secret_patterns,
+        )
+        sanitized_hashes[ref] = san_doc.source_sha256
+
+    errors.extend(
+        verify_pinned_source_hashes(
+            pin_sources,
+            sanitized_hashes,
+            disk_source_hashes=disk_source_hashes,
+        )
+    )
+    if all_samples:
+        leakage = check_all_leakage(all_samples)
+        if not leakage["ok"]:
+            errors.append("Pinned source rebuild failed cross-split leakage check.")
+    return all_samples, node_provenance, errors
+
+
+def validate_review_out_path(raw_path: str, *, repo_root: Path) -> tuple[Path | None, str | None, list[str]]:
+    """Strictly confine --review-out inside <repo_root>/.scratch/ with no .., escape, or symlink."""
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path or "\\" in raw_path:
+        return None, None, ["Invalid --review-out path."]
+
+    candidate_input = Path(raw_path)
+    if ".." in candidate_input.parts:
+        return None, None, ["--review-out must not contain '..' traversal segments."]
+
+    base_resolved = Path(repo_root).resolve()
+    scratch_lexical = Path(repo_root) / ".scratch"
+    scratch_resolved = base_resolved / ".scratch"
+    if scratch_resolved.is_symlink() or scratch_lexical.is_symlink():
+        return None, None, ["--review-out rejected because .scratch is a symlink."]
+
+    if candidate_input.is_absolute():
+        rel_to_scratch: Path | None = None
+        for anchor in (scratch_resolved, scratch_lexical):
+            try:
+                rel_to_scratch = candidate_input.relative_to(anchor)
+                break
+            except ValueError:
+                continue
+        if rel_to_scratch is None or not rel_to_scratch.parts:
+            return None, None, ["--review-out absolute path must reside inside <repo_root>/.scratch/."]
+    else:
+        combined = base_resolved / candidate_input
+        try:
+            rel_to_scratch = combined.relative_to(scratch_resolved)
+        except ValueError:
+            return None, None, ["--review-out must reside inside .scratch/."]
+        if not rel_to_scratch.parts:
+            return None, None, ["--review-out must point to a file inside .scratch/."]
+
+    current = scratch_resolved
+    for part in rel_to_scratch.parts:
+        if part in ("", ".", ".."):
+            return None, None, ["--review-out contains forbidden path segment."]
+        current = current / part
+        if current.is_symlink():
+            return None, None, ["--review-out must not traverse or target a symlink."]
+
+    if current.exists() and current.is_dir():
+        return None, None, ["--review-out must point to a file, not a directory."]
+
+    display_rel = (Path(".scratch") / rel_to_scratch).as_posix()
+    return current, display_rel, []
+
+
+def _extract_public_samples_strict_head(
+    *,
+    base_root: Path,
+    workflow_root: Path | None = None,
+    upstream_head_commit: str | None = None,
+    root_overrides: Mapping[str, Path] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+    """Extract sanitized samples directly from a locked @workflow HEAD git commit (never working tree)."""
+    if workflow_root is None:
+        try:
+            resolved_wf_root = _resolve_workflow_root(base_root, root_overrides=root_overrides)
+        except (KeyError, OSError, ValueError):
+            return [], {}, ["Unable to resolve @workflow root for upstream drift check."]
+    else:
+        resolved_wf_root = Path(workflow_root).resolve()
+
+    locked_head = upstream_head_commit if upstream_head_commit is not None else _resolve_git_head_commit(resolved_wf_root)
+    if locked_head is None or not _COMMIT_HEX40_RE.match(locked_head):
+        return [], {}, ["Unable to resolve @workflow HEAD commit; repository is unavailable or invalid."]
+
+    l1_nodes_by_id = _load_public_wf_nodes(base_root)
+    patterns = secrets.load_patterns(base_root / "config" / "secret_patterns.txt")
+    forbidden_terms = wf_01.load_public_forbidden_terms(base_root)
+
+    all_samples, node_provenance, _san_hashes, errors = _extract_public_samples_from_git_commit(
+        workflow_root=resolved_wf_root,
+        workflow_commit=locked_head,
+        l1_nodes_by_id=l1_nodes_by_id,
+        forbidden_terms=forbidden_terms,
+        secret_patterns=patterns,
+        error_context="current upstream @workflow HEAD",
+    )
+    return all_samples, node_provenance, errors
+
+
+def _unsafe_drift_report_summary() -> dict[str, Any]:
+    """Return a clean failure payload with zero raw drift/sample data when boundary scan fails."""
+    return {
+        "schema_version": 1,
+        "mode": "public-upstream-drift",
+        "ok": False,
+        "public_clean": False,
+        "errors": ["Upstream drift report failed public boundary / secret scan."],
+        "files_modified": [],
+    }
+
+
+def _compare_artifacts_byte_for_byte(
+    target_dir: Path,
+    fresh_texts: Mapping[str, str],
+    *,
+    rebuild_label: str,
+) -> list[str]:
+    """Compare expected artifact UTF-8 bytes against raw on-disk bytes without CRLF normalization."""
+    mismatches: list[str] = []
+    for fname, expected_text in fresh_texts.items():
+        try:
+            actual_bytes = (target_dir / fname).read_bytes()
+            expected_bytes = expected_text.encode("utf-8")
+        except (OSError, UnicodeError):
+            mismatches.append(f"{fname}: unable to read on-disk bytes for {rebuild_label} check.")
+            continue
+        if actual_bytes != expected_bytes:
+            mismatches.append(f"{fname}: on-disk content differs from {rebuild_label} rebuild.")
+    return mismatches
+
+
+def check_public_upstream_drift(
+    *,
+    repo_root: Path | None = None,
+    out_dir: Path | None = None,
+    root_overrides: Mapping[str, Path] | None = None,
+    source_pin_path: Path | None = None,
+    review_out: str | None = None,
+) -> dict[str, Any]:
+    """Compare on-disk data/public/{all,train,val}.jsonl against current @workflow HEAD without modifying data/public/*."""
+    base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
+    target_dir = (base_root / "data" / "public").resolve() if out_dir is None else Path(out_dir).resolve()
+
+    validated_review_path: Path | None = None
+    review_display_path: str | None = None
+    if review_out is not None:
+        validated_review_path, review_display_path, path_errors = validate_review_out_path(
+            review_out,
+            repo_root=base_root,
+        )
+        if path_errors:
+            return {
+                "schema_version": 1,
+                "mode": "public-upstream-drift",
+                "ok": False,
+                "error_kind": "invalid_arg",
+                "errors": path_errors,
+                "files_modified": [],
+            }
+
+    required_files = [fname for _k, fname, _s in _DRIFT_SPLIT_SPECS]
+    missing = [fname for fname in required_files if not (target_dir / fname).is_file()]
+    if missing:
+        return {
+            "schema_version": 1,
+            "mode": "public-upstream-drift",
+            "ok": False,
+            "errors": [f"Missing required public dataset file: {name}" for name in missing],
+            "files_modified": [],
+        }
+
+    patterns = secrets.load_patterns(base_root / "config" / "secret_patterns.txt")
+    forbidden_terms = wf_01.load_public_forbidden_terms(base_root)
+
+    disk_rows_by_split: dict[str, list[dict[str, Any]]] = {}
+    errors: list[str] = []
+    for split_key, filename, _split_name in _DRIFT_SPLIT_SPECS:
+        fpath = target_dir / filename
+        try:
+            disk_rows_by_split[split_key] = _parse_jsonl(fpath)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{filename}: invalid JSONL ({exc.msg}; line {exc.lineno}, col {exc.colno})")
+        except ValueError as exc:
+            errors.append(
+                f"{filename}: invalid JSONL ({_redact_local_paths(str(exc), extra_paths=(base_root, target_dir))})"
+            )
+        except (OSError, UnicodeDecodeError):
+            errors.append(f"{filename}: unable to read JSONL file.")
+    if errors:
+        return {
+            "schema_version": 1,
+            "mode": "public-upstream-drift",
+            "ok": False,
+            "errors": errors,
+            "files_modified": [],
+        }
+
+    pinned_commit: str | None = None
+    pin_path = (
+        Path(source_pin_path).expanduser().resolve()
+        if source_pin_path is not None
+        else (target_dir / SOURCE_PIN_FILENAME)
+    )
+    if pin_path.is_file():
+        try:
+            pin_raw = pin_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return {
+                "schema_version": 1,
+                "mode": "public-upstream-drift",
+                "ok": False,
+                "errors": [f"Unable to read {SOURCE_PIN_FILENAME}."],
+                "files_modified": [],
+            }
+        if not _is_output_public_clean(
+            pin_raw,
+            forbidden_terms=forbidden_terms,
+            secret_patterns=patterns,
+        ):
+            return {
+                "schema_version": 1,
+                "mode": "public-upstream-drift",
+                "ok": False,
+                "public_clean": False,
+                "errors": [_SAFE_PIN_SCAN_ERROR],
+                "files_modified": [],
+            }
+        try:
+            pin_data = json.loads(pin_raw)
+        except json.JSONDecodeError as exc:
+            return {
+                "schema_version": 1,
+                "mode": "public-upstream-drift",
+                "ok": False,
+                "errors": [f"Invalid {SOURCE_PIN_FILENAME}: {exc.msg} (line {exc.lineno}, col {exc.colno})."],
+                "files_modified": [],
+            }
+        pin_errors = validate_source_pin(
+            pin_data,
+            forbidden_terms=forbidden_terms,
+            secret_patterns=patterns,
+        )
+        if pin_errors:
+            pin_fail_payload: dict[str, Any] = {
+                "schema_version": 1,
+                "mode": "public-upstream-drift",
+                "ok": False,
+                "errors": [_SAFE_PIN_SCAN_ERROR] if _SAFE_PIN_SCAN_ERROR in pin_errors else pin_errors,
+                "files_modified": [],
+            }
+            if _SAFE_PIN_SCAN_ERROR in pin_errors:
+                pin_fail_payload["public_clean"] = False
+            return pin_fail_payload
+        pinned_commit = str(pin_data["workflow_commit"])
+
+    try:
+        wf_root = _resolve_workflow_root(base_root, root_overrides=root_overrides)
+    except (KeyError, OSError, ValueError):
+        return {
+            "schema_version": 1,
+            "mode": "public-upstream-drift",
+            "ok": False,
+            "errors": ["Unable to resolve @workflow root for upstream drift check."],
+            "files_modified": [],
+        }
+
+    upstream_head_commit = _resolve_git_head_commit(wf_root)
+    if upstream_head_commit is None:
+        return {
+            "schema_version": 1,
+            "mode": "public-upstream-drift",
+            "ok": False,
+            "errors": ["Unable to resolve @workflow HEAD commit; repository is unavailable or invalid."],
+            "files_modified": [],
+        }
+
+    head_samples, _head_prov, extract_errors = _extract_public_samples_strict_head(
+        base_root=base_root,
+        workflow_root=wf_root,
+        upstream_head_commit=upstream_head_commit,
+    )
+    if extract_errors:
+        return {
+            "schema_version": 1,
+            "mode": "public-upstream-drift",
+            "ok": False,
+            "errors": [_redact_local_paths(err, extra_paths=(base_root, target_dir, wf_root)) for err in extract_errors],
+            "files_modified": [],
+        }
+
+    head_leakage = check_all_leakage(head_samples)
+    head_rows_by_split: dict[str, list[dict[str, Any]]] = {
+        split_key: [row for row in head_samples if row.get("split") == split_name]
+        for split_key, _filename, split_name in _DRIFT_SPLIT_SPECS
+    }
+
+    report = compute_upstream_drift_report(
+        disk_rows_by_split=disk_rows_by_split,
+        head_rows_by_split=head_rows_by_split,
+        pinned_workflow_commit=pinned_commit,
+        upstream_head_commit=upstream_head_commit,
+        leakage_ok=bool(head_leakage["ok"]),
+        public_clean=True,
+    )
+    serialized = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    is_clean = (not _contains_local_path(serialized)) and wf_01.is_public_clean(
+        serialized,
+        forbidden_terms=forbidden_terms,
+        secret_patterns=patterns,
+    )
+    if not is_clean:
+        return _unsafe_drift_report_summary()
+
+    if validated_review_path is not None and review_display_path is not None:
+        report["review_out"] = review_display_path
+        serialized = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        if _contains_local_path(serialized) or not wf_01.is_public_clean(
+            serialized,
+            forbidden_terms=forbidden_terms,
+            secret_patterns=patterns,
+        ):
+            return _unsafe_drift_report_summary()
+        # Re-check symlinks immediately before writing under .scratch/.
+        validated_review_path, review_display_path, recheck_errors = validate_review_out_path(
+            review_out or review_display_path,
+            repo_root=base_root,
+        )
+        if recheck_errors or validated_review_path is None:
+            return {
+                "schema_version": 1,
+                "mode": "public-upstream-drift",
+                "ok": False,
+                "error_kind": "invalid_arg",
+                "errors": recheck_errors or ["Invalid --review-out path."],
+                "files_modified": [],
+            }
+        validated_review_path.parent.mkdir(parents=True, exist_ok=True)
+        validated_review_path.write_text(serialized, encoding="utf-8")
+
+    return report
+
+
 def check_public_dataset(
     *,
     repo_root: Path | None = None,
     out_dir: Path | None = None,
     root_overrides: Mapping[str, Path] | None = None,
     force_synthetic: bool = False,
+    source_pin_path: Path | None = None,
 ) -> dict[str, Any]:
     """Verify existing public dataset directory without overwriting any files."""
     base_root = registry.find_repo_root() if repo_root is None else Path(repo_root).resolve()
@@ -717,13 +1641,26 @@ def check_public_dataset(
     for name in required_files:
         if not (target_dir / name).is_file():
             errors.append(f"Missing required public dataset artifact: {name}")
+    display_out_dir = _display_public_dir(target_dir, base_root=base_root)
     if errors:
-        return {"ok": False, "mode": "public", "out_dir": str(target_dir), "errors": errors}
+        return {"ok": False, "mode": "public", "out_dir": display_out_dir, "errors": errors}
 
     try:
         disk_manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        return {"ok": False, "mode": "public", "out_dir": str(target_dir), "errors": [f"Invalid manifest.json: {exc}"]}
+        return {
+            "ok": False,
+            "mode": "public",
+            "out_dir": display_out_dir,
+            "errors": [f"Invalid manifest.json: {exc.msg} (line {exc.lineno}, col {exc.colno})."],
+        }
+    except (OSError, UnicodeDecodeError):
+        return {
+            "ok": False,
+            "mode": "public",
+            "out_dir": display_out_dir,
+            "errors": ["Unable to read manifest.json."],
+        }
 
     if disk_manifest.get("mode") != "public" or disk_manifest.get("synthetic_or_sanitized") is not True:
         errors.append("manifest.json must declare mode='public' and synthetic_or_sanitized=true.")
@@ -738,13 +1675,25 @@ def check_public_dataset(
     manifest_files = disk_manifest.get("files", {})
     for name in required_jsonl:
         fpath = target_dir / name
-        raw_text = fpath.read_text(encoding="utf-8")
+        try:
+            raw_text = fpath.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            errors.append(f"{name}: unable to read JSONL file.")
+            continue
         if not wf_01.is_public_clean(raw_text, forbidden_terms=forbidden_terms, secret_patterns=patterns):
             errors.append(f"{name}: failed public boundary / secret scan.")
         try:
             rows = _parse_jsonl(fpath)
-        except (json.JSONDecodeError, ValueError) as exc:
-            errors.append(f"{name}: invalid JSONL ({exc})")
+        except json.JSONDecodeError as exc:
+            errors.append(f"{name}: invalid JSONL ({exc.msg}; line {exc.lineno}, col {exc.colno})")
+            continue
+        except ValueError as exc:
+            errors.append(
+                f"{name}: invalid JSONL ({_redact_local_paths(str(exc), extra_paths=(base_root, target_dir))})"
+            )
+            continue
+        except (OSError, UnicodeDecodeError):
+            errors.append(f"{name}: unable to read JSONL file.")
             continue
         disk_rows_by_file[name] = rows
         expected_meta = manifest_files.get(name, {})
@@ -756,7 +1705,11 @@ def check_public_dataset(
 
     for doc_name in ("README.md", "manifest.json"):
         doc_path = target_dir / doc_name
-        doc_text = doc_path.read_text(encoding="utf-8")
+        try:
+            doc_text = doc_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            errors.append(f"{doc_name}: unable to read file.")
+            continue
         if not wf_01.is_public_clean(doc_text, forbidden_terms=forbidden_terms, secret_patterns=patterns):
             errors.append(f"{doc_name}: failed public boundary / secret scan.")
     readme_meta = disk_manifest.get("readme", {})
@@ -764,7 +1717,7 @@ def check_public_dataset(
         errors.append("README.md: manifest readme sha256 mismatch.")
 
     if errors:
-        return {"ok": False, "mode": "public", "out_dir": str(target_dir), "errors": errors}
+        return {"ok": False, "mode": "public", "out_dir": display_out_dir, "errors": errors}
 
     # Check node restrictions, golden concatenation, schema, and zero ID/data leakage.
     per_node_concat: list[dict[str, Any]] = []
@@ -804,31 +1757,111 @@ def check_public_dataset(
     if not leakage["ok"]:
         errors.append("Public dataset failed cross-split leakage check.")
 
-    # Verify deterministic rebuild consistency when current environment matches manifest provenance mode.
+    # Verify deterministic rebuild consistency:
+    # - sanitized mode (default C2 contract) MUST reproduce byte-for-byte from source_pin.json + pinned git commit (fail-closed).
+    # - synthetic mode or explicit --synthetic retains deterministic synthetic rebuild verification.
     disk_mode = disk_manifest.get("provenance_mode")
-    all_wf_available = all(
-        _workflow_sources_available(m, repo_root=base_root, root_overrides=root_overrides)
-        for m in PUBLIC_WF_MODULES
-    )
-    should_compare_rebuild = force_synthetic or disk_mode == "synthetic" or (disk_mode == "sanitized" and all_wf_available)
-    if should_compare_rebuild:
-        fresh_force_synth = force_synthetic or (disk_mode == "synthetic")
+    if force_synthetic or disk_mode == "synthetic":
         fresh_samples, fresh_prov = _extract_public_samples(
             base_root=base_root,
             root_overrides=root_overrides,
-            force_synthetic=fresh_force_synth,
+            force_synthetic=True,
         )
         fresh_texts, _ = _compute_public_artifacts(fresh_samples, fresh_prov)
-        for fname, expected_text in fresh_texts.items():
-            actual_text = (target_dir / fname).read_text(encoding="utf-8")
-            if actual_text != expected_text:
-                errors.append(f"{fname}: on-disk content differs from deterministic --public rebuild.")
+        errors.extend(
+            _compare_artifacts_byte_for_byte(
+                target_dir,
+                fresh_texts,
+                rebuild_label="deterministic --public",
+            )
+        )
+    elif disk_mode == "sanitized":
+        pin_path = (
+            Path(source_pin_path).expanduser().resolve()
+            if source_pin_path is not None
+            else (target_dir / SOURCE_PIN_FILENAME)
+        )
+        if not pin_path.is_file():
+            errors.append(f"Missing required source pin file: {SOURCE_PIN_FILENAME}")
+        else:
+            pin_raw: str | None = None
+            pin_data: Any = _UNSET
+            try:
+                pin_raw = pin_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                errors.append(f"Unable to read {SOURCE_PIN_FILENAME}.")
+            if pin_raw is not None:
+                if not _is_output_public_clean(
+                    pin_raw,
+                    forbidden_terms=forbidden_terms,
+                    secret_patterns=patterns,
+                ):
+                    return {
+                        "ok": False,
+                        "mode": "public",
+                        "out_dir": display_out_dir,
+                        "public_clean": False,
+                        "errors": [_SAFE_PIN_SCAN_ERROR],
+                    }
+                try:
+                    pin_data = json.loads(pin_raw)
+                except json.JSONDecodeError as exc:
+                    errors.append(
+                        f"Invalid {SOURCE_PIN_FILENAME}: {exc.msg} (line {exc.lineno}, col {exc.colno})."
+                    )
+
+            if pin_data is not _UNSET:
+                disk_source_hashes, disk_hash_errors = _collect_disk_source_hashes(disk_rows_by_file)
+                errors.extend(disk_hash_errors)
+                pin_errors = validate_source_pin(
+                    pin_data,
+                    required_source_refs=sorted(disk_source_hashes),
+                    forbidden_terms=forbidden_terms,
+                    secret_patterns=patterns,
+                )
+                if _SAFE_PIN_SCAN_ERROR in pin_errors:
+                    return {
+                        "ok": False,
+                        "mode": "public",
+                        "out_dir": display_out_dir,
+                        "public_clean": False,
+                        "errors": [_SAFE_PIN_SCAN_ERROR],
+                    }
+                errors.extend(pin_errors)
+                if not pin_errors and not disk_hash_errors:
+                    try:
+                        workflow_root = _resolve_workflow_root(base_root, root_overrides=root_overrides)
+                    except (KeyError, OSError, ValueError):
+                        errors.append("Unable to resolve @workflow root for pinned source verification.")
+                    else:
+                        pinned_samples, pinned_prov, pinned_errors = _extract_public_samples_from_pinned_commit(
+                            base_root=base_root,
+                            workflow_root=workflow_root,
+                            workflow_commit=str(pin_data["workflow_commit"]),
+                            pin_sources=pin_data["sources"],
+                            l1_nodes_by_id=l1_nodes_by_id,
+                            forbidden_terms=forbidden_terms,
+                            secret_patterns=patterns,
+                            disk_source_hashes=disk_source_hashes,
+                        )
+                        errors.extend(pinned_errors)
+                        if not pinned_errors:
+                            fresh_texts, _ = _compute_public_artifacts(pinned_samples, pinned_prov)
+                            errors.extend(
+                                _compare_artifacts_byte_for_byte(
+                                    target_dir,
+                                    fresh_texts,
+                                    rebuild_label=f"pinned-commit ({str(pin_data['workflow_commit'])[:12]})",
+                                )
+                            )
+    else:
+        errors.append(f"Unsupported or unpinned provenance_mode: {disk_mode!r}")
 
     return {
         "ok": len(errors) == 0,
         "mode": "public",
-        "out_dir": str(target_dir),
-        "errors": errors,
+        "out_dir": display_out_dir,
+        "errors": [_redact_local_paths(err, extra_paths=(base_root, target_dir)) for err in errors],
         "manifest": disk_manifest,
     }
 
@@ -859,7 +1892,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify existing dataset artifacts without overwriting.",
+        help="Verify existing dataset artifacts without overwriting (pinned-source reproducibility in sanitized --public mode).",
+    )
+    parser.add_argument(
+        "--source-pin",
+        default=None,
+        help="Optional explicit path to source_pin.json for --public --check / --check-upstream-drift.",
+    )
+    parser.add_argument(
+        "--check-upstream-drift",
+        action="store_true",
+        help="Read-only comparison of public dataset against current @workflow HEAD; never modifies data/public/*.",
+    )
+    parser.add_argument(
+        "--review-out",
+        default=None,
+        help="Optional review JSON output path (strictly inside <repo_root>/.scratch/) for --public --check-upstream-drift.",
     )
     parser.add_argument(
         "--no-cache",
@@ -894,28 +1942,116 @@ def _handle_public_mode(
         if args.out_dir
         else (out_root / "data" / "public")
     )
-    if args.check:
-        result = check_public_dataset(
-            repo_root=_REPO_ROOT,
-            out_dir=public_out_dir,
-            force_synthetic=args.synthetic,
+    pin_path = Path(args.source_pin).expanduser().resolve() if args.source_pin else None
+
+    redact_paths = (_REPO_ROOT, public_out_dir, pin_path)
+    gate_patterns = secrets.load_patterns(_REPO_ROOT / "config" / "secret_patterns.txt")
+    gate_forbidden_terms = wf_01.load_public_forbidden_terms(_REPO_ROOT)
+
+    if args.check_upstream_drift:
+        if args.check:
+            print("[ERROR] --check-upstream-drift cannot be combined with --check.", file=sys.stderr)
+            return 2
+        if args.synthetic:
+            print("[ERROR] --check-upstream-drift cannot be combined with --synthetic.", file=sys.stderr)
+            return 2
+        result = _redact_result(
+            check_public_upstream_drift(
+                repo_root=_REPO_ROOT,
+                out_dir=public_out_dir,
+                source_pin_path=pin_path,
+                review_out=args.review_out,
+            ),
+            extra_paths=redact_paths,
         )
-        if args.as_json:
-            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
-        elif result["ok"]:
-            totals = result["manifest"]["totals"]
-            print(
-                "[OK] Public dataset check passed: "
-                f"5 WF-* L1 nodes, provenance={result['manifest']['provenance_mode']}, "
-                f"golden={totals['golden']}, train={totals['train']}, val={totals['val']}."
-            )
-        else:
-            for err in result.get("errors", []):
-                print(f"[FAIL] {err}", file=sys.stderr)
-            print(
-                f"[ERROR] Public dataset check failed with {len(result.get('errors', []))} error(s).",
-                file=sys.stderr,
-            )
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
+        if not args.as_json:
+            if result.get("errors"):
+                for err in result["errors"]:
+                    stderr_lines.append(f"[FAIL] {err}")
+                stderr_lines.append(
+                    f"[ERROR] Upstream drift check failed with {len(result['errors'])} error(s)."
+                )
+            elif not result["drift_detected"]:
+                stdout_lines.append(
+                    "[OK] Upstream drift check passed: 0 differences across all/train/val "
+                    f"(head={result.get('upstream_head_commit')})."
+                )
+            else:
+                stdout_lines.append(
+                    "[DRIFT] Upstream @workflow HEAD differs from on-disk public dataset "
+                    "(no data/public/* files were modified; human review required):"
+                )
+                for split_key in ("all", "train", "val"):
+                    s = result["splits"][split_key]
+                    stdout_lines.append(
+                        f"  - {s['file']}: content={s['content_diff_count']}, "
+                        f"state={s['state_diff_count']}, source_sha256={s['source_sha256_diff_count']}, "
+                        f"expected_label={s['expected_label_diff_count']}, "
+                        f"only_disk={len(s['only_in_disk'])}, only_head={len(s['only_in_head'])}"
+                    )
+                    for ch in s["label_changes"]:
+                        stdout_lines.append(
+                            f"    * {ch['sample_id']} ({ch['node_id']} {ch['source_ref']}): "
+                            f"{ch['disk_expected_label']} -> {ch['head_expected_label']}"
+                        )
+                if result.get("review_out"):
+                    stdout_lines.append(f"  review_out={result['review_out']}")
+        if not _emit_gated_public_output(
+            result=result,
+            mode="public-upstream-drift",
+            as_json=args.as_json,
+            stdout_lines=stdout_lines,
+            stderr_lines=stderr_lines,
+            forbidden_terms=gate_forbidden_terms,
+            secret_patterns=gate_patterns,
+        ):
+            return 1
+        if result.get("error_kind") == "invalid_arg":
+            return 2
+        return 0 if result.get("ok") is True else 1
+
+    if args.review_out:
+        print("[ERROR] --review-out requires --public --check-upstream-drift.", file=sys.stderr)
+        return 2
+
+    if args.check:
+        result = _redact_result(
+            check_public_dataset(
+                repo_root=_REPO_ROOT,
+                out_dir=public_out_dir,
+                force_synthetic=args.synthetic,
+                source_pin_path=pin_path,
+            ),
+            extra_paths=redact_paths,
+        )
+        stdout_lines = []
+        stderr_lines = []
+        if not args.as_json:
+            if result["ok"]:
+                totals = result["manifest"]["totals"]
+                stdout_lines.append(
+                    "[OK] Public dataset check passed: "
+                    f"5 WF-* L1 nodes, provenance={result['manifest']['provenance_mode']}, "
+                    f"golden={totals['golden']}, train={totals['train']}, val={totals['val']}."
+                )
+            else:
+                for err in result.get("errors", []):
+                    stderr_lines.append(f"[FAIL] {err}")
+                stderr_lines.append(
+                    f"[ERROR] Public dataset check failed with {len(result.get('errors', []))} error(s)."
+                )
+        if not _emit_gated_public_output(
+            result=result,
+            mode="public",
+            as_json=args.as_json,
+            stdout_lines=stdout_lines,
+            stderr_lines=stderr_lines,
+            forbidden_terms=gate_forbidden_terms,
+            secret_patterns=gate_patterns,
+        ):
+            return 1
         return 0 if result["ok"] else 1
 
     result = build_public_dataset(
@@ -948,6 +2084,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.public:
             public_out_root = explicit_out_root if explicit_out_root is not None else _REPO_ROOT
             return _handle_public_mode(args, public_out_root)
+        if args.check_upstream_drift or args.review_out:
+            print("[ERROR] --check-upstream-drift and --review-out require --public.", file=sys.stderr)
+            return 2
 
         if args.check:
             result = check_dataset(repo_root=_REPO_ROOT, output_root=explicit_out_root)
@@ -981,7 +2120,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             use_cache=not args.no_cache,
         )
     except (FileNotFoundError, KeyError, ValueError, RuntimeError, OSError) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        if args.public:
+            msg = _redact_local_paths(str(exc), extra_paths=(_REPO_ROOT, explicit_out_root))
+            try:
+                gate_patterns = secrets.load_patterns(_REPO_ROOT / "config" / "secret_patterns.txt")
+                gate_terms = wf_01.load_public_forbidden_terms(_REPO_ROOT)
+                if not _is_output_public_clean(
+                    msg,
+                    forbidden_terms=gate_terms,
+                    secret_patterns=gate_patterns,
+                ):
+                    msg = _SAFE_OUTPUT_BLOCKED_ERROR
+            except Exception:
+                msg = _SAFE_OUTPUT_BLOCKED_ERROR
+        else:
+            msg = str(exc)
+        print(f"[ERROR] {msg}", file=sys.stderr)
         return 1
 
     report = result["report"]

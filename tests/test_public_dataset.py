@@ -15,7 +15,7 @@ import pytest
 from kevh import secrets
 from kevh.dataset.extractors import wf_01, wf_03, wf_08, wf_12, wf_15
 from kevh.dataset.leakage import check_all_leakage
-from kevh.dataset.schema import load_l1_nodes_by_id, sha256_file, validate_sample
+from kevh.dataset.schema import SourceDoc, load_l1_nodes_by_id, sha256_file, validate_sample
 from kevh.dataset.sources import TextUnit
 
 WF_MODULES = {
@@ -535,6 +535,31 @@ def test_public_dataset_extracts_real_sources_as_sanitized_provenance(
                     )
                 target.write_text("\n".join(blocks), encoding="utf-8")
 
+    # Initialize isolated temporary git repo in fake_wf so --public --check can verify C2 pinned commit reproducibility.
+    for git_args in (
+        ("init",),
+        ("config", "user.name", "fixture"),
+        ("config", "user.email", "fixture-local"),
+        ("config", "commit.gpgsign", "false"),
+        ("add", "-A"),
+        ("commit", "-m", "fixture"),
+    ):
+        git_res = subprocess.run(
+            ["git", "-C", str(fake_wf), *git_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert git_res.returncode == 0, git_res.stderr or git_res.stdout
+    rev_res = subprocess.run(
+        ["git", "-C", str(fake_wf), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rev_res.returncode == 0, rev_res.stderr or rev_res.stdout
+    pinned_commit = rev_res.stdout.strip()
+
     out_dir = tmp_path / "sanitized_out"
     res = _run_build_public(
         repo_root,
@@ -564,6 +589,63 @@ def test_public_dataset_extracts_real_sources_as_sanitized_provenance(
         serialized = json.dumps(row, ensure_ascii=False, sort_keys=True)
         assert wf_01.is_public_clean(serialized, forbidden_terms=forbidden_terms)
 
+    # C2 compatibility evolution: sanitized --public --check fails closed when source_pin.json is absent.
+    chk_missing_pin = _run_build_public(
+        repo_root,
+        "--check",
+        "--out-dir",
+        str(out_dir),
+        env_overrides={"KEVH_ROOT_WORKFLOW": str(fake_wf)},
+    )
+    assert chk_missing_pin.returncode == 1, chk_missing_pin.stdout
+    assert "source_pin.json" in (chk_missing_pin.stderr + chk_missing_pin.stdout)
+
+    secret_patterns = secrets.load_patterns(repo_root / "config" / "secret_patterns.txt")
+    pinned_sources: dict[str, str] = {}
+    for mod in WF_MODULES.values():
+        for alias, rel_path, split in mod.SOURCE_SPECS:
+            ref = f"@{alias}/{rel_path}"
+            if ref in pinned_sources:
+                continue
+            target = fake_wf / rel_path
+            raw_text = target.read_text(encoding="utf-8", errors="replace")
+            raw_doc = SourceDoc(
+                alias=alias,
+                rel_path=rel_path,
+                source_ref=ref,
+                source_sha256=sha256_file(target),
+                split=split,
+                text=raw_text,
+                lines=tuple(raw_text.splitlines()),
+            )
+            san_doc = wf_01.sanitize_public_doc(
+                raw_doc,
+                forbidden_terms=forbidden_terms,
+                secret_patterns=secret_patterns,
+            )
+            pinned_sources[ref] = san_doc.source_sha256
+
+    assert len(pinned_sources) >= 43
+    for row in rows:
+        assert pinned_sources[row["source_ref"]] == row["source_sha256"]
+
+    (out_dir / "source_pin.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "mode": "public",
+                "provenance_mode": "sanitized",
+                "workflow_commit": pinned_commit,
+                "sources": dict(sorted(pinned_sources.items())),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # C2 compatibility evolution: sanitized --public --check reproduces artifacts from pinned git commit + source_pin.json.
     chk = _run_build_public(
         repo_root,
         "--check",

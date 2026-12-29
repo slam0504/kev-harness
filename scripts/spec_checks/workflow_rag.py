@@ -6,8 +6,12 @@ from pathlib import Path
 import ast
 import hashlib
 import json
+import os
 import re
-from typing import Any, Sequence
+import subprocess
+import sys
+import tempfile
+from typing import Any, Mapping, Sequence
 
 from kevh import overlay, registry
 
@@ -417,57 +421,357 @@ def _verify_ah05_raw_evidence(
     return ("MISSING_RAW_EVIDENCE", primary_meta, errors)
 
 
-def _extract_tw_adapter_role_payloads(tw_adapter_path: Path) -> dict[str, tuple[str, ...]]:
-    """Extract emitted payload keys per role from tw_adapter.py via Python AST."""
+def _iter_non_nested_nodes(node: ast.AST) -> list[ast.AST]:
+    """Return AST nodes within the current scope without descending into nested defs/classes."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        nodes.append(cur)
+        for child in ast.iter_child_nodes(cur):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            stack.append(child)
+    return nodes
+
+
+def _mentions_name(node: ast.AST, var_name: str) -> bool:
+    """Return True if var_name appears in node within the current scope."""
+    return any(
+        isinstance(sub, ast.Name) and sub.id == var_name
+        for sub in _iter_non_nested_nodes(node)
+    )
+
+
+def _extract_dict_literal_keys(
+    dict_node: ast.Dict,
+    *,
+    role_name: str,
+    tw_adapter_path: Path,
+    lineno: int,
+) -> list[str]:
+    """Extract string literal keys from an ast.Dict, rejecting unpacking or dynamic keys."""
+    keys: list[str] = []
+    for key_node in dict_node.keys:
+        if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)):
+            raise ValueError(
+                f"Non-literal dict key in _emit_role_result({role_name!r}) at "
+                f"{tw_adapter_path}:{lineno}"
+            )
+        keys.append(key_node.value)
+    return keys
+
+
+def _extract_str_subscript_target(
+    target: ast.expr,
+    var_name: str,
+) -> str | None:
+    """Return string key if target is `<var_name>[<str_const>]`, else None."""
+    if not isinstance(target, ast.Subscript):
+        return None
+    if not (isinstance(target.value, ast.Name) and target.value.id == var_name):
+        return None
+    if isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+        return target.slice.value
+    return None
+
+
+def _validate_conditional_var_mutations(
+    stmts: Sequence[ast.stmt],
+    var_name: str,
+    *,
+    role_name: str,
+    tw_adapter_path: Path,
+) -> list[str]:
+    """Validate conditional statements touching var_name allow only literal optional-key sets."""
+    optional_keys: list[str] = []
+    for sub_stmt in stmts:
+        if isinstance(sub_stmt, ast.If):
+            if _mentions_name(sub_stmt.test, var_name):
+                raise ValueError(
+                    f"Unsupported conditional test referencing {var_name!r} for role "
+                    f"{role_name!r} at {tw_adapter_path}:{sub_stmt.lineno}"
+                )
+            optional_keys.extend(
+                _validate_conditional_var_mutations(
+                    sub_stmt.body,
+                    var_name,
+                    role_name=role_name,
+                    tw_adapter_path=tw_adapter_path,
+                )
+            )
+            optional_keys.extend(
+                _validate_conditional_var_mutations(
+                    sub_stmt.orelse,
+                    var_name,
+                    role_name=role_name,
+                    tw_adapter_path=tw_adapter_path,
+                )
+            )
+            continue
+
+        if not _mentions_name(sub_stmt, var_name):
+            continue
+
+        if isinstance(sub_stmt, ast.Assign) and len(sub_stmt.targets) == 1:
+            opt_key = _extract_str_subscript_target(sub_stmt.targets[0], var_name)
+            if opt_key is not None and not _mentions_name(sub_stmt.value, var_name):
+                optional_keys.append(opt_key)
+                continue
+
+        raise ValueError(
+            f"Unsupported conditional mutation of {var_name!r} for role {role_name!r} "
+            f"at {tw_adapter_path}:{sub_stmt.lineno}"
+        )
+    return optional_keys
+
+
+def _collect_scope_emit_calls(
+    stmts: Sequence[ast.stmt],
+) -> list[tuple[ast.stmt, ast.Call]]:
+    """Find (top_stmt, call_node) for _emit_role_result() calls in the current scope."""
+    found: list[tuple[ast.stmt, ast.Call]] = []
+    for top_stmt in stmts:
+        if isinstance(top_stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        calls: list[ast.Call] = []
+        for node in _iter_non_nested_nodes(top_stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            is_emit_call = (
+                isinstance(node.func, ast.Name) and node.func.id == "_emit_role_result"
+            ) or (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "_emit_role_result"
+            )
+            if is_emit_call:
+                calls.append(node)
+        calls.sort(key=lambda c: (c.lineno, c.col_offset))
+        for call_node in calls:
+            found.append((top_stmt, call_node))
+    return found
+
+
+def _resolve_local_payload_keys(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    emit_stmt: ast.stmt,
+    emit_call: ast.Call,
+    var_name: str,
+    *,
+    role_name: str,
+    tw_adapter_path: Path,
+) -> tuple[list[str], list[str]]:
+    """Resolve base and conditional optional dict keys for a single-init local variable."""
+    param_names = {
+        arg.arg
+        for arg in (
+            *getattr(fn_node.args, "posonlyargs", ()),
+            *fn_node.args.args,
+            *fn_node.args.kwonlyargs,
+        )
+    }
+    if fn_node.args.vararg is not None:
+        param_names.add(fn_node.args.vararg.arg)
+    if fn_node.args.kwarg is not None:
+        param_names.add(fn_node.args.kwarg.arg)
+    if var_name in param_names:
+        raise ValueError(
+            f"Function parameter {var_name!r} cannot be resolved statically for role "
+            f"{role_name!r} at {tw_adapter_path}:{emit_call.lineno}"
+        )
+
+    try:
+        emit_idx = fn_node.body.index(emit_stmt)
+    except ValueError as exc:
+        raise ValueError(
+            f"Emit statement for role {role_name!r} is not in function body at "
+            f"{tw_adapter_path}:{emit_call.lineno}"
+        ) from exc
+
+    if not (isinstance(emit_stmt, ast.Expr) and emit_stmt.value is emit_call):
+        raise ValueError(
+            f"Unsupported nested _emit_role_result({role_name!r}) with variable payload "
+            f"{var_name!r} at {tw_adapter_path}:{emit_call.lineno}"
+        )
+
+    other_mentions = sum(
+        1
+        for node in _iter_non_nested_nodes(emit_stmt)
+        if isinstance(node, ast.Name) and node.id == var_name
+    )
+    if other_mentions != 1:
+        raise ValueError(
+            f"Ambiguous reference to {var_name!r} in _emit_role_result({role_name!r}) at "
+            f"{tw_adapter_path}:{emit_call.lineno}"
+        )
+
+    base_keys: list[str] | None = None
+    optional_keys: list[str] = []
+
+    for stmt in fn_node.body[:emit_idx]:
+        if isinstance(stmt, (ast.Global, ast.Nonlocal)) and var_name in stmt.names:
+            raise ValueError(
+                f"Non-local payload variable {var_name!r} for role {role_name!r} at "
+                f"{tw_adapter_path}:{stmt.lineno}"
+            )
+
+        is_single_assign = (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == var_name
+        )
+        is_ann_assign = (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == var_name
+        )
+        if is_single_assign or is_ann_assign:
+            if base_keys is not None:
+                raise ValueError(
+                    f"Multiple assignments to payload variable {var_name!r} for role "
+                    f"{role_name!r} at {tw_adapter_path}:{stmt.lineno}"
+                )
+            rhs = stmt.value
+            if not isinstance(rhs, ast.Dict) or _mentions_name(rhs, var_name):
+                raise ValueError(
+                    f"Non-dict initialization of payload variable {var_name!r} for role "
+                    f"{role_name!r} at {tw_adapter_path}:{stmt.lineno}"
+                )
+            base_keys = _extract_dict_literal_keys(
+                rhs,
+                role_name=role_name,
+                tw_adapter_path=tw_adapter_path,
+                lineno=stmt.lineno,
+            )
+            continue
+
+        if base_keys is None:
+            if _mentions_name(stmt, var_name):
+                raise ValueError(
+                    f"Reference to uninitialized payload variable {var_name!r} for role "
+                    f"{role_name!r} at {tw_adapter_path}:{stmt.lineno}"
+                )
+            continue
+
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            uncond_key = _extract_str_subscript_target(stmt.targets[0], var_name)
+            if uncond_key is not None and not _mentions_name(stmt.value, var_name):
+                base_keys.append(uncond_key)
+                continue
+
+        if isinstance(stmt, ast.If):
+            if _mentions_name(stmt.test, var_name):
+                raise ValueError(
+                    f"Unsupported conditional test referencing {var_name!r} for role "
+                    f"{role_name!r} at {tw_adapter_path}:{stmt.lineno}"
+                )
+            optional_keys.extend(
+                _validate_conditional_var_mutations(
+                    stmt.body,
+                    var_name,
+                    role_name=role_name,
+                    tw_adapter_path=tw_adapter_path,
+                )
+            )
+            optional_keys.extend(
+                _validate_conditional_var_mutations(
+                    stmt.orelse,
+                    var_name,
+                    role_name=role_name,
+                    tw_adapter_path=tw_adapter_path,
+                )
+            )
+            continue
+
+        if _mentions_name(stmt, var_name):
+            raise ValueError(
+                f"Unsupported mutation or opaque use of payload variable {var_name!r} for "
+                f"role {role_name!r} at {tw_adapter_path}:{stmt.lineno}"
+            )
+
+    if base_keys is None:
+        raise ValueError(
+            f"Unresolvable payload variable {var_name!r} for role {role_name!r} at "
+            f"{tw_adapter_path}:{emit_call.lineno}"
+        )
+
+    return (base_keys, optional_keys)
+
+
+def _extract_tw_adapter_role_payload_details(
+    tw_adapter_path: Path,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """Extract base and conditional optional payload keys per role via Python AST."""
     source = tw_adapter_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(tw_adapter_path))
 
     role_payloads: dict[str, tuple[str, ...]] = {}
+    role_optional_payloads: dict[str, tuple[str, ...]] = {}
+
+    scopes: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef | None, Sequence[ast.stmt]]] = [
+        (None, tree.body)
+    ]
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        is_emit_call = (
-            isinstance(node.func, ast.Name) and node.func.id == "_emit_role_result"
-        ) or (
-            isinstance(node.func, ast.Attribute) and node.func.attr == "_emit_role_result"
-        )
-        if not is_emit_call:
-            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append((node, node.body))
 
-        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
-        role_node = node.args[0] if len(node.args) >= 1 else kw_map.get("role")
-        payload_node = node.args[2] if len(node.args) >= 3 else kw_map.get("payload")
-
-        if not (isinstance(role_node, ast.Constant) and isinstance(role_node.value, str)):
-            raise ValueError(
-                f"Non-literal role argument in _emit_role_result() at {tw_adapter_path}:{node.lineno}"
-            )
-        role_name = role_node.value
-        if not isinstance(payload_node, ast.Dict):
-            raise ValueError(
-                f"Non-dict payload literal for role {role_name!r} at {tw_adapter_path}:{node.lineno}"
+    for fn_node, body in scopes:
+        for emit_stmt, call_node in _collect_scope_emit_calls(body):
+            kw_map = {kw.arg: kw.value for kw in call_node.keywords if kw.arg is not None}
+            role_node = call_node.args[0] if len(call_node.args) >= 1 else kw_map.get("role")
+            payload_node = (
+                call_node.args[2] if len(call_node.args) >= 3 else kw_map.get("payload")
             )
 
-        keys: list[str] = []
-        for key_node in payload_node.keys:
-            if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)):
+            if not (isinstance(role_node, ast.Constant) and isinstance(role_node.value, str)):
                 raise ValueError(
-                    f"Non-literal dict key in _emit_role_result({role_name!r}) at "
-                    f"{tw_adapter_path}:{node.lineno}"
+                    f"Non-literal role argument in _emit_role_result() at "
+                    f"{tw_adapter_path}:{call_node.lineno}"
                 )
-            keys.append(key_node.value)
+            role_name = role_node.value
+            if role_name in role_payloads:
+                raise ValueError(
+                    f"Duplicate _emit_role_result({role_name!r}) call at "
+                    f"{tw_adapter_path}:{call_node.lineno}"
+                )
 
-        if role_name in role_payloads:
-            raise ValueError(
-                f"Duplicate _emit_role_result({role_name!r}) call at {tw_adapter_path}:{node.lineno}"
-            )
-        role_payloads[role_name] = tuple(dict.fromkeys(keys))
+            opt_keys: list[str] = []
+            if isinstance(payload_node, ast.Dict):
+                keys = _extract_dict_literal_keys(
+                    payload_node,
+                    role_name=role_name,
+                    tw_adapter_path=tw_adapter_path,
+                    lineno=call_node.lineno,
+                )
+            elif isinstance(payload_node, ast.Name) and fn_node is not None:
+                keys, opt_keys = _resolve_local_payload_keys(
+                    fn_node,
+                    emit_stmt,
+                    call_node,
+                    payload_node.id,
+                    role_name=role_name,
+                    tw_adapter_path=tw_adapter_path,
+                )
+            else:
+                raise ValueError(
+                    f"Non-dict payload literal for role {role_name!r} at "
+                    f"{tw_adapter_path}:{call_node.lineno}"
+                )
+
+            role_payloads[role_name] = tuple(dict.fromkeys(keys))
+            role_optional_payloads[role_name] = tuple(dict.fromkeys(opt_keys))
 
     missing_roles = [r for r in _EXPECTED_TW_ROLES if r not in role_payloads]
     if missing_roles:
         raise ValueError(
             f"Missing _emit_role_result() call(s) in {tw_adapter_path}: {', '.join(missing_roles)}"
         )
+    return (role_payloads, role_optional_payloads)
+
+
+def _extract_tw_adapter_role_payloads(tw_adapter_path: Path) -> dict[str, tuple[str, ...]]:
+    """Extract emitted payload keys per role from tw_adapter.py via Python AST."""
+    role_payloads, _optional_payloads = _extract_tw_adapter_role_payload_details(tw_adapter_path)
     return role_payloads
 
 
@@ -780,6 +1084,622 @@ def _check_adapter_payload_schema_compat(
     return (roles_summary, errors)
 
 
+def _matches_json_type(value: Any, json_type: str) -> bool:
+    """Return True if value matches the given JSON Schema primitive type name."""
+    if json_type == "null":
+        return value is None
+    if json_type == "boolean":
+        return isinstance(value, bool)
+    if json_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if json_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if json_type == "string":
+        return isinstance(value, str)
+    if json_type == "array":
+        return isinstance(value, list)
+    if json_type == "object":
+        return isinstance(value, dict)
+    return False
+
+
+def _json_equal(lhs: Any, rhs: Any) -> bool:
+    """Compare JSON values while keeping bool distinct from int/float."""
+    if isinstance(lhs, bool) != isinstance(rhs, bool):
+        return False
+    return bool(lhs == rhs)
+
+
+def _validate_value_against_json_schema(
+    value: Any,
+    prop_schema: Mapping[str, Any],
+    *,
+    context: str,
+) -> list[str]:
+    """Validate a single JSON value against a subset of JSON Schema constraints."""
+    errors: list[str] = []
+
+    if "const" in prop_schema and not _json_equal(value, prop_schema["const"]):
+        errors.append(
+            f"{context} value {value!r} does not match const {prop_schema['const']!r}."
+        )
+
+    if "enum" in prop_schema:
+        enum_vals = prop_schema["enum"]
+        if not isinstance(enum_vals, list) or not any(
+            _json_equal(value, candidate) for candidate in enum_vals
+        ):
+            errors.append(
+                f"{context} value {value!r} is not in enum {enum_vals!r}."
+            )
+
+    expected_type = prop_schema.get("type")
+    if expected_type is not None:
+        allowed_types = (
+            [expected_type]
+            if isinstance(expected_type, str)
+            else list(expected_type)
+            if isinstance(expected_type, list)
+            else []
+        )
+        if allowed_types and not any(_matches_json_type(value, t) for t in allowed_types):
+            errors.append(
+                f"{context} has type {type(value).__name__}, expected {expected_type!r}."
+            )
+            return errors
+
+    if isinstance(value, list):
+        items_schema = prop_schema.get("items")
+        if isinstance(items_schema, Mapping):
+            for idx, item in enumerate(value):
+                errors.extend(
+                    _validate_value_against_json_schema(
+                        item,
+                        items_schema,
+                        context=f"{context}[{idx}]",
+                    )
+                )
+
+    if isinstance(value, dict) and any(
+        k in prop_schema for k in ("properties", "required", "additionalProperties")
+    ):
+        errors.extend(
+            _validate_object_against_json_schema(value, prop_schema, context=context)
+        )
+
+    return errors
+
+
+def _validate_object_against_json_schema(
+    obj: Any,
+    obj_schema: Mapping[str, Any],
+    *,
+    context: str,
+) -> list[str]:
+    """Validate a JSON object against required, properties, and additionalProperties."""
+    if not isinstance(obj, dict):
+        return [f"{context} must be an object, got {type(obj).__name__}."]
+
+    errors: list[str] = []
+    props = obj_schema.get("properties")
+    prop_map = props if isinstance(props, Mapping) else {}
+
+    required_keys = obj_schema.get("required")
+    if isinstance(required_keys, list):
+        for req_key in required_keys:
+            if req_key not in obj:
+                errors.append(f"{context} missing required field {req_key!r}.")
+
+    if obj_schema.get("additionalProperties") is False:
+        extra_keys = sorted(set(obj.keys()) - set(prop_map.keys()))
+        if extra_keys:
+            errors.append(
+                f"{context} contains undeclared field(s) disallowed by "
+                f"additionalProperties: {', '.join(extra_keys)}"
+            )
+
+    for key, val in obj.items():
+        if key not in prop_map:
+            continue
+        key_schema = prop_map[key]
+        if isinstance(key_schema, Mapping):
+            errors.extend(
+                _validate_value_against_json_schema(
+                    val,
+                    key_schema,
+                    context=f"{context}.{key}",
+                )
+            )
+
+    return errors
+
+
+def validate_adapter_output_against_schema(
+    output_obj: Any,
+    schema: Mapping[str, Any],
+) -> list[str]:
+    """Validate one tw_adapter.py CLI output against the spec Adapter Output Schema."""
+    if not isinstance(output_obj, dict):
+        return [f"Adapter output must be a JSON object, got {type(output_obj).__name__}."]
+
+    errors: list[str] = []
+    expected_envelope = {"role", "ok", "payload"}
+    missing_env = sorted(expected_envelope - set(output_obj.keys()))
+    if missing_env:
+        errors.append(
+            f"Adapter output missing envelope field(s): {', '.join(missing_env)}"
+        )
+    extra_env = sorted(set(output_obj.keys()) - expected_envelope)
+    if extra_env:
+        errors.append(
+            f"Adapter output contains unexpected envelope field(s): {', '.join(extra_env)}"
+        )
+
+    props = schema.get("properties")
+    if not isinstance(props, Mapping):
+        return errors + ["Adapter Output Schema missing 'properties' object."]
+
+    role_val = output_obj.get("role")
+    role_schema = props.get("role")
+    if isinstance(role_schema, Mapping):
+        errors.extend(
+            _validate_value_against_json_schema(
+                role_val,
+                role_schema,
+                context="adapter.role",
+            )
+        )
+    if not isinstance(role_val, str):
+        return errors
+
+    ok_val = output_obj.get("ok")
+    ok_schema = props.get("ok")
+    if isinstance(ok_schema, Mapping):
+        errors.extend(
+            _validate_value_against_json_schema(
+                ok_val,
+                ok_schema,
+                context="adapter.ok",
+            )
+        )
+
+    payload_val = output_obj.get("payload")
+    shared_payload_schema = props.get("payload")
+    if not isinstance(shared_payload_schema, Mapping):
+        errors.append("Adapter Output Schema missing 'properties.payload' object.")
+    else:
+        errors.extend(
+            _validate_object_against_json_schema(
+                payload_val,
+                shared_payload_schema,
+                context=f"adapter[{role_val}].shared_payload",
+            )
+        )
+
+    all_of = schema.get("allOf")
+    if not isinstance(all_of, list):
+        errors.append("Adapter Output Schema missing 'allOf' list.")
+        return errors
+
+    matched_branch: Mapping[str, Any] | None = None
+    for branch in all_of:
+        if not isinstance(branch, Mapping):
+            continue
+        if_obj = branch.get("if")
+        if_props = if_obj.get("properties") if isinstance(if_obj, Mapping) else None
+        if_role = if_props.get("role") if isinstance(if_props, Mapping) else None
+        if isinstance(if_role, Mapping) and if_role.get("const") == role_val:
+            matched_branch = branch
+            break
+
+    if matched_branch is None:
+        errors.append(
+            f"Adapter Output Schema allOf has no branch for role {role_val!r}."
+        )
+        return errors
+
+    then_obj = matched_branch.get("then")
+    then_props = then_obj.get("properties") if isinstance(then_obj, Mapping) else None
+    branch_payload_schema = (
+        then_props.get("payload") if isinstance(then_props, Mapping) else None
+    )
+    if not isinstance(branch_payload_schema, Mapping):
+        errors.append(
+            f"Adapter Output Schema allOf[{role_val}] missing then.properties.payload."
+        )
+        return errors
+
+    errors.extend(
+        _validate_object_against_json_schema(
+            payload_val,
+            branch_payload_schema,
+            context=f"adapter[{role_val}].payload",
+        )
+    )
+    return errors
+
+
+def validate_adapter_cli_outputs_contract(
+    outputs: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]],
+    schema: Mapping[str, Any],
+) -> list[str]:
+    """Validate a 5-role set of tw_adapter.py CLI outputs against the spec schema."""
+    errors: list[str] = []
+    by_role: dict[str, Mapping[str, Any]] = {}
+
+    if isinstance(outputs, Mapping):
+        for key_role, output_obj in outputs.items():
+            if not isinstance(output_obj, Mapping):
+                errors.append(
+                    f"Output for role {key_role!r} must be an object, got {type(output_obj).__name__}."
+                )
+                continue
+            actual_role = output_obj.get("role")
+            if actual_role != key_role:
+                errors.append(
+                    f"Role key {key_role!r} does not match output role {actual_role!r}."
+                )
+            by_role[str(key_role)] = output_obj
+            errors.extend(validate_adapter_output_against_schema(output_obj, schema))
+    else:
+        for idx, output_obj in enumerate(outputs):
+            if not isinstance(output_obj, Mapping):
+                errors.append(
+                    f"Output[{idx}] must be an object, got {type(output_obj).__name__}."
+                )
+                continue
+            role_val = output_obj.get("role")
+            if isinstance(role_val, str):
+                if role_val in by_role:
+                    errors.append(f"Duplicate output for role {role_val!r}.")
+                by_role[role_val] = output_obj
+            errors.extend(validate_adapter_output_against_schema(output_obj, schema))
+
+    missing_roles = [r for r in _EXPECTED_TW_ROLES if r not in by_role]
+    if missing_roles:
+        errors.append(
+            "Missing adapter CLI output(s) for role(s): " + ", ".join(missing_roles)
+        )
+
+    return errors
+
+
+def _build_isolated_tw_cli_workspace(
+    work_dir: Path,
+) -> tuple[Path, Path, Path, Path, Path, Path]:
+    """Populate an isolated temporary corpus, report, and staged draft for 5-role CLI checks."""
+    docs_dir = work_dir / "docs"
+    corpus_docs = work_dir / "corpus" / "docs"
+    staging_dir = work_dir / "staging"
+    reports_dir = work_dir / "reports"
+    home_dir = work_dir / "home"
+    for directory in (docs_dir, corpus_docs, staging_dir, reports_dir, home_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    owner_src = docs_dir / "owner-rule.md"
+    owner_text = (
+        "# Isolated Owner Rule\n"
+        "Rule 1: m6_contract_keyword approved active constraint.\n"
+        "Rule 2: deterministic verification baseline.\n"
+    )
+    owner_src.write_text(owner_text, encoding="utf-8")
+    owner_sha = hashlib.sha256(owner_text.encode("utf-8")).hexdigest()
+
+    (corpus_docs / "starter-010.md").write_text(
+        "---\n"
+        'title: "M6 Approved Contract Rule"\n'
+        'doc_id: "starter-010"\n'
+        'document_type: "adr"\n'
+        'status: "approved"\n'
+        'owner: "maintainer"\n'
+        "supersedes: []\n"
+        "sources:\n"
+        '  - id: "S01"\n'
+        '    kind: "local_owner_doc"\n'
+        '    ref: "owner-rule.md"\n'
+        '    lines: "L1-L3"\n'
+        f'    sha256: "{owner_sha}"\n'
+        '    role: "baseline"\n'
+        "---\n\n"
+        "# starter-010\n\n"
+        "Contains m6_contract_keyword for real explorer and planner retrieval.\n",
+        encoding="utf-8",
+    )
+
+    (corpus_docs / "starter-020.md").write_text(
+        "---\n"
+        'title: "M6 Draft Excluded Rule"\n'
+        'doc_id: "starter-020"\n'
+        'document_type: "guide"\n'
+        'status: "draft"\n'
+        'owner: "maintainer"\n'
+        "supersedes: []\n"
+        "---\n\n"
+        "# starter-020\n\n"
+        "Contains m6_contract_keyword as draft so planner excludes it.\n",
+        encoding="utf-8",
+    )
+
+    report_file = reports_dir / "audit_report.md"
+    report_file.write_text(
+        "# Audit Report\n\nVerified against [doc:starter-010] baseline.\n",
+        encoding="utf-8",
+    )
+
+    staged_draft = staging_dir / "starter-099.md"
+    staged_draft.write_text(
+        "---\n"
+        'title: "M6 Valid Staged Draft"\n'
+        'doc_id: "starter-099"\n'
+        'document_type: "guide"\n'
+        "status: draft\n"
+        'owner: "maintainer"\n'
+        "sources:\n"
+        "  - id: S01\n"
+        "    kind: owner_statement\n"
+        '    date: "2026-10-01"\n'
+        '    summary: "Isolated M6 contract verification draft."\n'
+        "supersedes: []\n"
+        "---\n\n"
+        "# starter-099\n\n"
+        "Valid staged draft without deny pattern hits.\n",
+        encoding="utf-8",
+    )
+
+    return (docs_dir, work_dir / "corpus", staging_dir, report_file, staged_draft, home_dir)
+
+
+def _collect_real_tw_adapter_cli_outputs(
+    tw_adapter_path: Path,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Run real 5-role tw_adapter.py subcommands against an isolated temp index."""
+    resolved_adapter = tw_adapter_path.resolve()
+    if len(resolved_adapter.parents) < 3:
+        return (
+            {},
+            [f"Invalid tw_adapter.py path layout (cannot locate rag-lib parent): {resolved_adapter.name}"],
+        )
+    rag_lib = resolved_adapter.parents[1]
+    rag_cli = rag_lib / "rag.py"
+    starter_profile = rag_lib / "profiles" / "starter.profile.json"
+    missing_deps: list[str] = []
+    if not rag_cli.is_file():
+        missing_deps.append("Missing required tw_adapter CLI dependency: rag.py")
+    if not starter_profile.is_file():
+        missing_deps.append(
+            "Missing required tw_adapter CLI dependency: profiles/starter.profile.json"
+        )
+    if missing_deps:
+        return ({}, missing_deps)
+
+    rag_root = rag_lib.parents[1] if len(rag_lib.parents) >= 2 else rag_lib.parent
+    effective_root = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else registry.find_repo_root()
+    )
+    scratch_root = effective_root / ".scratch"
+    scratch_parent = scratch_root / "loop-hardening"
+    scratch_parent.mkdir(parents=True, exist_ok=True)
+
+    py_exe = sys.executable or "/usr/bin/python3"
+    errors: list[str] = []
+    outputs: dict[str, dict[str, Any]] = {}
+
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="kevh-tw-cli-",
+            dir=str(scratch_parent),
+        ) as tmp_dir:
+            work_dir = Path(tmp_dir)
+            docs_dir, corpus_dir, staging_dir, report_file, staged_draft, home_dir = (
+                _build_isolated_tw_cli_workspace(work_dir)
+            )
+            db_path = work_dir / "index.sqlite"
+
+            iso_env = os.environ.copy()
+            iso_env["HOME"] = str(home_dir)
+            iso_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+            idx_proc = subprocess.run(
+                [
+                    py_exe,
+                    str(rag_cli),
+                    "index",
+                    "--db",
+                    str(db_path),
+                    "--corpus",
+                    f"{starter_profile}:{corpus_dir}",
+                ],
+                cwd=str(rag_root),
+                env=iso_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if idx_proc.returncode != 0:
+                errors.append(
+                    f"Failed to build isolated tw_adapter test index (rc={idx_proc.returncode}): "
+                    f"{idx_proc.stderr.strip()}"
+                )
+                return ({}, errors)
+
+            role_cmds: dict[str, list[str]] = {
+                "explorer": [
+                    "explorer",
+                    "--db",
+                    str(db_path),
+                    "--text",
+                    "m6_contract_keyword",
+                    "--docs-path",
+                    str(docs_dir),
+                ],
+                "planner": [
+                    "planner",
+                    "--db",
+                    str(db_path),
+                    "--text",
+                    "m6_contract_keyword",
+                    "--docs-path",
+                    str(docs_dir),
+                ],
+                "builder": [
+                    "builder",
+                    "--db",
+                    str(db_path),
+                    "--doc-id",
+                    "starter-010",
+                    "--docs-path",
+                    str(docs_dir),
+                ],
+                "auditor": [
+                    "auditor",
+                    "--db",
+                    str(db_path),
+                    "--report",
+                    str(report_file),
+                    "--docs-path",
+                    str(docs_dir),
+                ],
+                "sentinel": [
+                    "sentinel",
+                    "--profile",
+                    str(starter_profile),
+                    "--file",
+                    str(staged_draft),
+                    "--staging-dir",
+                    str(staging_dir),
+                    "--corpus-root",
+                    str(corpus_dir),
+                ],
+            }
+
+            for role_name, role_args in role_cmds.items():
+                proc = subprocess.run(
+                    [py_exe, str(resolved_adapter), *role_args],
+                    cwd=str(rag_root),
+                    env=iso_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    errors.append(
+                        f"Real tw_adapter.py {role_name!r} CLI failed (rc={proc.returncode}): "
+                        f"{proc.stderr.strip() or proc.stdout.strip()}"
+                    )
+                    continue
+                try:
+                    parsed = json.loads(proc.stdout)
+                except json.JSONDecodeError as exc:
+                    errors.append(
+                        f"Real tw_adapter.py {role_name!r} CLI emitted invalid JSON: {exc}"
+                    )
+                    continue
+                if not isinstance(parsed, dict):
+                    errors.append(
+                        f"Real tw_adapter.py {role_name!r} CLI output must be a JSON object."
+                    )
+                    continue
+                outputs[role_name] = parsed
+    finally:
+        for dir_to_prune in (scratch_parent, scratch_root):
+            try:
+                if dir_to_prune.is_dir() and not any(dir_to_prune.iterdir()):
+                    dir_to_prune.rmdir()
+            except OSError:
+                pass
+
+    return (outputs, errors)
+
+
+def _check_adapter_cli_outputs_compat(
+    text: str,
+    *,
+    repo_root: Path,
+    schema_errors: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """Run real 5-role tw_adapter.py CLI outputs and validate them against spec schema."""
+    if schema_errors:
+        return ([], [])
+
+    try:
+        tw_adapter_path = _common.resolve_alias_file(
+            _TW_ADAPTER_ALIAS,
+            _TW_ADAPTER_REL,
+            repo_root=repo_root,
+        )
+    except (OSError, KeyError, ValueError) as exc:
+        return (
+            [],
+            [
+                f"Failed to resolve @{_TW_ADAPTER_ALIAS}/{_TW_ADAPTER_REL} "
+                f"for 5-role CLI verification: {exc}"
+            ],
+        )
+
+    if tw_adapter_path is None:
+        return (
+            [],
+            [
+                f"Upstream adapter file @{_TW_ADAPTER_ALIAS}/{_TW_ADAPTER_REL} "
+                "does not exist for 5-role CLI verification."
+            ],
+        )
+
+    schemas, parse_errors = _extract_adapter_output_schemas(text)
+    if parse_errors:
+        return ([], list(parse_errors))
+    if not schemas:
+        return (
+            [],
+            ["Missing Adapter Output JSON Schema fenced block for 5-role CLI verification."],
+        )
+
+    outputs_by_role, collect_errors = _collect_real_tw_adapter_cli_outputs(
+        tw_adapter_path,
+        repo_root=repo_root,
+    )
+    errors = list(collect_errors)
+    checked_roles = [r for r in _EXPECTED_TW_ROLES if r in outputs_by_role]
+
+    if not outputs_by_role:
+        if not errors:
+            errors.append(
+                "Real 5-role tw_adapter.py CLI verification produced no role outputs."
+            )
+        return (checked_roles, errors)
+
+    for _start_line, schema in schemas:
+        errors.extend(validate_adapter_cli_outputs_contract(outputs_by_role, schema))
+
+    missing_roles = [r for r in _EXPECTED_TW_ROLES if r not in outputs_by_role]
+    if missing_roles and not any("Missing adapter CLI output(s)" in err for err in errors):
+        errors.append(
+            "Real 5-role tw_adapter.py CLI verification incomplete; missing role(s): "
+            + ", ".join(missing_roles)
+        )
+
+    exp_payload = outputs_by_role.get("explorer", {}).get("payload")
+    if isinstance(exp_payload, dict) and not exp_payload.get("hits"):
+        errors.append("Real tw_adapter.py 'explorer' CLI output returned empty 'hits'.")
+
+    plan_payload = outputs_by_role.get("planner", {}).get("payload")
+    if isinstance(plan_payload, dict):
+        if not plan_payload.get("constraints"):
+            errors.append(
+                "Real tw_adapter.py 'planner' CLI output returned empty 'constraints'."
+            )
+        if not plan_payload.get("excluded"):
+            errors.append(
+                "Real tw_adapter.py 'planner' CLI output returned empty 'excluded'."
+            )
+
+    return (checked_roles, errors)
+
+
 def check(
     doc_path: Path | str | None = None,
     *,
@@ -900,6 +1820,12 @@ def check(
     )
     errors.extend(adapter_compat_errors)
 
+    # 8. Real 5-role tw_adapter.py CLI output contract verification against spec schema
+    adapter_cli_checked, adapter_cli_errors = _check_adapter_cli_outputs_compat(
+        text, repo_root=base_root, schema_errors=adapter_compat_errors
+    )
+    errors.extend(adapter_cli_errors)
+
     return {
         "ok": len(errors) == 0,
         "spec": SPEC_NAME,
@@ -908,6 +1834,7 @@ def check(
         "refs_checked": len(refs_to_validate),
         "nodes_checked": len(check_node_ids),
         "adapter_roles_checked": adapter_roles_checked,
+        "adapter_cli_checked": adapter_cli_checked,
         "raw_rag_json_evidence": raw_rag_json_evidence,
         "raw_rag_json_path": raw_evidence_meta["path"],
         "raw_rag_json_lines": raw_evidence_meta["line_count"],

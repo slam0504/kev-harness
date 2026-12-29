@@ -15,9 +15,12 @@ import uuid
 import pytest
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+for _extra_dir in (str(_SCRIPTS_DIR), str(_SRC_DIR)):
+    if _extra_dir not in sys.path:
+        sys.path.insert(0, _extra_dir)
 
+from kevh import registry  # noqa: E402
 from spec_checks import _common, workflow_rag  # noqa: E402
 
 
@@ -60,6 +63,13 @@ def test_real_workflow_rag_spec_passes_both_pythons(repo_root: Path) -> None:
     assert payload["refs_checked"] > 0
     assert payload["nodes_checked"] == 15
     assert payload["private_mode"] is False
+    assert payload["adapter_cli_checked"] == [
+        "explorer",
+        "planner",
+        "builder",
+        "auditor",
+        "sentinel",
+    ]
     assert payload["raw_rag_json_evidence"] == "SKIPPED_PUBLIC_MODE"
     assert payload["raw_rag_json_lines"] is None
     assert payload["raw_rag_json_path"] is None
@@ -88,6 +98,13 @@ def test_valid_fixture_passes(repo_root: Path) -> None:
     assert proc_json.returncode == 0, proc_json.stderr
     payload = json.loads(proc_json.stdout)
     assert payload["private_mode"] is False
+    assert payload["adapter_cli_checked"] == [
+        "explorer",
+        "planner",
+        "builder",
+        "auditor",
+        "sentinel",
+    ]
     assert payload["raw_rag_json_evidence"] == "SKIPPED_PUBLIC_MODE"
     assert payload["raw_rag_json_lines"] is None
 
@@ -939,3 +956,765 @@ def test_adapter_payload_schema_rejects_missing_allof_or_branch_required(
         res_req = workflow_rag.check(doc_path=bad_req, repo_root=repo_root)
         assert res_req["ok"] is False
         assert any(role_name in err and "required" in err for err in res_req["errors"])
+
+
+def _write_synthetic_adapter_module(tmp_path: Path, body_src: str) -> Path:
+    adapter_file = tmp_path / "tw_adapter_synthetic.py"
+    adapter_file.write_text(body_src, encoding="utf-8")
+    return adapter_file
+
+
+def test_extract_tw_adapter_role_payloads_supports_local_var_with_conditional_optional_keys(
+    tmp_path: Path,
+) -> None:
+    src = """
+def _cmd_explorer(args):
+    payload: dict[str, object] = {
+        "query": {},
+        "result": "HITS",
+        "index": {},
+        "hits": [],
+        "warnings": [],
+    }
+    if args.include_neighbors:
+        payload["neighbors"] = []
+    _emit_role_result("explorer", True, payload)
+
+def _cmd_planner(args):
+    payload = {
+        "query": {},
+        "index": {},
+        "constraints": [],
+        "excluded": [],
+        "warnings": [],
+    }
+    if args.include_neighbors:
+        payload["neighbors"] = []
+    _emit_role_result("planner", True, payload)
+
+def _cmd_builder():
+    _emit_role_result("builder", True, {"checked": [], "failures": []})
+
+def _cmd_auditor():
+    _emit_role_result("auditor", True, {"citations": [], "checked": [], "failures": []})
+
+def _cmd_sentinel():
+    _emit_role_result("sentinel", True, {"profile": "starter", "violations": [], "violation_codes": []})
+"""
+    mod_path = _write_synthetic_adapter_module(tmp_path, src)
+    extracted = workflow_rag._extract_tw_adapter_role_payloads(mod_path)
+    assert set(extracted["explorer"]) == {"query", "result", "index", "hits", "warnings"}
+    assert set(extracted["planner"]) == {"query", "index", "constraints", "excluded", "warnings"}
+    assert set(extracted["builder"]) == {"checked", "failures"}
+    assert set(extracted["auditor"]) == {"citations", "checked", "failures"}
+    assert set(extracted["sentinel"]) == {"profile", "violations", "violation_codes"}
+
+
+@pytest.mark.parametrize(
+    ("case_name", "explorer_fn"),
+    [
+        (
+            "dynamic_call_source",
+            """
+def _cmd_explorer():
+    payload = build_payload()
+    _emit_role_result("explorer", True, payload)
+""",
+        ),
+        (
+            "double_initialization",
+            """
+def _cmd_explorer():
+    payload = {"query": {}, "result": "HITS", "index": {}, "hits": [], "warnings": []}
+    payload = {"query": {}, "result": "NO_HITS", "index": {}, "hits": [], "warnings": []}
+    _emit_role_result("explorer", True, payload)
+""",
+        ),
+        (
+            "dynamic_subscript_mutation",
+            """
+def _cmd_explorer(dyn_key):
+    payload = {"query": {}, "result": "HITS", "index": {}, "hits": [], "warnings": []}
+    if dyn_key:
+        payload[dyn_key] = []
+    _emit_role_result("explorer", True, payload)
+""",
+        ),
+        (
+            "opaque_update_mutation",
+            """
+def _cmd_explorer(extra):
+    payload = {"query": {}, "result": "HITS", "index": {}, "hits": [], "warnings": []}
+    payload.update(extra)
+    _emit_role_result("explorer", True, payload)
+""",
+        ),
+        (
+            "parameter_payload",
+            """
+def _cmd_explorer(payload):
+    _emit_role_result("explorer", True, payload)
+""",
+        ),
+        (
+            "dict_unpacking",
+            """
+def _cmd_explorer(extra):
+    payload = {"query": {}, "result": "HITS", **extra}
+    _emit_role_result("explorer", True, payload)
+""",
+        ),
+        (
+            "conditional_reassignment",
+            """
+def _cmd_explorer(flag):
+    payload = {"query": {}, "result": "HITS", "index": {}, "hits": [], "warnings": []}
+    if flag:
+        payload = {"other": 1}
+    _emit_role_result("explorer", True, payload)
+""",
+        ),
+        (
+            "passed_to_helper_before_emit",
+            """
+def _cmd_explorer():
+    payload = {"query": {}, "result": "HITS", "index": {}, "hits": [], "warnings": []}
+    mutate_payload(payload)
+    _emit_role_result("explorer", True, payload)
+""",
+        ),
+    ],
+)
+def test_extract_tw_adapter_role_payloads_fails_closed_on_unresolvable_var(
+    tmp_path: Path,
+    case_name: str,
+    explorer_fn: str,
+) -> None:
+    src = explorer_fn + """
+def _cmd_planner():
+    _emit_role_result("planner", True, {"query": {}, "index": {}, "constraints": [], "excluded": [], "warnings": []})
+def _cmd_builder():
+    _emit_role_result("builder", True, {"checked": [], "failures": []})
+def _cmd_auditor():
+    _emit_role_result("auditor", True, {"citations": [], "checked": [], "failures": []})
+def _cmd_sentinel():
+    _emit_role_result("sentinel", True, {"profile": "starter", "violations": [], "violation_codes": []})
+"""
+    mod_path = _write_synthetic_adapter_module(tmp_path, src)
+    with pytest.raises(ValueError):
+        workflow_rag._extract_tw_adapter_role_payloads(mod_path)
+
+
+def _build_isolated_tw_cli_fixture(
+    repo_root: Path,
+    tmp_path: Path,
+) -> tuple[Path, Path, dict[str, Path], dict[str, str]]:
+    """Build an isolated minimal RAG index and artifacts for real 5-role tw_adapter.py execution."""
+    tw_adapter = _common.resolve_alias_file(
+        "rag-harness",
+        "setup/rag-lib/teamwork/tw_adapter.py",
+        repo_root=repo_root,
+    )
+    assert tw_adapter is not None and tw_adapter.is_file()
+    rag_lib = tw_adapter.parents[1]
+    rag_root = rag_lib.parents[1]
+    rag_cli = rag_lib / "rag.py"
+    starter_profile = rag_lib / "profiles" / "starter.profile.json"
+    assert rag_cli.is_file() and starter_profile.is_file()
+
+    work = tmp_path / "tw-cli-isolated"
+    docs_dir = work / "docs"
+    corpus_docs = work / "corpus" / "docs"
+    staging_dir = work / "staging"
+    reports_dir = work / "reports"
+    home_dir = work / "home"
+    for d in (docs_dir, corpus_docs, staging_dir, reports_dir, home_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    owner_src = docs_dir / "owner-rule.md"
+    owner_text = (
+        "# Isolated Owner Rule\n"
+        "Rule 1: m6_contract_keyword approved active constraint.\n"
+        "Rule 2: deterministic verification baseline.\n"
+    )
+    owner_src.write_text(owner_text, encoding="utf-8")
+    owner_sha = hashlib.sha256(owner_text.encode("utf-8")).hexdigest()
+
+    approved_doc = corpus_docs / "starter-010.md"
+    approved_doc.write_text(
+        "---\n"
+        'title: "M6 Approved Contract Rule"\n'
+        'doc_id: "starter-010"\n'
+        'document_type: "adr"\n'
+        'status: "approved"\n'
+        'owner: "maintainer"\n'
+        "supersedes: []\n"
+        "sources:\n"
+        '  - id: "S01"\n'
+        '    kind: "local_owner_doc"\n'
+        '    ref: "owner-rule.md"\n'
+        '    lines: "L1-L3"\n'
+        f'    sha256: "{owner_sha}"\n'
+        '    role: "baseline"\n'
+        "---\n\n"
+        "# starter-010\n\n"
+        "Contains m6_contract_keyword for real explorer and planner retrieval.\n",
+        encoding="utf-8",
+    )
+
+    draft_doc = corpus_docs / "starter-020.md"
+    draft_doc.write_text(
+        "---\n"
+        'title: "M6 Draft Excluded Rule"\n'
+        'doc_id: "starter-020"\n'
+        'document_type: "guide"\n'
+        'status: "draft"\n'
+        'owner: "maintainer"\n'
+        "supersedes: []\n"
+        "---\n\n"
+        "# starter-020\n\n"
+        "Contains m6_contract_keyword as draft so planner excludes it.\n",
+        encoding="utf-8",
+    )
+
+    report_file = reports_dir / "audit_report.md"
+    report_file.write_text(
+        "# Audit Report\n\nVerified against [doc:starter-010] baseline.\n",
+        encoding="utf-8",
+    )
+
+    draft_stage_file = staging_dir / "starter-099.md"
+    draft_stage_file.write_text(
+        "---\n"
+        'title: "M6 Valid Staged Draft"\n'
+        'doc_id: "starter-099"\n'
+        'document_type: "guide"\n'
+        "status: draft\n"
+        'owner: "maintainer"\n'
+        "sources:\n"
+        "  - id: S01\n"
+        "    kind: owner_statement\n"
+        '    date: "2026-10-01"\n'
+        '    summary: "Isolated M6 contract verification draft."\n'
+        "supersedes: []\n"
+        "---\n\n"
+        "# starter-099\n\n"
+        "Valid staged draft without deny pattern hits.\n",
+        encoding="utf-8",
+    )
+
+    db_path = work / "index.sqlite"
+    iso_env = os.environ.copy()
+    iso_env["HOME"] = str(home_dir)
+    iso_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    idx_proc = subprocess.run(
+        [
+            sys.executable,
+            str(rag_cli),
+            "index",
+            "--db",
+            str(db_path),
+            "--corpus",
+            f"{starter_profile}:{work / 'corpus'}",
+        ],
+        cwd=str(rag_root),
+        env=iso_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert idx_proc.returncode == 0, f"rag.py index failed:\n{idx_proc.stdout}\n{idx_proc.stderr}"
+
+    paths = {
+        "rag_root": rag_root,
+        "tw_adapter": tw_adapter,
+        "profile": starter_profile,
+        "db": db_path,
+        "docs": docs_dir,
+        "corpus": work / "corpus",
+        "staging": staging_dir,
+        "report": report_file,
+        "staged_draft": draft_stage_file,
+    }
+    return tw_adapter, db_path, paths, iso_env
+
+
+def _run_tw_adapter_role(
+    paths: dict[str, Path],
+    iso_env: dict[str, str],
+    role_args: list[str],
+) -> dict[str, Any]:
+    proc = subprocess.run(
+        [sys.executable, str(paths["tw_adapter"]), *role_args],
+        cwd=str(paths["rag_root"]),
+        env=iso_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"tw_adapter.py {role_args[0]} failed (rc={proc.returncode}):\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    return json.loads(proc.stdout)
+
+
+def _load_real_adapter_schema(repo_root: Path) -> dict[str, Any]:
+    spec_text = (repo_root / "docs" / "workflow-rag-integration-spec.md").read_text(
+        encoding="utf-8"
+    )
+    schemas, parse_errors = workflow_rag._extract_adapter_output_schemas(spec_text)
+    assert not parse_errors
+    assert len(schemas) == 1
+    return schemas[0][1]
+
+
+def test_real_five_role_cli_outputs_satisfy_spec_schema_contract(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    _tw_adapter, db_path, paths, iso_env = _build_isolated_tw_cli_fixture(repo_root, tmp_path)
+    schema = _load_real_adapter_schema(repo_root)
+
+    role_outputs: dict[str, dict[str, Any]] = {
+        "explorer": _run_tw_adapter_role(
+            paths,
+            iso_env,
+            [
+                "explorer",
+                "--db",
+                str(db_path),
+                "--text",
+                "m6_contract_keyword",
+                "--docs-path",
+                str(paths["docs"]),
+            ],
+        ),
+        "planner": _run_tw_adapter_role(
+            paths,
+            iso_env,
+            [
+                "planner",
+                "--db",
+                str(db_path),
+                "--text",
+                "m6_contract_keyword",
+                "--docs-path",
+                str(paths["docs"]),
+            ],
+        ),
+        "builder": _run_tw_adapter_role(
+            paths,
+            iso_env,
+            [
+                "builder",
+                "--db",
+                str(db_path),
+                "--doc-id",
+                "starter-010",
+                "--docs-path",
+                str(paths["docs"]),
+            ],
+        ),
+        "auditor": _run_tw_adapter_role(
+            paths,
+            iso_env,
+            [
+                "auditor",
+                "--db",
+                str(db_path),
+                "--report",
+                str(paths["report"]),
+                "--docs-path",
+                str(paths["docs"]),
+            ],
+        ),
+        "sentinel": _run_tw_adapter_role(
+            paths,
+            iso_env,
+            [
+                "sentinel",
+                "--profile",
+                str(paths["profile"]),
+                "--file",
+                str(paths["staged_draft"]),
+                "--staging-dir",
+                str(paths["staging"]),
+                "--corpus-root",
+                str(paths["corpus"]),
+            ],
+        ),
+    }
+
+    errors = workflow_rag.validate_adapter_cli_outputs_contract(role_outputs, schema)
+    assert errors == [], errors
+
+    exp_payload = role_outputs["explorer"]["payload"]
+    assert role_outputs["explorer"]["ok"] is True
+    assert exp_payload["result"] == "HITS"
+    assert len(exp_payload["hits"]) >= 1
+    assert "constraints" not in exp_payload
+    assert "excluded" not in exp_payload
+
+    plan_payload = role_outputs["planner"]["payload"]
+    assert role_outputs["planner"]["ok"] is True
+    assert [item["doc_id"] for item in plan_payload["constraints"]] == ["starter-010"]
+    assert [item["doc_id"] for item in plan_payload["excluded"]] == ["starter-020"]
+    assert plan_payload["excluded"][0]["reason"] == "not_approved"
+    assert "hits" not in plan_payload
+
+    build_payload = role_outputs["builder"]["payload"]
+    assert role_outputs["builder"]["ok"] is True
+    assert [item["doc_id"] for item in build_payload["checked"]] == ["starter-010"]
+    assert build_payload["failures"] == []
+
+    aud_payload = role_outputs["auditor"]["payload"]
+    assert role_outputs["auditor"]["ok"] is True
+    assert aud_payload["citations"] == ["starter-010"]
+    assert [item["doc_id"] for item in aud_payload["checked"]] == ["starter-010"]
+    assert aud_payload["failures"] == []
+
+    sent_payload = role_outputs["sentinel"]["payload"]
+    assert role_outputs["sentinel"]["ok"] is True
+    assert sent_payload["profile"] == "starter"
+    assert sent_payload["violations"] == []
+    assert sent_payload["violation_codes"] == []
+
+
+def test_real_cli_output_contract_rejects_missing_required_type_error_and_extra_optional(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    _tw_adapter, db_path, paths, iso_env = _build_isolated_tw_cli_fixture(repo_root, tmp_path)
+    schema = _load_real_adapter_schema(repo_root)
+
+    real_explorer = _run_tw_adapter_role(
+        paths,
+        iso_env,
+        ["explorer", "--db", str(db_path), "--text", "m6_contract_keyword", "--docs-path", str(paths["docs"])],
+    )
+    real_planner = _run_tw_adapter_role(
+        paths,
+        iso_env,
+        ["planner", "--db", str(db_path), "--text", "m6_contract_keyword", "--docs-path", str(paths["docs"])],
+    )
+    real_builder = _run_tw_adapter_role(
+        paths,
+        iso_env,
+        ["builder", "--db", str(db_path), "--doc-id", "starter-010", "--docs-path", str(paths["docs"])],
+    )
+    real_auditor = _run_tw_adapter_role(
+        paths,
+        iso_env,
+        ["auditor", "--db", str(db_path), "--report", str(paths["report"]), "--docs-path", str(paths["docs"])],
+    )
+    real_sentinel = _run_tw_adapter_role(
+        paths,
+        iso_env,
+        [
+            "sentinel",
+            "--profile",
+            str(paths["profile"]),
+            "--file",
+            str(paths["staged_draft"]),
+            "--staging-dir",
+            str(paths["staging"]),
+            "--corpus-root",
+            str(paths["corpus"]),
+        ],
+    )
+
+    # 1. Missing required fields across roles
+    for base_obj, missing_key in (
+        (real_explorer, "hits"),
+        (real_planner, "constraints"),
+        (real_planner, "excluded"),
+        (real_builder, "failures"),
+        (real_auditor, "citations"),
+        (real_sentinel, "violation_codes"),
+    ):
+        mutated = json.loads(json.dumps(base_obj))
+        mutated["payload"].pop(missing_key)
+        errs = workflow_rag.validate_adapter_output_against_schema(mutated, schema)
+        assert errs, f"expected error when dropping {missing_key!r} from {base_obj['role']}"
+        assert any(missing_key in e for e in errs)
+
+    # 2. Type errors & invalid structures (including bool vs int / bad array item / bad enum)
+    bad_hits_type = json.loads(json.dumps(real_explorer))
+    bad_hits_type["payload"]["hits"] = {"not": "a list"}
+    assert workflow_rag.validate_adapter_output_against_schema(bad_hits_type, schema)
+
+    bad_hits_item = json.loads(json.dumps(real_explorer))
+    bad_hits_item["payload"]["hits"] = ["invalid-string-item"]
+    assert workflow_rag.validate_adapter_output_against_schema(bad_hits_item, schema)
+
+    bad_result_enum = json.loads(json.dumps(real_explorer))
+    bad_result_enum["payload"]["result"] = "UNKNOWN_STATE"
+    assert workflow_rag.validate_adapter_output_against_schema(bad_result_enum, schema)
+
+    bad_citations_item = json.loads(json.dumps(real_auditor))
+    bad_citations_item["payload"]["citations"] = [123]
+    assert workflow_rag.validate_adapter_output_against_schema(bad_citations_item, schema)
+
+    bad_ok_type = json.loads(json.dumps(real_builder))
+    bad_ok_type["ok"] = "true"
+    assert workflow_rag.validate_adapter_output_against_schema(bad_ok_type, schema)
+
+    assert workflow_rag.validate_adapter_output_against_schema(["not-an-object"], schema)
+
+    # 3. Undeclared extra optional field (real --include-neighbors output + synthetic extra keys)
+    real_explorer_neighbors = _run_tw_adapter_role(
+        paths,
+        iso_env,
+        [
+            "explorer",
+            "--db",
+            str(db_path),
+            "--text",
+            "m6_contract_keyword",
+            "--docs-path",
+            str(paths["docs"]),
+            "--include-neighbors",
+        ],
+    )
+    assert "neighbors" in real_explorer_neighbors["payload"]
+    neighbor_errs = workflow_rag.validate_adapter_output_against_schema(
+        real_explorer_neighbors, schema
+    )
+    assert neighbor_errs
+    assert any("neighbors" in e for e in neighbor_errs)
+
+    for base_obj in (real_planner, real_builder, real_auditor, real_sentinel):
+        extra_payload = json.loads(json.dumps(base_obj))
+        extra_payload["payload"]["undeclared_optional"] = []
+        errs = workflow_rag.validate_adapter_output_against_schema(extra_payload, schema)
+        assert errs
+        assert any("undeclared_optional" in e for e in errs)
+
+    extra_envelope = json.loads(json.dumps(real_builder))
+    extra_envelope["extra_envelope_key"] = "unexpected"
+    assert workflow_rag.validate_adapter_output_against_schema(extra_envelope, schema)
+
+    # 4. Missing role coverage in contract check
+    incomplete_roles = {
+        "explorer": real_explorer,
+        "planner": real_planner,
+        "builder": real_builder,
+        "auditor": real_auditor,
+    }
+    missing_role_errs = workflow_rag.validate_adapter_cli_outputs_contract(
+        incomplete_roles, schema
+    )
+    assert any("sentinel" in e for e in missing_role_errs)
+
+
+def test_workflow_rag_check_executes_real_cli_and_fails_closed_on_corrupted_cli_output(
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res_ok = workflow_rag.check(repo_root=repo_root)
+    assert res_ok["ok"] is True, res_ok["errors"]
+    assert res_ok["adapter_cli_checked"] == [
+        "explorer",
+        "planner",
+        "builder",
+        "auditor",
+        "sentinel",
+    ]
+
+    real_outputs, collect_errors = workflow_rag._collect_real_tw_adapter_cli_outputs(
+        _common.resolve_alias_file(
+            "rag-harness",
+            "setup/rag-lib/teamwork/tw_adapter.py",
+            repo_root=repo_root,
+        )
+    )
+    assert collect_errors == []
+    assert set(real_outputs.keys()) == {"explorer", "planner", "builder", "auditor", "sentinel"}
+
+    # Missing required field in real CLI output must fail check()
+    bad_missing = json.loads(json.dumps(real_outputs))
+    bad_missing["explorer"]["payload"].pop("hits")
+    monkeypatch.setattr(
+        workflow_rag,
+        "_collect_real_tw_adapter_cli_outputs",
+        lambda _path, **_kwargs: (bad_missing, []),
+    )
+    res_missing = workflow_rag.check(repo_root=repo_root)
+    assert res_missing["ok"] is False
+    assert any("hits" in err for err in res_missing["errors"])
+
+    # Type error in real CLI output must fail check()
+    bad_type = json.loads(json.dumps(real_outputs))
+    bad_type["auditor"]["payload"]["citations"] = [42]
+    monkeypatch.setattr(
+        workflow_rag,
+        "_collect_real_tw_adapter_cli_outputs",
+        lambda _path, **_kwargs: (bad_type, []),
+    )
+    res_type = workflow_rag.check(repo_root=repo_root)
+    assert res_type["ok"] is False
+    assert any("citations" in err for err in res_type["errors"])
+
+    # Undeclared extra optional field in real CLI output must fail check()
+    bad_extra = json.loads(json.dumps(real_outputs))
+    bad_extra["planner"]["payload"]["neighbors"] = []
+    monkeypatch.setattr(
+        workflow_rag,
+        "_collect_real_tw_adapter_cli_outputs",
+        lambda _path, **_kwargs: (bad_extra, []),
+    )
+    res_extra = workflow_rag.check(repo_root=repo_root)
+    assert res_extra["ok"] is False
+    assert any("neighbors" in err for err in res_extra["errors"])
+
+
+def _setup_synthetic_public_repo_with_rag_deps(
+    repo_root: Path,
+    base_dir: Path,
+    *,
+    include_rag_cli: bool,
+    include_starter_profile: bool,
+) -> Path:
+    """Create a synthetic repo whose rag-harness alias selectively omits CLI dependencies."""
+    fake_repo = base_dir / "repo"
+    (fake_repo / "config").mkdir(parents=True, exist_ok=True)
+    for cfg_name in ("nodes.json", "thresholds.json", "secret_patterns.txt"):
+        shutil.copy2(repo_root / "config" / cfg_name, fake_repo / "config" / cfg_name)
+
+    real_roots = json.loads((repo_root / "config" / "roots.json").read_text(encoding="utf-8"))
+    resolved_roots: dict[str, str] = {}
+    for alias in real_roots:
+        if alias == "rag-harness":
+            continue
+        link_path = base_dir / f"alias-{alias}"
+        if not link_path.exists():
+            link_path.symlink_to(registry.resolve_root(alias, repo_root=repo_root))
+        resolved_roots[alias] = os.path.relpath(link_path, fake_repo)
+
+    real_rag_root = registry.resolve_root("rag-harness", repo_root=repo_root)
+    real_rag_lib = real_rag_root / "setup" / "rag-lib"
+    fake_rag_root = base_dir / "rag-harness"
+    fake_rag_lib = fake_rag_root / "setup" / "rag-lib"
+    (fake_rag_lib / "teamwork").mkdir(parents=True, exist_ok=True)
+    (fake_rag_lib / "profiles").mkdir(parents=True, exist_ok=True)
+    shutil.copytree(real_rag_lib / "ragcore", fake_rag_lib / "ragcore")
+    shutil.copy2(
+        real_rag_lib / "teamwork" / "tw_adapter.py",
+        fake_rag_lib / "teamwork" / "tw_adapter.py",
+    )
+    if include_rag_cli:
+        shutil.copy2(real_rag_lib / "rag.py", fake_rag_lib / "rag.py")
+    if include_starter_profile:
+        shutil.copy2(
+            real_rag_lib / "profiles" / "starter.profile.json",
+            fake_rag_lib / "profiles" / "starter.profile.json",
+        )
+
+    resolved_roots["rag-harness"] = os.path.relpath(fake_rag_root, fake_repo)
+    (fake_repo / "config" / "roots.json").write_text(
+        json.dumps(resolved_roots, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return fake_repo
+
+
+@pytest.mark.parametrize(
+    ("case_name", "include_rag_cli", "include_starter_profile", "expected_fragment"),
+    [
+        ("missing_rag_py", False, True, "rag.py"),
+        ("missing_starter_profile", True, False, "starter.profile.json"),
+    ],
+)
+def test_workflow_rag_check_fails_closed_when_cli_dependencies_missing(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    include_rag_cli: bool,
+    include_starter_profile: bool,
+    expected_fragment: str,
+) -> None:
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    fake_repo = _setup_synthetic_public_repo_with_rag_deps(
+        repo_root,
+        tmp_path / case_name,
+        include_rag_cli=include_rag_cli,
+        include_starter_profile=include_starter_profile,
+    )
+    monkeypatch.delenv("KEVH_ROOT_RAG_HARNESS", raising=False)
+    valid_doc = (
+        repo_root / "tests" / "fixtures" / "specs" / "workflow_rag" / "valid_spec.md"
+    )
+    res = workflow_rag.check(doc_path=valid_doc, repo_root=fake_repo)
+    assert res["ok"] is False
+    assert res["adapter_cli_checked"] == []
+    assert any(expected_fragment in err for err in res["errors"]), res["errors"]
+
+
+def test_workflow_rag_check_fails_closed_when_cli_collector_returns_empty(
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    monkeypatch.setattr(
+        workflow_rag,
+        "_collect_real_tw_adapter_cli_outputs",
+        lambda _path, **_kwargs: ({}, []),
+    )
+    res = workflow_rag.check(repo_root=repo_root)
+    assert res["ok"] is False
+    assert res["adapter_cli_checked"] == []
+    assert res["errors"]
+
+
+def test_workflow_rag_check_uses_project_scratch_and_leaves_no_residue(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KEV_HARNESS_PRIVATE_DIR", "")
+    fake_repo = tmp_path / "clean-repo"
+    (fake_repo / "config").mkdir(parents=True, exist_ok=True)
+    for cfg_name in ("nodes.json", "thresholds.json", "secret_patterns.txt"):
+        shutil.copy2(repo_root / "config" / cfg_name, fake_repo / "config" / cfg_name)
+    real_roots = json.loads((repo_root / "config" / "roots.json").read_text(encoding="utf-8"))
+    resolved_roots: dict[str, str] = {}
+    for alias in real_roots:
+        link_path = tmp_path / f"alias-{alias}"
+        if not link_path.exists():
+            link_path.symlink_to(registry.resolve_root(alias, repo_root=repo_root))
+        resolved_roots[alias] = os.path.relpath(link_path, fake_repo)
+    (fake_repo / "config" / "roots.json").write_text(
+        json.dumps(resolved_roots, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    captured_dirs: list[Path | None] = []
+    orig_tempdir = workflow_rag.tempfile.TemporaryDirectory
+
+    def _spy_tempdir(*args: Any, **kwargs: Any) -> Any:
+        dir_arg = kwargs.get("dir")
+        captured_dirs.append(Path(dir_arg).resolve() if dir_arg is not None else None)
+        return orig_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(workflow_rag.tempfile, "TemporaryDirectory", _spy_tempdir)
+
+    valid_doc = (
+        repo_root / "tests" / "fixtures" / "specs" / "workflow_rag" / "valid_spec.md"
+    )
+    res = workflow_rag.check(doc_path=valid_doc, repo_root=fake_repo)
+    assert res["ok"] is True, res["errors"]
+    expected_scratch_parent = (fake_repo / ".scratch" / "loop-hardening").resolve()
+    assert captured_dirs == [expected_scratch_parent]
+    assert not (fake_repo / ".scratch" / "loop-hardening").exists()
+    assert not (fake_repo / ".scratch").exists()
+
+
+def test_workflow_rag_check_real_repo_leaves_no_scratch_loop_hardening_residue(
+    repo_root: Path,
+) -> None:
+    res_real = workflow_rag.check(repo_root=repo_root)
+    assert res_real["ok"] is True, res_real["errors"]
+    assert not (repo_root / ".scratch" / "loop-hardening").exists()
