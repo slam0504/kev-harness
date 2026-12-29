@@ -38,6 +38,7 @@ EXPECTED_PUBLIC_DATASET_FILES = (
     "train.jsonl",
     "val.jsonl",
     "manifest.json",
+    "source_pin.json",
     "README.md",
 )
 
@@ -127,6 +128,14 @@ def test_public_mode_end_to_end_contract(
         env_overrides={"KEV_HARNESS_PRIVATE_DIR": ""},
     )
     assert dataset_proc.returncode == 0, dataset_proc.stderr
+
+    source_pin = json.loads((public_data_dir / "source_pin.json").read_text(encoding="utf-8"))
+    assert source_pin["schema_version"] == 1
+    assert source_pin["mode"] == "public"
+    assert source_pin["provenance_mode"] == "sanitized"
+    assert source_pin["workflow_commit"] == "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+    assert len(source_pin["sources"]) == 43
+    assert all(ref.startswith("@workflow/") for ref in source_pin["sources"])
 
     # 3. Public boundary check: 0 violations
     boundary_proc = _run_cmd(

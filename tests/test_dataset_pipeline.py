@@ -2077,3 +2077,871 @@ def test_public_5_wf_nodes_and_overlay_11_nodes_dynamic_pipeline(
     )
     with pytest.raises(RuntimeError, match="WF-99"):
         extract_all_samples(repo_root=missing_ext_repo, use_cache=False)
+
+
+def _load_build_dataset_module(repo_root: Path):
+    import importlib.util
+
+    script_path = repo_root / "scripts" / "build_dataset.py"
+    spec = importlib.util.spec_from_file_location("build_dataset_m7_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _snapshot_dir_sha256(directory: Path) -> dict[str, str]:
+    import hashlib
+
+    return {
+        p.relative_to(directory).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(directory.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _scratch_case_dir(repo_root: Path, case_name: str) -> Path:
+    base = repo_root / ".scratch" / "loop-hardening" / case_name
+    if base.exists():
+        shutil.rmtree(base)
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _run_public_cli(
+    repo_root: Path,
+    *args: str,
+    env_overrides: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["KEV_HARNESS_PRIVATE_DIR"] = ""
+    if env_overrides:
+        env.update(env_overrides)
+    return subprocess.run(
+        [sys.executable, "-B", str(repo_root / "scripts" / "build_dataset.py"), "--public", *args],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_public_source_pin_reproducible_and_fail_closed(repo_root: Path) -> None:
+    """UC-6 / C2: --public --check reproduces data/public from pinned commit and fails closed on pin errors."""
+    pub_dir = repo_root / "data" / "public"
+    before_hashes = _snapshot_dir_sha256(pub_dir)
+    scratch = _scratch_case_dir(repo_root, "m7_source_pin")
+    try:
+        # (a) Default --public --check passes against pinned workflow commit.
+        ok_proc = _run_public_cli(repo_root, "--check")
+        assert ok_proc.returncode == 0, ok_proc.stderr or ok_proc.stdout
+        pin_path = pub_dir / "source_pin.json"
+        assert pin_path.is_file()
+        pin_text = pin_path.read_text(encoding="utf-8")
+        pin_data = json.loads(pin_text)
+        assert pin_data["schema_version"] == 1
+        assert pin_data["mode"] == "public"
+        assert pin_data["provenance_mode"] == "sanitized"
+        assert pin_data["workflow_commit"] == "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        assert len(pin_data["sources"]) == 43
+        assert wf_01.is_public_clean(
+            pin_text,
+            forbidden_terms=wf_01.load_public_forbidden_terms(repo_root),
+            secret_patterns=secrets.load_patterns(repo_root / "config" / "secret_patterns.txt"),
+        )
+
+        # (b) Missing source_pin.json fails closed (must NOT fall back to manifest-only or synthetic).
+        no_pin_dir = scratch / "no_pin"
+        shutil.copytree(pub_dir, no_pin_dir)
+        (no_pin_dir / "source_pin.json").unlink()
+        res_no_pin = _run_public_cli(repo_root, "--check", "--out-dir", str(no_pin_dir))
+        assert res_no_pin.returncode == 1
+        assert "source_pin" in (res_no_pin.stderr + res_no_pin.stdout).lower()
+
+        # (c) Corrupt JSON source_pin.json fails closed.
+        corrupt_dir = scratch / "corrupt_pin"
+        shutil.copytree(pub_dir, corrupt_dir)
+        (corrupt_dir / "source_pin.json").write_text("{not-json", encoding="utf-8")
+        res_corrupt = _run_public_cli(repo_root, "--check", "--out-dir", str(corrupt_dir))
+        assert res_corrupt.returncode == 1
+
+        # (d) Unavailable fake 40-hex commit fails closed.
+        bad_commit_dir = scratch / "bad_commit"
+        shutil.copytree(pub_dir, bad_commit_dir)
+        bad_commit_pin = dict(pin_data, workflow_commit="0" * 40)
+        (bad_commit_dir / "source_pin.json").write_text(
+            json.dumps(bad_commit_pin, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        res_bad_commit = _run_public_cli(repo_root, "--check", "--out-dir", str(bad_commit_dir))
+        assert res_bad_commit.returncode == 1
+
+        # (e) Tampered sanitized source hash fails closed.
+        bad_hash_dir = scratch / "bad_hash"
+        shutil.copytree(pub_dir, bad_hash_dir)
+        first_ref = sorted(pin_data["sources"])[0]
+        bad_sources = dict(pin_data["sources"])
+        bad_sources[first_ref] = "f" * 64
+        (bad_hash_dir / "source_pin.json").write_text(
+            json.dumps(dict(pin_data, sources=bad_sources), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        res_bad_hash = _run_public_cli(repo_root, "--check", "--out-dir", str(bad_hash_dir))
+        assert res_bad_hash.returncode == 1
+
+        # (f) Missing source entry (42 of 43) fails closed.
+        missing_ref_dir = scratch / "missing_ref"
+        shutil.copytree(pub_dir, missing_ref_dir)
+        short_sources = dict(pin_data["sources"])
+        short_sources.pop(first_ref)
+        (missing_ref_dir / "source_pin.json").write_text(
+            json.dumps(dict(pin_data, sources=short_sources), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        res_missing_ref = _run_public_cli(repo_root, "--check", "--out-dir", str(missing_ref_dir))
+        assert res_missing_ref.returncode == 1
+
+        # (g) Extra missing source file in pin fails closed.
+        extra_missing_dir = scratch / "extra_missing"
+        shutil.copytree(pub_dir, extra_missing_dir)
+        extra_sources = dict(pin_data["sources"])
+        extra_sources["@workflow/does-not-exist-m7.md"] = "a" * 64
+        (extra_missing_dir / "source_pin.json").write_text(
+            json.dumps(dict(pin_data, sources=extra_sources), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        res_extra_missing = _run_public_cli(repo_root, "--check", "--out-dir", str(extra_missing_dir))
+        assert res_extra_missing.returncode == 1
+
+        # (h) Dirty term / local path in source_pin.json fails closed.
+        dirty_dir = scratch / "dirty_pin"
+        shutil.copytree(pub_dir, dirty_dir)
+        dirty_pin = dict(pin_data, note="/" + "Users/someone/secret")
+        (dirty_dir / "source_pin.json").write_text(
+            json.dumps(dirty_pin, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        res_dirty = _run_public_cli(repo_root, "--check", "--out-dir", str(dirty_dir))
+        assert res_dirty.returncode == 1
+
+        # (i) Tampered WF-01.jsonl fails closed without overwriting.
+        tampered_dir = scratch / "tampered_jsonl"
+        shutil.copytree(pub_dir, tampered_dir)
+        wf01_path = tampered_dir / "WF-01.jsonl"
+        tampered_text = wf01_path.read_text(encoding="utf-8").splitlines()[0] + "\n"
+        wf01_path.write_text(tampered_text, encoding="utf-8")
+        res_tampered = _run_public_cli(repo_root, "--check", "--out-dir", str(tampered_dir))
+        assert res_tampered.returncode == 1
+        assert wf01_path.read_text(encoding="utf-8") == tampered_text
+
+        # (j) Real data/public remained completely untouched.
+        assert _snapshot_dir_sha256(pub_dir) == before_hashes
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_public_upstream_drift_detects_changes_without_modifying_public_data(
+    repo_root: Path,
+) -> None:
+    """UC-6 / C2: --check-upstream-drift reports drift & human review list without writing data/public/*."""
+    pub_dir = repo_root / "data" / "public"
+    before_hashes = _snapshot_dir_sha256(pub_dir)
+    scratch = _scratch_case_dir(repo_root, "m7_drift")
+    try:
+        review_rel = ".scratch/loop-hardening/m7_drift/review.json"
+        proc = _run_public_cli(
+            repo_root,
+            "--check-upstream-drift",
+            "--review-out",
+            review_rel,
+            "--json",
+        )
+        assert proc.returncode == 1, proc.stderr or proc.stdout
+        payload = json.loads(proc.stdout)
+        assert payload["drift_detected"] is True
+        assert payload["leakage_ok"] is True
+        assert payload["public_clean"] is True
+        assert payload["files_modified"] == []
+        assert payload["pinned_workflow_commit"] == "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        assert payload["review_out"] == review_rel
+        assert ("/" + "Users/") not in proc.stdout
+
+        splits = payload["splits"]
+        assert splits["all"]["expected_label_diff_count"] == 10
+        assert splits["all"]["content_diff_count"] == 149
+        assert splits["train"]["expected_label_diff_count"] == 9
+        assert splits["val"]["expected_label_diff_count"] == 6
+        assert len(splits["all"]["label_changes"]) == 10
+        assert len(splits["train"]["label_changes"]) == 9
+        assert len(splits["val"]["label_changes"]) == 6
+        for split_key in ("all", "train", "val"):
+            for item in splits[split_key]["label_changes"]:
+                assert item["source_ref"].startswith("@workflow/")
+                assert item["review_action"] == "human_review_required"
+                assert item["disk_expected_label"] != item["head_expected_label"]
+
+        review_file = repo_root / review_rel
+        assert review_file.is_file()
+        review_text = review_file.read_text(encoding="utf-8")
+        assert ("/" + "Users/") not in review_text
+        assert wf_01.is_public_clean(
+            review_text,
+            forbidden_terms=wf_01.load_public_forbidden_terms(repo_root),
+            secret_patterns=secrets.load_patterns(repo_root / "config" / "secret_patterns.txt"),
+        )
+        assert json.loads(review_text)["splits"]["all"]["expected_label_diff_count"] == 10
+
+        # Zero bytes changed in data/public/*
+        assert _snapshot_dir_sha256(pub_dir) == before_hashes
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _git_fixture_commit_blobs(
+    wf_real: Path,
+    wf_dir: Path,
+    rev: str,
+    *,
+    init: bool = False,
+    message: str = "fixture commit",
+) -> str:
+    if init:
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", str(wf_dir)], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(wf_dir), "config", "user.name", "fixture"], capture_output=True, check=True)
+        subprocess.run(
+            ["git", "-C", str(wf_dir), "config", "user.email", "fixture-local"],
+            capture_output=True,
+            check=True,
+        )
+    for mod in (wf_01, wf_03, wf_08, wf_12, wf_15):
+        for _alias, rel_path, _split in mod.SOURCE_SPECS:
+            blob = subprocess.run(
+                ["git", "-C", str(wf_real), "--no-optional-locks", "show", f"{rev}:{rel_path}"],
+                capture_output=True,
+                check=True,
+            )
+            dest = wf_dir / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(blob.stdout)
+    subprocess.run(["git", "-C", str(wf_dir), "add", "-A"], capture_output=True, check=True)
+    subprocess.run(
+        ["git", "-C", str(wf_dir), "commit", "--no-verify", "--allow-empty", "-m", message],
+        capture_output=True,
+        check=True,
+    )
+    head = subprocess.run(
+        ["git", "-C", str(wf_dir), "--no-optional-locks", "rev-parse", "--verify", "HEAD^{commit}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return head.stdout.strip()
+
+
+def _assert_no_local_paths(text: str, *forbidden_paths: Path) -> None:
+    assert ("/" + "Users/") not in text, text
+    assert ("/" + "private/var/") not in text, text
+    for path in forbidden_paths:
+        assert str(path) not in text, text
+        assert str(path.resolve()) not in text, text
+
+
+def test_public_source_pin_rejects_null_and_non_object_json(repo_root: Path) -> None:
+    """B1 / UC-6: null and all non-object JSON values in source_pin.json must fail closed."""
+    pub_dir = repo_root / "data" / "public"
+    scratch = _scratch_case_dir(repo_root, "m7_pin_non_object")
+    try:
+        for idx, raw_payload in enumerate(("null", "[]", "123", '""', "true")):
+            case_dir = scratch / f"case_{idx}"
+            shutil.copytree(pub_dir, case_dir)
+            (case_dir / "source_pin.json").write_text(raw_payload, encoding="utf-8")
+
+            res_check = _run_public_cli(repo_root, "--check", "--out-dir", str(case_dir), "--json")
+            assert res_check.returncode == 1, f"check accepted {raw_payload!r}: {res_check.stdout}"
+            check_payload = json.loads(res_check.stdout)
+            assert check_payload["ok"] is False
+            assert any("json object" in err.lower() for err in check_payload["errors"]), check_payload
+            _assert_no_local_paths(res_check.stdout + res_check.stderr, repo_root, case_dir)
+
+            res_drift = _run_public_cli(
+                repo_root,
+                "--check-upstream-drift",
+                "--out-dir",
+                str(case_dir),
+                "--json",
+            )
+            assert res_drift.returncode == 1, f"drift accepted {raw_payload!r}: {res_drift.stdout}"
+            drift_payload = json.loads(res_drift.stdout)
+            assert drift_payload["ok"] is False
+            assert any("json object" in err.lower() for err in drift_payload["errors"]), drift_payload
+            _assert_no_local_paths(res_drift.stdout + res_drift.stderr, repo_root, case_dir)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_public_upstream_drift_exits_zero_when_matching_pinned_workflow(repo_root: Path) -> None:
+    """UC-6 / C2: --check-upstream-drift exits 0 when upstream git HEAD equals the pinned commit tree."""
+    scratch = _scratch_case_dir(repo_root, "m7_no_drift")
+    try:
+        wf_real = registry.resolve_root("workflow", repo_root=repo_root)
+        pinned_commit = "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        wf_fixture = scratch / "wf_git_pinned"
+        fixture_head = _git_fixture_commit_blobs(
+            wf_real,
+            wf_fixture,
+            pinned_commit,
+            init=True,
+            message="pinned fixture",
+        )
+
+        proc = _run_public_cli(
+            repo_root,
+            "--check-upstream-drift",
+            "--json",
+            env_overrides={"KEVH_ROOT_WORKFLOW": str(wf_fixture)},
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        payload = json.loads(proc.stdout)
+        assert payload["drift_detected"] is False
+        assert payload["upstream_head_commit"] == fixture_head
+        assert payload["leakage_ok"] is True
+        assert payload["public_clean"] is True
+        assert payload["splits"]["all"]["content_diff_count"] == 0
+        assert payload["splits"]["all"]["expected_label_diff_count"] == 0
+        assert payload["splits"]["train"]["expected_label_diff_count"] == 0
+        assert payload["splits"]["val"]["expected_label_diff_count"] == 0
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_public_upstream_drift_reads_head_not_working_tree(repo_root: Path) -> None:
+    """B2 / UC-6: --check-upstream-drift must read locked git HEAD blobs and reject non-git repos."""
+    scratch = _scratch_case_dir(repo_root, "m7_head_vs_wt")
+    try:
+        wf_real = registry.resolve_root("workflow", repo_root=repo_root)
+        pinned_commit = "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+
+        # (a) HEAD drifted while working tree is reverted to pinned content -> MUST detect drift.
+        wf_drifted_head = scratch / "wf_drifted_head"
+        _git_fixture_commit_blobs(wf_real, wf_drifted_head, pinned_commit, init=True, message="pinned base")
+        drifted_head_sha = _git_fixture_commit_blobs(
+            wf_real,
+            wf_drifted_head,
+            "HEAD",
+            init=False,
+            message="drifted head",
+        )
+        for mod in (wf_01, wf_03, wf_08, wf_12, wf_15):
+            for _alias, rel_path, _split in mod.SOURCE_SPECS:
+                blob = subprocess.run(
+                    ["git", "-C", str(wf_real), "--no-optional-locks", "show", f"{pinned_commit}:{rel_path}"],
+                    capture_output=True,
+                    check=True,
+                )
+                dest = wf_drifted_head / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(blob.stdout)
+
+        res_drifted = _run_public_cli(
+            repo_root,
+            "--check-upstream-drift",
+            "--json",
+            env_overrides={"KEVH_ROOT_WORKFLOW": str(wf_drifted_head)},
+        )
+        assert res_drifted.returncode == 1, res_drifted.stderr or res_drifted.stdout
+        drifted_payload = json.loads(res_drifted.stdout)
+        assert drifted_payload["drift_detected"] is True
+        assert drifted_payload["upstream_head_commit"] == drifted_head_sha
+        assert drifted_payload["splits"]["all"]["expected_label_diff_count"] == 10
+        assert drifted_payload["splits"]["train"]["expected_label_diff_count"] == 9
+        assert drifted_payload["splits"]["val"]["expected_label_diff_count"] == 6
+        _assert_no_local_paths(res_drifted.stdout + res_drifted.stderr, repo_root, wf_drifted_head)
+
+        # (b) HEAD equals pinned while working tree has uncommitted drift -> MUST report no drift.
+        wf_dirty_wt = scratch / "wf_dirty_wt"
+        pinned_head_sha = _git_fixture_commit_blobs(
+            wf_real,
+            wf_dirty_wt,
+            pinned_commit,
+            init=True,
+            message="pinned base",
+        )
+        for mod in (wf_01, wf_03, wf_08, wf_12, wf_15):
+            for _alias, rel_path, _split in mod.SOURCE_SPECS:
+                blob = subprocess.run(
+                    ["git", "-C", str(wf_real), "--no-optional-locks", "show", f"HEAD:{rel_path}"],
+                    capture_output=True,
+                    check=True,
+                )
+                dest = wf_dirty_wt / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(blob.stdout)
+
+        res_dirty_wt = _run_public_cli(
+            repo_root,
+            "--check-upstream-drift",
+            "--json",
+            env_overrides={"KEVH_ROOT_WORKFLOW": str(wf_dirty_wt)},
+        )
+        assert res_dirty_wt.returncode == 0, res_dirty_wt.stderr or res_dirty_wt.stdout
+        dirty_wt_payload = json.loads(res_dirty_wt.stdout)
+        assert dirty_wt_payload["drift_detected"] is False
+        assert dirty_wt_payload["upstream_head_commit"] == pinned_head_sha
+        assert dirty_wt_payload["splits"]["all"]["content_diff_count"] == 0
+        assert dirty_wt_payload["splits"]["all"]["expected_label_diff_count"] == 0
+
+        # (c) Non-git directory (nested under repo_root/.scratch/) -> MUST fail closed.
+        wf_non_git = scratch / "wf_non_git"
+        wf_non_git.mkdir(parents=True)
+        for mod in (wf_01, wf_03, wf_08, wf_12, wf_15):
+            for _alias, rel_path, _split in mod.SOURCE_SPECS:
+                blob = subprocess.run(
+                    ["git", "-C", str(wf_real), "--no-optional-locks", "show", f"{pinned_commit}:{rel_path}"],
+                    capture_output=True,
+                    check=True,
+                )
+                dest = wf_non_git / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(blob.stdout)
+
+        res_non_git = _run_public_cli(
+            repo_root,
+            "--check-upstream-drift",
+            "--json",
+            env_overrides={"KEVH_ROOT_WORKFLOW": str(wf_non_git)},
+        )
+        assert res_non_git.returncode == 1, res_non_git.stdout
+        non_git_payload = json.loads(res_non_git.stdout)
+        assert non_git_payload["ok"] is False
+        assert non_git_payload.get("errors")
+        _assert_no_local_paths(res_non_git.stdout + res_non_git.stderr, repo_root, wf_non_git)
+
+        # (d) Initialized git repo with unborn HEAD (no commits) -> MUST fail closed.
+        wf_unborn = scratch / "wf_unborn"
+        wf_unborn.mkdir(parents=True)
+        subprocess.run(["git", "init", str(wf_unborn)], capture_output=True, check=True)
+        res_unborn = _run_public_cli(
+            repo_root,
+            "--check-upstream-drift",
+            "--json",
+            env_overrides={"KEVH_ROOT_WORKFLOW": str(wf_unborn)},
+        )
+        assert res_unborn.returncode == 1, res_unborn.stdout
+        unborn_payload = json.loads(res_unborn.stdout)
+        assert unborn_payload["ok"] is False
+        assert unborn_payload.get("errors")
+        _assert_no_local_paths(res_unborn.stdout + res_unborn.stderr, repo_root, wf_unborn)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_public_error_reports_redact_local_paths(repo_root: Path) -> None:
+    """B3 / UC-6: invalid JSONL error branches must not leak local absolute paths in stdout or stderr."""
+    pub_dir = repo_root / "data" / "public"
+    scratch = _scratch_case_dir(repo_root, "m7_path_leak")
+    try:
+        for label, bad_content in (("null", "null\n"), ("corrupt", "{not-json\n")):
+            bad_dir = scratch / f"bad_all_{label}"
+            shutil.copytree(pub_dir, bad_dir)
+            (bad_dir / "all.jsonl").write_text(bad_content, encoding="utf-8")
+
+            for sub_args in (
+                ("--check-upstream-drift", "--out-dir", str(bad_dir), "--json"),
+                ("--check-upstream-drift", "--out-dir", str(bad_dir)),
+                ("--check", "--out-dir", str(bad_dir), "--json"),
+                ("--check", "--out-dir", str(bad_dir)),
+            ):
+                proc = _run_public_cli(repo_root, *sub_args)
+                assert proc.returncode == 1, f"{sub_args} unexpectedly returned {proc.returncode}"
+                combined = proc.stdout + proc.stderr
+                _assert_no_local_paths(combined, repo_root, bad_dir)
+                if label == "null":
+                    assert "all.jsonl:1" in combined, combined
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_public_review_out_rejects_path_escape_and_symlink(repo_root: Path) -> None:
+    """UC-6 / C2: --review-out strictly enforces .scratch/ containment and rejects .., absolute escapes, symlinks."""
+    scratch = _scratch_case_dir(repo_root, "m7_review_guard")
+    try:
+        outside_target = repo_root / "escape_m7_test.json"
+        link_dir = scratch / "link_dir"
+        link_dir.symlink_to(repo_root / "data" / "public")
+        link_file = scratch / "link_file.json"
+        link_file.symlink_to(outside_target)
+
+        bad_paths = (
+            "../escape_m7_test.json",
+            ".scratch/../data/public/escape_m7_test.json",
+            str(outside_target),
+            str(repo_root / "data" / "public" / "escape_m7_test.json"),
+            ".scratch/loop-hardening/m7_review_guard/link_dir/escape_m7_test.json",
+            ".scratch/loop-hardening/m7_review_guard/link_file.json",
+        )
+        for bad_path in bad_paths:
+            proc = _run_public_cli(repo_root, "--check-upstream-drift", "--review-out", bad_path)
+            assert proc.returncode != 0, f"Should have rejected --review-out {bad_path!r}"
+            assert ("/" + "Users/") not in (proc.stderr + proc.stdout)
+        assert not outside_target.exists()
+        assert not (repo_root / "data" / "public" / "escape_m7_test.json").exists()
+
+        # Conflicting flag combinations are rejected.
+        assert _run_public_cli(repo_root, "--review-out", ".scratch/loop-hardening/m7_review_guard/x.json").returncode != 0
+        assert _run_public_cli(repo_root, "--check", "--check-upstream-drift").returncode != 0
+        assert _run_public_cli(repo_root, "--synthetic", "--check-upstream-drift").returncode != 0
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_source_pin_pure_guards_reject_invalid_types_and_compute_drift(repo_root: Path) -> None:
+    """Pure guard unit tests: bool schema_version, bad commit/ref/hash, and drift calculation."""
+    cli_mod = _load_build_dataset_module(repo_root)
+    valid_pin = {
+        "schema_version": 1,
+        "mode": "public",
+        "provenance_mode": "sanitized",
+        "workflow_commit": "a" * 40,
+        "sources": {"@workflow/a.md": "b" * 64},
+    }
+    assert cli_mod.validate_source_pin(valid_pin, required_source_refs=["@workflow/a.md"]) == []
+    assert cli_mod.validate_source_pin(dict(valid_pin, schema_version=True))
+    assert cli_mod.validate_source_pin(dict(valid_pin, workflow_commit="abc"))
+    assert cli_mod.validate_source_pin(dict(valid_pin, sources={"@workflow/../a.md": "b" * 64}))
+    assert cli_mod.validate_source_pin(dict(valid_pin, sources={"@other/a.md": "b" * 64}))
+    assert cli_mod.validate_source_pin(dict(valid_pin, sources={"@workflow/a.md": "short"}))
+    assert cli_mod.validate_source_pin(valid_pin, required_source_refs=["@workflow/missing.md"])
+    assert cli_mod.verify_pinned_source_hashes(
+        {"@workflow/a.md": "b" * 64},
+        {"@workflow/a.md": "c" * 64},
+    )
+    assert cli_mod.verify_pinned_source_hashes(
+        {"@workflow/a.md": "b" * 64},
+        {"@workflow/a.md": "b" * 64},
+        disk_source_hashes={"@workflow/unpinned.md": "d" * 64},
+    )
+
+    drift = cli_mod.compute_upstream_drift_report(
+        disk_rows_by_split={
+            "all": [
+                {
+                    "sample_id": "s1",
+                    "node_id": "WF-01",
+                    "source_ref": "@workflow/a.md",
+                    "source_sha256": "1" * 64,
+                    "state": {"x": 1},
+                    "label": "simple",
+                    "expected_label": "simple",
+                    "rule_id": "R1",
+                }
+            ],
+            "train": [],
+            "val": [],
+        },
+        head_rows_by_split={
+            "all": [
+                {
+                    "sample_id": "s1",
+                    "node_id": "WF-01",
+                    "source_ref": "@workflow/a.md",
+                    "source_sha256": "2" * 64,
+                    "state": {"x": 2},
+                    "label": "complex",
+                    "expected_label": "complex",
+                    "rule_id": "R2",
+                }
+            ],
+            "train": [],
+            "val": [],
+        },
+    )
+    assert drift["drift_detected"] is True
+    assert drift["splits"]["all"]["expected_label_diff_count"] == 1
+    assert drift["splits"]["all"]["state_diff_count"] == 1
+    assert drift["splits"]["all"]["source_sha256_diff_count"] == 1
+    assert drift["splits"]["all"]["content_diff_count"] == 1
+
+
+def test_public_check_rejects_crlf_line_endings_byte_for_byte(repo_root: Path) -> None:
+    """B4 / UC-6: --public --check must compare raw bytes so CRLF vs LF differences fail closed."""
+    pub_dir = repo_root / "data" / "public"
+    scratch = _scratch_case_dir(repo_root, "m7_crlf_bytes")
+    try:
+        # (a) Sanitized copy with CRLF in manifest.json only (reaches byte-for-byte rebuild check).
+        case_manifest = scratch / "crlf_manifest"
+        shutil.copytree(pub_dir, case_manifest)
+        manifest_path = case_manifest / "manifest.json"
+        manifest_crlf = manifest_path.read_bytes().replace(b"\n", b"\r\n")
+        assert b"\r\n" in manifest_crlf
+        manifest_path.write_bytes(manifest_crlf)
+
+        proc_manifest = _run_public_cli(
+            repo_root,
+            "--check",
+            "--out-dir",
+            str(case_manifest),
+            "--json",
+        )
+        assert proc_manifest.returncode == 1, proc_manifest.stdout
+        payload_manifest = json.loads(proc_manifest.stdout)
+        assert payload_manifest["ok"] is False
+        assert any("manifest.json" in err for err in payload_manifest.get("errors", [])), payload_manifest
+
+        # (b) Sanitized copy with CRLF in a JSONL file.
+        case_jsonl = scratch / "crlf_jsonl"
+        shutil.copytree(pub_dir, case_jsonl)
+        wf01_path = case_jsonl / "WF-01.jsonl"
+        wf01_path.write_bytes(wf01_path.read_bytes().replace(b"\n", b"\r\n"))
+
+        proc_jsonl = _run_public_cli(
+            repo_root,
+            "--check",
+            "--out-dir",
+            str(case_jsonl),
+            "--json",
+        )
+        assert proc_jsonl.returncode == 1, proc_jsonl.stdout
+        payload_jsonl = json.loads(proc_jsonl.stdout)
+        assert payload_jsonl["ok"] is False
+        assert any("WF-01.jsonl" in err for err in payload_jsonl.get("errors", [])), payload_jsonl
+
+        # (c) Synthetic build copy with CRLF in manifest.json must also fail --public --check --synthetic.
+        case_synth = scratch / "crlf_synthetic"
+        build_synth = _run_public_cli(
+            repo_root,
+            "--synthetic",
+            "--out-dir",
+            str(case_synth),
+        )
+        assert build_synth.returncode == 0, build_synth.stderr or build_synth.stdout
+        synth_manifest = case_synth / "manifest.json"
+        synth_manifest.write_bytes(synth_manifest.read_bytes().replace(b"\n", b"\r\n"))
+
+        proc_synth = _run_public_cli(
+            repo_root,
+            "--check",
+            "--synthetic",
+            "--out-dir",
+            str(case_synth),
+            "--json",
+        )
+        assert proc_synth.returncode == 1, proc_synth.stdout
+        payload_synth = json.loads(proc_synth.stdout)
+        assert payload_synth["ok"] is False
+        assert any("manifest.json" in err for err in payload_synth.get("errors", [])), payload_synth
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_public_upstream_drift_redacts_report_on_secret_scan_failure(repo_root: Path) -> None:
+    """B5 / UC-6: secret scan failure in drift report must fail closed with zero raw sample leakage."""
+    pub_dir = repo_root / "data" / "public"
+    scratch = _scratch_case_dir(repo_root, "m7_secret_drift")
+    try:
+        # Dynamically assembled synthetic token (SEC002) so test source stays clean under secret_scan.py.
+        synthetic_secret = "Bearer " + "SyntheticSecretToken" + "999999"
+
+        # (a) First is_public_clean gate: secret present in drift report content via all.jsonl.
+        case_dir = scratch / "secret_in_all"
+        shutil.copytree(pub_dir, case_dir)
+        all_path = case_dir / "all.jsonl"
+        lines = all_path.read_text(encoding="utf-8").splitlines()
+        first_row = json.loads(lines[0])
+        first_row["expected_label"] = synthetic_secret
+        lines[0] = json.dumps(first_row, ensure_ascii=False)
+        all_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        review_rel = ".scratch/loop-hardening/m7_secret_drift/blocked_review.json"
+        for extra_args in (("--json",), ()):
+            proc = _run_public_cli(
+                repo_root,
+                "--check-upstream-drift",
+                "--out-dir",
+                str(case_dir),
+                "--review-out",
+                review_rel,
+                *extra_args,
+            )
+            assert proc.returncode == 1, proc.stdout
+            assert synthetic_secret not in proc.stdout
+            assert synthetic_secret not in proc.stderr
+            assert not (repo_root / review_rel).exists()
+            if "--json" in extra_args:
+                payload = json.loads(proc.stdout)
+                assert payload["schema_version"] == 1
+                assert payload["mode"] == "public-upstream-drift"
+                assert payload["ok"] is False
+                assert payload["public_clean"] is False
+                assert payload["files_modified"] == []
+                assert payload.get("errors")
+                assert "splits" not in payload
+                assert "label_changes" not in payload
+                assert "review_items" not in payload
+
+        # (b) Second is_public_clean gate: secret token embedded in --review-out filename.
+        wf_real = registry.resolve_root("workflow", repo_root=repo_root)
+        pinned_commit = "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        wf_fixture = scratch / "wf_git_pinned"
+        _git_fixture_commit_blobs(wf_real, wf_fixture, pinned_commit, init=True, message="pinned")
+        secret_filename_token = "ghp_" + ("A" * 36)
+        review_secret_rel = f".scratch/loop-hardening/m7_secret_drift/{secret_filename_token}.json"
+        proc_review = _run_public_cli(
+            repo_root,
+            "--check-upstream-drift",
+            "--review-out",
+            review_secret_rel,
+            "--json",
+            env_overrides={"KEVH_ROOT_WORKFLOW": str(wf_fixture)},
+        )
+        assert proc_review.returncode == 1, proc_review.stdout
+        assert secret_filename_token not in proc_review.stdout
+        assert secret_filename_token not in proc_review.stderr
+        assert not (repo_root / review_secret_rel).exists()
+        payload_review = json.loads(proc_review.stdout)
+        assert payload_review["ok"] is False
+        assert payload_review["public_clean"] is False
+        assert "splits" not in payload_review
+        assert "label_changes" not in payload_review
+        assert "review_items" not in payload_review
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_public_source_pin_secret_key_never_leaks_across_all_cli_modes(
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """B6 / UC-6: secret keys or invalid fields in source_pin.json and CLI outputs must never leak."""
+    pub_dir = repo_root / "data" / "public"
+    scratch = _scratch_case_dir(repo_root, "m7_b6_pin_secret")
+    try:
+        patterns = secrets.load_patterns(repo_root / "config" / "secret_patterns.txt")
+        forbidden_terms = wf_01.load_public_forbidden_terms(repo_root)
+        # Dynamically assembled synthetic SEC002 token so source stays clean under secret_scan.py.
+        synthetic_pin_secret = "Bearer " + "SyntheticPinTok" + ("9" * 16)
+        assert secrets.scan_text(synthetic_pin_secret, patterns=patterns, file_path="<test>")
+
+        # 1. Pure guard: validate_source_pin returns only safe static scan error on secret key.
+        cli_mod = _load_build_dataset_module(repo_root)
+        base_pin = json.loads((pub_dir / "source_pin.json").read_text(encoding="utf-8"))
+        poisoned_pin = dict(base_pin)
+        poisoned_sources = dict(base_pin["sources"])
+        poisoned_sources[synthetic_pin_secret] = "a" * 64
+        poisoned_pin["sources"] = poisoned_sources
+
+        pin_errs = cli_mod.validate_source_pin(
+            poisoned_pin,
+            forbidden_terms=forbidden_terms,
+            secret_patterns=patterns,
+        )
+        assert pin_errs == ["source_pin.json failed public boundary / secret scan."]
+        assert synthetic_pin_secret not in "\n".join(pin_errs)
+
+        # 1b. Pure guard: invalid source_ref / alias / relative path / digest / required_ref never echoed.
+        bad_ref = "invalid-" + "RefMarker" + "12345"
+        bad_alias = "@other/" + "AliasMarker" + ".md"
+        bad_rel = "@workflow/../" + "PathMarker" + ".md"
+        bad_req = "@workflow/" + "ReqMarker" + ".md"
+        no_echo_pin = {
+            "schema_version": 1,
+            "mode": "public",
+            "provenance_mode": "sanitized",
+            "workflow_commit": "a" * 40,
+            "sources": {
+                bad_ref: "b" * 64,
+                bad_alias: "b" * 64,
+                bad_rel: "not-a-sha",
+            },
+        }
+        no_echo_errs = "\n".join(
+            cli_mod.validate_source_pin(
+                no_echo_pin,
+                required_source_refs=[bad_req],
+            )
+        )
+        for marker in ("RefMarker", "AliasMarker", "PathMarker", "ReqMarker", "not-a-sha"):
+            assert marker not in no_echo_errs, no_echo_errs
+
+        # 2. All 4 real CLI modes against a copied data/public dir with poisoned source_pin.json.
+        case_dir = scratch / "pin_secret_case"
+        shutil.copytree(pub_dir, case_dir)
+        (case_dir / "source_pin.json").write_text(
+            json.dumps(poisoned_pin, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        cli_modes = (
+            ("--check", "--out-dir", str(case_dir), "--json"),
+            ("--check", "--out-dir", str(case_dir)),
+            ("--check-upstream-drift", "--out-dir", str(case_dir), "--json"),
+            ("--check-upstream-drift", "--out-dir", str(case_dir)),
+        )
+        for mode_args in cli_modes:
+            proc = _run_public_cli(repo_root, *mode_args)
+            assert proc.returncode == 1, f"{mode_args} returned {proc.returncode}"
+            assert synthetic_pin_secret not in proc.stdout, f"Leaked in stdout for {mode_args}"
+            assert synthetic_pin_secret not in proc.stderr, f"Leaked in stderr for {mode_args}"
+            if "--json" in mode_args:
+                payload = json.loads(proc.stdout)
+                assert payload["ok"] is False
+                assert payload["public_clean"] is False
+                assert any(
+                    "public boundary / secret scan" in err.lower()
+                    for err in payload.get("errors", [])
+                ), payload
+            else:
+                assert "public boundary / secret scan" in proc.stderr.lower(), proc.stderr
+
+        # 3. Single-point CLI output gate defense-in-depth across all 4 modes on poisoned return payloads.
+        synthetic_gate_secret = "Bearer " + "SyntheticGateTok" + ("8" * 16)
+        assert secrets.scan_text(synthetic_gate_secret, patterns=patterns, file_path="<test>")
+        monkeypatch.setattr(
+            cli_mod,
+            "check_public_dataset",
+            lambda **kwargs: {
+                "ok": False,
+                "mode": "public",
+                "out_dir": "data/public",
+                "errors": [f"untrusted error {synthetic_gate_secret}"],
+                "manifest": {"leaked": synthetic_gate_secret},
+            },
+        )
+        monkeypatch.setattr(
+            cli_mod,
+            "check_public_upstream_drift",
+            lambda **kwargs: {
+                "schema_version": 1,
+                "mode": "public-upstream-drift",
+                "ok": False,
+                "errors": [f"untrusted drift error {synthetic_gate_secret}"],
+                "files_modified": [],
+            },
+        )
+        gate_cases = (
+            (["--public", "--check", "--json"], "public"),
+            (["--public", "--check"], "public"),
+            (["--public", "--check-upstream-drift", "--json"], "public-upstream-drift"),
+            (["--public", "--check-upstream-drift"], "public-upstream-drift"),
+        )
+        for argv, expected_mode in gate_cases:
+            rc = cli_mod.main(argv)
+            captured = capsys.readouterr()
+            assert rc == 1, f"{argv} returned {rc}"
+            assert synthetic_gate_secret not in captured.out
+            assert synthetic_gate_secret not in captured.err
+            if "--json" in argv:
+                payload = json.loads(captured.out)
+                assert payload == {
+                    "schema_version": 1,
+                    "mode": expected_mode,
+                    "ok": False,
+                    "public_clean": False,
+                    "errors": ["Output blocked: failed public boundary / secret scan."],
+                    "files_modified": [],
+                }
+            else:
+                assert captured.err.strip() == "[ERROR] Output blocked: failed public boundary / secret scan."
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
