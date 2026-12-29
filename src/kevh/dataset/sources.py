@@ -181,6 +181,7 @@ def extract_code_units(
         if m:
             anchors.append((idx, m.group(1)))
 
+    anchor_covered_end: dict[int, int] = {}
     if len(anchors) >= 8:
         for pos, (start_line, fn_name) in enumerate(anchors):
             next_start = anchors[pos + 1][0] - 1 if pos + 1 < len(anchors) else total
@@ -189,6 +190,19 @@ def extract_code_units(
             ctx_start = max(1, start_line - 2)
             snippet = sanitize_text("\n".join(lines[ctx_start - 1 : end_line]).strip())
             if len(snippet) >= min_chars:
+                fit_end = ctx_start - 1
+                fit_buf: list[str] = []
+                for line_no in range(ctx_start, end_line + 1):
+                    fit_buf.append(lines[line_no - 1])
+                    if len(sanitize_text("\n".join(fit_buf).strip())) > max_chars:
+                        break
+                    fit_end = line_no
+                if fit_end < ctx_start:
+                    fit_end = ctx_start
+                anchor_covered_end[ctx_start] = max(
+                    anchor_covered_end.get(ctx_start, 0),
+                    fit_end,
+                )
                 units.append(
                     TextUnit(
                         title=sanitize_text(fn_name)[:100],
@@ -202,26 +216,78 @@ def extract_code_units(
                 )
 
     if len(units) < 24:
-        # Complement with non-overlapping stride windows for long files without enough named functions
-        stride = max(window_lines, total // 60) if total > window_lines * 60 else window_lines
-        seen_starts = {u.start_line for u in units}
-        for start in range(1, total + 1, stride):
-            if start in seen_starts:
+        # Complement with non-overlapping character-budgeted windows for files without enough named functions
+        start = 1
+        prev_overflowed = False
+        while start <= total:
+            covered_ends = [
+                end for s, end in anchor_covered_end.items() if s <= start <= end
+            ]
+            if covered_ends:
+                prev_overflowed = False
+                start = max(start + 1, max(covered_ends) + 1)
                 continue
-            end = min(total, start + window_lines - 1)
-            snippet = sanitize_text("\n".join(lines[start - 1 : end]).strip())
-            if len(snippet) >= min_chars:
+            max_end = min(total, start + window_lines - 1)
+            buf: list[str] = []
+            consumed_end = start - 1
+            overflowed = False
+            stopped_at_anchor = False
+            for line_no in range(start, max_end + 1):
+                if line_no in anchor_covered_end:
+                    stopped_at_anchor = True
+                    break
+                candidate_san = sanitize_text("\n".join(buf + [lines[line_no - 1]]).strip())
+                if buf and len(candidate_san) > max_chars:
+                    overflowed = True
+                    break
+                buf.append(lines[line_no - 1])
+                consumed_end = line_no
+                if len(candidate_san) >= max_chars:
+                    if line_no < max_end or len(candidate_san) > max_chars:
+                        overflowed = True
+                    break
+            if consumed_end < start:
+                consumed_end = start
+                buf = [lines[start - 1]]
+            while (
+                not overflowed
+                and not stopped_at_anchor
+                and consumed_end < total
+                and len(sanitize_text("\n".join(buf).strip())) < min_chars
+            ):
+                next_line_no = consumed_end + 1
+                if next_line_no in anchor_covered_end:
+                    stopped_at_anchor = True
+                    break
+                candidate_san = sanitize_text("\n".join(buf + [lines[next_line_no - 1]]).strip())
+                if buf and len(candidate_san) > max_chars:
+                    overflowed = True
+                    break
+                buf.append(lines[next_line_no - 1])
+                consumed_end = next_line_no
+                if len(candidate_san) >= max_chars:
+                    if next_line_no < total or len(candidate_san) > max_chars:
+                        overflowed = True
+                    break
+            snippet = sanitize_text("\n".join(buf).strip())[:max_chars].strip()
+            if (
+                len(snippet) >= min_chars
+                or ((prev_overflowed or overflowed or stopped_at_anchor) and bool(snippet))
+                or (consumed_end == total and bool(units) and bool(snippet))
+            ):
                 units.append(
                     TextUnit(
-                        title=f"{Path(doc.rel_path).name}:L{start}-L{end}",
+                        title=f"{Path(doc.rel_path).name}:L{start}-L{consumed_end}",
                         start_line=start,
-                        end_line=end,
-                        text=snippet[:max_chars].strip(),
+                        end_line=consumed_end,
+                        text=snippet,
                         source_ref=doc.source_ref,
                         source_sha256=doc.source_sha256,
                         split=doc.split,
                     )
                 )
+            prev_overflowed = overflowed
+            start = consumed_end + 1
     return units
 
 
