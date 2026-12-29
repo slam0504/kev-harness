@@ -133,7 +133,7 @@ def test_public_mode_end_to_end_contract(
     assert source_pin["schema_version"] == 1
     assert source_pin["mode"] == "public"
     assert source_pin["provenance_mode"] == "sanitized"
-    assert source_pin["workflow_commit"] == "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+    assert source_pin["workflow_commit"] == "10e02df3b0f1a52b958e9f4756825cf8e5e51320"
     assert len(source_pin["sources"]) == 43
     assert all(ref.startswith("@workflow/") for ref in source_pin["sources"])
 

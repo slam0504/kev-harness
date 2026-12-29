@@ -2143,7 +2143,7 @@ def test_public_source_pin_reproducible_and_fail_closed(repo_root: Path) -> None
         assert pin_data["schema_version"] == 1
         assert pin_data["mode"] == "public"
         assert pin_data["provenance_mode"] == "sanitized"
-        assert pin_data["workflow_commit"] == "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        assert pin_data["workflow_commit"] == "10e02df3b0f1a52b958e9f4756825cf8e5e51320"
         assert len(pin_data["sources"]) == 43
         assert wf_01.is_public_clean(
             pin_text,
@@ -2249,6 +2249,16 @@ def test_public_upstream_drift_detects_changes_without_modifying_public_data(
     before_hashes = _snapshot_dir_sha256(pub_dir)
     scratch = _scratch_case_dir(repo_root, "m7_drift")
     try:
+        wf_real = registry.resolve_root("workflow", repo_root=repo_root)
+        drifted_commit = "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        wf_drifted = scratch / "wf_drifted"
+        _git_fixture_commit_blobs(
+            wf_real,
+            wf_drifted,
+            drifted_commit,
+            init=True,
+            message="drifted fixture",
+        )
         review_rel = ".scratch/loop-hardening/m7_drift/review.json"
         proc = _run_public_cli(
             repo_root,
@@ -2256,6 +2266,7 @@ def test_public_upstream_drift_detects_changes_without_modifying_public_data(
             "--review-out",
             review_rel,
             "--json",
+            env_overrides={"KEVH_ROOT_WORKFLOW": str(wf_drifted)},
         )
         assert proc.returncode == 1, proc.stderr or proc.stdout
         payload = json.loads(proc.stdout)
@@ -2263,17 +2274,17 @@ def test_public_upstream_drift_detects_changes_without_modifying_public_data(
         assert payload["leakage_ok"] is True
         assert payload["public_clean"] is True
         assert payload["files_modified"] == []
-        assert payload["pinned_workflow_commit"] == "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        assert payload["pinned_workflow_commit"] == "10e02df3b0f1a52b958e9f4756825cf8e5e51320"
         assert payload["review_out"] == review_rel
         assert ("/" + "Users/") not in proc.stdout
 
         splits = payload["splits"]
         assert splits["all"]["expected_label_diff_count"] == 10
         assert splits["all"]["content_diff_count"] == 149
-        assert splits["train"]["expected_label_diff_count"] == 9
+        assert splits["train"]["expected_label_diff_count"] == 1
         assert splits["val"]["expected_label_diff_count"] == 6
         assert len(splits["all"]["label_changes"]) == 10
-        assert len(splits["train"]["label_changes"]) == 9
+        assert len(splits["train"]["label_changes"]) == 1
         assert len(splits["val"]["label_changes"]) == 6
         for split_key in ("all", "train", "val"):
             for item in splits[split_key]["label_changes"]:
@@ -2386,7 +2397,7 @@ def test_public_upstream_drift_exits_zero_when_matching_pinned_workflow(repo_roo
     scratch = _scratch_case_dir(repo_root, "m7_no_drift")
     try:
         wf_real = registry.resolve_root("workflow", repo_root=repo_root)
-        pinned_commit = "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        pinned_commit = "10e02df3b0f1a52b958e9f4756825cf8e5e51320"
         wf_fixture = scratch / "wf_git_pinned"
         fixture_head = _git_fixture_commit_blobs(
             wf_real,
@@ -2421,7 +2432,8 @@ def test_public_upstream_drift_reads_head_not_working_tree(repo_root: Path) -> N
     scratch = _scratch_case_dir(repo_root, "m7_head_vs_wt")
     try:
         wf_real = registry.resolve_root("workflow", repo_root=repo_root)
-        pinned_commit = "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        pinned_commit = "10e02df3b0f1a52b958e9f4756825cf8e5e51320"
+        drifted_commit = "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
 
         # (a) HEAD drifted while working tree is reverted to pinned content -> MUST detect drift.
         wf_drifted_head = scratch / "wf_drifted_head"
@@ -2429,7 +2441,7 @@ def test_public_upstream_drift_reads_head_not_working_tree(repo_root: Path) -> N
         drifted_head_sha = _git_fixture_commit_blobs(
             wf_real,
             wf_drifted_head,
-            "HEAD",
+            drifted_commit,
             init=False,
             message="drifted head",
         )
@@ -2455,7 +2467,8 @@ def test_public_upstream_drift_reads_head_not_working_tree(repo_root: Path) -> N
         assert drifted_payload["drift_detected"] is True
         assert drifted_payload["upstream_head_commit"] == drifted_head_sha
         assert drifted_payload["splits"]["all"]["expected_label_diff_count"] == 10
-        assert drifted_payload["splits"]["train"]["expected_label_diff_count"] == 9
+        assert drifted_payload["splits"]["all"]["content_diff_count"] == 149
+        assert drifted_payload["splits"]["train"]["expected_label_diff_count"] == 1
         assert drifted_payload["splits"]["val"]["expected_label_diff_count"] == 6
         _assert_no_local_paths(res_drifted.stdout + res_drifted.stderr, repo_root, wf_drifted_head)
 
@@ -2471,7 +2484,7 @@ def test_public_upstream_drift_reads_head_not_working_tree(repo_root: Path) -> N
         for mod in (wf_01, wf_03, wf_08, wf_12, wf_15):
             for _alias, rel_path, _split in mod.SOURCE_SPECS:
                 blob = subprocess.run(
-                    ["git", "-C", str(wf_real), "--no-optional-locks", "show", f"HEAD:{rel_path}"],
+                    ["git", "-C", str(wf_real), "--no-optional-locks", "show", f"{drifted_commit}:{rel_path}"],
                     capture_output=True,
                     check=True,
                 )
@@ -2782,7 +2795,7 @@ def test_public_upstream_drift_redacts_report_on_secret_scan_failure(repo_root: 
 
         # (b) Second is_public_clean gate: secret token embedded in --review-out filename.
         wf_real = registry.resolve_root("workflow", repo_root=repo_root)
-        pinned_commit = "c32019f5c317db0645e8f34ab0ab4869c3d38b0d"
+        pinned_commit = "10e02df3b0f1a52b958e9f4756825cf8e5e51320"
         wf_fixture = scratch / "wf_git_pinned"
         _git_fixture_commit_blobs(wf_real, wf_fixture, pinned_commit, init=True, message="pinned")
         secret_filename_token = "ghp_" + ("A" * 36)
